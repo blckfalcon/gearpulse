@@ -181,6 +181,181 @@ test "corrupted app config files fall back to defaults" {
     }
 }
 
+test "desktop entry fixture parses fields, locales, actions and X keys" {
+    let text = r#"[Desktop Entry]
+Type=Application
+Name=VSCodium
+Name[de]=VSCodium Deutsch
+Comment=Code Editing. Redefined.
+Comment[de]=Code bearbeiten.
+Exec="/opt/VSCodium/codium" %F
+TryExec=/opt/VSCodium/codium
+Icon=vscodium
+Terminal=false
+Actions=new-empty-window;
+X-AppImage-Version=1.110.1
+X-AppImage-Name=VSCodium
+X-Custom-Key=hello
+
+[Desktop Action new-empty-window]
+Name=New Empty Window
+Exec="/opt/VSCodium/codium" --new-window %F
+Icon=vscodium
+
+[Unknown Group]
+Pattern=*.foo
+"#
+    let file = parse_desktop_file(text)
+    assert file.groups.len() == 3
+    assert file.groups[0].name == "Desktop Entry"
+    assert file.groups[1].name == "Desktop Action new-empty-window"
+    assert file.groups[2].name == "Unknown Group"
+    assert file.groups[2].entries.get_str("Pattern")? == "*.foo"
+    let entry = file.desktop_entry()
+    assert entry.name == "VSCodium"
+    assert entry.localized_names.get_str("de")? == "VSCodium Deutsch"
+    assert entry.comment == "Code Editing. Redefined."
+    assert entry.localized_comments.get_str("de")? == "Code bearbeiten."
+    assert entry.exec == "\"/opt/VSCodium/codium\" %F"
+    assert entry.exec_raw == "\"/opt/VSCodium/codium\" %F"
+    assert entry.try_exec == "/opt/VSCodium/codium"
+    assert entry.icon == "vscodium"
+    assert !entry.terminal
+    assert entry.actions.len() == 1
+    assert entry.actions[0] == "new-empty-window"
+    assert entry.x_keys.get_str("X-AppImage-Version")? == "1.110.1"
+    assert entry.x_keys.get_str("X-AppImage-Name")? == "VSCodium"
+    let argv = entry.exec_argv()
+    assert argv.len() == 2
+    assert argv[0] == "/opt/VSCodium/codium"
+    assert argv[1] == "%F"
+}
+
+test "desktop entry handles comments, CRLF, spaces and malformed lines" {
+    let text = r#"# leading comment
+orphan=ignored
+[Desktop Entry
+broken line without equals
+=missing key
+[Desktop Entry]
+Name = Demo
+Name=Final
+Name[de]=Deutsch
+Name[]
+Name[de
+Name[de]extra=ignored
+=no key
+BrokenLine
+Terminal=maybe
+Comment=First
+"#
+    let file = parse_desktop_file(text)
+    assert file.groups.len() == 1
+    let entry = file.desktop_entry()
+    assert entry.name == "Final"
+    assert entry.localized_names.get_str("de")? == "Deutsch"
+    assert !entry.localized_names.contains("")
+    assert !entry.localized_names.contains("de]extra")
+    assert entry.comment == "First"
+    assert !entry.terminal
+    assert entry.try_exec == ""
+    assert entry.icon == ""
+    assert entry.actions.len() == 0
+    assert entry.x_keys.len() == 0
+    let crlf = parse_desktop_entry("[Desktop Entry]\r\nName=Windows\r\nComment=C\r\n")
+    assert crlf.name == "Windows"
+    assert crlf.comment == "C"
+}
+
+test "desktop entry decodes string escapes and keeps UTF-8" {
+    let text = r#"[Desktop Entry]
+Name=Hello\sWorld
+Comment=line1\nline2\tend\rCR\\slash\q
+Icon=café
+X-Escaped=A\;B
+X-Raw=one\stwo
+"#
+    let file = parse_desktop_file(text)
+    assert file.groups[0].entries.get_str("X-Raw")? == "one\\stwo"
+    let entry = file.desktop_entry()
+    assert entry.name == "Hello World"
+    assert entry.comment == "line1\nline2\tend\rCR\\slash\\q"
+    assert entry.icon == "café"
+    assert entry.x_keys.get_str("X-Escaped")? == "A;B"
+    assert entry.x_keys.get_str("X-Raw")? == "one two"
+}
+
+test "desktop lists split semicolons with escapes and trailing separators" {
+    let simple = parse_desktop_list("one;two;")
+    assert simple.len() == 2
+    assert simple[0] == "one"
+    assert simple[1] == "two"
+    let escaped = parse_desktop_list(r#"a\;b;c\\d;e\sf;"#)
+    assert escaped.len() == 3
+    assert escaped[0] == "a;b"
+    assert escaped[1] == "c\\d"
+    assert escaped[2] == "e f"
+    assert parse_desktop_list("").len() == 0
+    assert parse_desktop_list(";;;").len() == 0
+    assert parse_desktop_list(r#"one\;two"#).len() == 1
+    assert parse_desktop_list(r#"one\;two"#)[0] == "one;two"
+    assert parse_desktop_list(r#"a\\;b"#).len() == 2
+    assert parse_desktop_list(r#"a\\;b"#)[0] == "a\\"
+    assert parse_desktop_list(r#"a\\;b"#)[1] == "b"
+}
+
+test "desktop entry with only unknown groups has empty defaults" {
+    let entry = parse_desktop_entry("[Other]\nName=Ignored\n")
+    assert entry.name == ""
+    assert entry.exec == ""
+    assert entry.actions.len() == 0
+    assert entry.x_keys.len() == 0
+    let empty = parse_desktop_entry("")
+    assert empty == DesktopEntry {}
+}
+
+test "desktop Exec tokenizer honors quotes and escapes" {
+    let tokens = tokenize_desktop_exec(r#""/opt/My App/app" --flag "say \"hi\"" "cost \$5" "back\\slash" "" plain"#)
+    assert tokens.len() == 7
+    assert tokens[0] == "/opt/My App/app"
+    assert tokens[1] == "--flag"
+    assert tokens[2] == "say \"hi\""
+    assert tokens[3] == "cost $5"
+    assert tokens[4] == "back\\slash"
+    assert tokens[5] == ""
+    assert tokens[6] == "plain"
+    let text = r#"[Desktop Entry]
+Exec="/opt/My App/app" --name "a\\\\b" "say \"hi\"" %U
+"#
+    let entry = parse_desktop_entry(text)
+    assert entry.exec == r#""/opt/My App/app" --name "a\\b" "say \"hi\"" %U"#
+    let argv = entry.exec_argv()
+    assert argv.len() == 5
+    assert argv[0] == "/opt/My App/app"
+    assert argv[1] == "--name"
+    assert argv[2] == "a\\b"
+    assert argv[3] == "say \"hi\""
+    assert argv[4] == "%U"
+    let unterminated = tokenize_desktop_exec("app \"unfinished")
+    assert unterminated.len() == 2
+    assert unterminated[1] == "unfinished"
+}
+
+test "load_desktop_file reads valid UTF-8 and rejects invalid bytes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-desktop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("demo.desktop")?
+        std.sys.write_text(path, "[Desktop Entry]\nName=Demo\n")?
+        let file = load_desktop_file(path)?
+        assert file.desktop_entry().name == "Demo"
+        let bad: Vec<u8> = [0xffu8]
+        std.sys.Fs.write(path, bad)?
+        let rejected = try { load_desktop_file(path)?; false } catch { std.Malformed { .. } => true, std.sys.IoError { .. } => false }
+        assert rejected
+    }
+}
+
 test "app config path follows XDG config home" {
     let home_env = std.sys.EnvMap.from([("HOME", "/home/tester")]) ?? std.sys.EnvMap.empty()
     provide { std.sys.Env = std.sys.Env.Fixed(home_env) } {

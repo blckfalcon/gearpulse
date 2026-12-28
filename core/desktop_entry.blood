@@ -1,0 +1,240 @@
+namespace gearpulse.core
+
+@derive(Eq, Show, std.Default)
+pub struct DesktopGroup {
+    pub name: str = ""
+    pub entries: Map<str, str> = Map.new()
+}
+
+@derive(Eq, Show, std.Default)
+pub struct DesktopFile {
+    pub groups: Vec<DesktopGroup> = []
+}
+
+@derive(Eq, Show, std.Default)
+pub struct DesktopEntry {
+    pub name: str = ""
+    pub localized_names: Map<str, str> = Map.new()
+    pub comment: str = ""
+    pub localized_comments: Map<str, str> = Map.new()
+    pub exec: str = ""
+    pub exec_raw: str = ""
+    pub try_exec: str = ""
+    pub icon: str = ""
+    pub terminal: bool = false
+    pub actions: Vec<str> = []
+    pub x_keys: Map<str, str> = Map.new()
+}
+
+priv fn decode_desktop_value(raw: str) -> str {
+    if !raw.contains("\\") { return raw.clone() }
+    let out = std.text.Builder.with_capacity(raw.len())
+    let span = 0u64
+    let i = 0u64
+    while i < raw.len() {
+        if raw.byte(i) == 92u8 && i + 1u64 < raw.len() {
+            let replacement: Option<u32> = match raw.byte(i + 1u64) {
+                115u8 => .Some(32u32)
+                110u8 => .Some(10u32)
+                116u8 => .Some(9u32)
+                114u8 => .Some(13u32)
+                92u8 => .Some(92u32)
+                59u8 => .Some(59u32)
+                _ => .None
+            }
+            if replacement is .Some(cp) {
+                out.push_str_range(raw, span, i - span)
+                out.push_scalar(cp)
+                i += 2u64
+                span = i
+            } else {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    if span < raw.len() {
+        out.push_str_range(raw, span, raw.len() - span)
+    }
+    out.finish()
+}
+
+pub fn parse_desktop_list(raw: str) -> Vec<str> {
+    let items: Vec<str> = []
+    if raw.is_empty() { return items }
+    let start = 0u64
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 92u8 && i + 1u64 < raw.len() {
+            let next = i + 2u64
+            if next < raw.len() {
+                i = next
+            } else {
+                i = raw.len()
+            }
+        } else if b == 59u8 {
+            let chunk = decode_desktop_value(raw[start..i].clone())
+            if !chunk.is_empty() { items.push(chunk) }
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start < raw.len() {
+        let chunk = decode_desktop_value(raw[start..raw.len()].clone())
+        if !chunk.is_empty() { items.push(chunk) }
+    }
+    items
+}
+
+pub fn parse_desktop_file(text: str) -> DesktopFile {
+    let groups: Vec<DesktopGroup> = []
+    let current_name = ""
+    let current_entries: Map<str, str> = Map.new()
+    let has_group = false
+    for line in text.lines() {
+        let clean = if line.ends_with("\r") {
+            line[0..line.len() - 1u64].clone()
+        } else {
+            line.clone()
+        }
+        let trimmed = clean.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2u64 {
+            let name = trimmed[1..trimmed.len() - 1u64].clone()
+            if name.trim().is_empty() { continue }
+            if has_group {
+                groups.push(DesktopGroup { name: current_name.clone(), entries: current_entries })
+            }
+            current_name = name
+            current_entries = Map.new()
+            has_group = true
+            continue
+        }
+        let eq = try { trimmed.find("=")? } catch { std.NotFound {} => trimmed.len() }
+        if eq >= trimmed.len() { continue }
+        let key = trimmed[0..eq].trim()
+        if key.is_empty() { continue }
+        if !has_group { continue }
+        let value = trimmed[eq + 1u64..trimmed.len()].trim()
+        current_entries.insert(key.clone(), value.clone())
+    }
+    if has_group {
+        groups.push(DesktopGroup { name: current_name, entries: current_entries })
+    }
+    DesktopFile { groups }
+}
+
+pub fn load_desktop_file(path: str) -> DesktopFile needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    parse_desktop_file(std.sys.Fs.read_text(path)?)
+}
+
+priv fn localized_suffix(key: str, base: str) -> Option<str> {
+    if !key.starts_with(base) { return .None }
+    if key.len() < base.len() + 3u64 { return .None }
+    let rest = key[base.len()..key.len()]
+    if !rest.starts_with("[") || !rest.ends_with("]") { return .None }
+    let locale = key[base.len() + 1u64..key.len() - 1u64]
+    if locale.is_empty() || locale.contains("[") || locale.contains("]") { return .None }
+    .Some(locale.clone())
+}
+
+pub fn DesktopFile.desktop_entry(file: DesktopFile) -> DesktopEntry {
+    let entry = DesktopEntry {}
+    let found = false
+    for group in file.groups {
+        if found || group.name != "Desktop Entry" { continue }
+        found = true
+        for pair in group.entries.entries() {
+            let key = pair.0
+            let raw = pair.1
+            if key == "Name" {
+                entry.name = decode_desktop_value(raw)
+            } else if localized_suffix(key, "Name") is .Some(locale) {
+                entry.localized_names.insert(locale, decode_desktop_value(raw))
+            } else if key == "Comment" {
+                entry.comment = decode_desktop_value(raw)
+            } else if localized_suffix(key, "Comment") is .Some(locale) {
+                entry.localized_comments.insert(locale, decode_desktop_value(raw))
+            } else if key == "Exec" {
+                entry.exec_raw = raw.clone()
+                entry.exec = decode_desktop_value(raw)
+            } else if key == "TryExec" {
+                entry.try_exec = decode_desktop_value(raw)
+            } else if key == "Icon" {
+                entry.icon = decode_desktop_value(raw)
+            } else if key == "Terminal" {
+                let value = decode_desktop_value(raw)
+                entry.terminal = std.text.eq_ignore_ascii_case(value, "true")
+            } else if key == "Actions" {
+                entry.actions = parse_desktop_list(raw)
+            } else if key.starts_with("X-") {
+                entry.x_keys.insert(key.clone(), decode_desktop_value(raw))
+            }
+        }
+    }
+    entry
+}
+
+pub fn parse_desktop_entry(text: str) -> DesktopEntry {
+    parse_desktop_file(text).desktop_entry()
+}
+
+pub fn tokenize_desktop_exec(command: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let current = std.text.Builder.with_capacity(32)
+    let in_token = false
+    let quoted = false
+    let i = 0u64
+    while i < command.len() {
+        let b = command.byte(i)
+        if quoted {
+            if b == 34u8 {
+                quoted = false
+                i += 1u64
+            } else if b == 92u8 && i + 1u64 < command.len() {
+                let next = command.byte(i + 1u64)
+                if next == 34u8 || next == 92u8 || next == 36u8 || next == 96u8 {
+                    current.push_scalar(next.to_u32())
+                    i += 2u64
+                } else {
+                    current.push_scalar(92u32)
+                    i += 1u64
+                }
+            } else {
+                let decoded = std.text.decode_char(command, i)
+                current.push_scalar(decoded.c)
+                i += decoded.len
+            }
+        } else {
+            if std.text.is_ascii_space(b) {
+                if in_token {
+                    args.push(current.finish())
+                    current = std.text.Builder.with_capacity(32)
+                    in_token = false
+                }
+                i += 1u64
+            } else if b == 34u8 {
+                quoted = true
+                in_token = true
+                i += 1u64
+            } else {
+                let decoded = std.text.decode_char(command, i)
+                current.push_scalar(decoded.c)
+                in_token = true
+                i += decoded.len
+            }
+        }
+    }
+    if in_token {
+        args.push(current.finish())
+    }
+    args
+}
+
+pub fn DesktopEntry.exec_argv(entry: DesktopEntry) -> Vec<str> {
+    tokenize_desktop_exec(entry.exec)
+}
