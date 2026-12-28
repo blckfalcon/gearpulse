@@ -5,11 +5,18 @@ pub struct UnsupportedFile {
     pub path: str
 }
 
+pub struct LocalFilePreview {
+    pub entry: AppEntry
+    pub duplicate_path: Option<str> = .None
+}
+
 pub fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
     regular_file_size(path) is .Some(_)
 }
 
 pub fn can_install_file(path: str) -> bool needs { std.sys.Fs } {
+    let size = regular_file_size(path) ?? 0u64
+    if size == 0u64 { return false }
     let kind = appimage_type(path) catch { std.sys.IoError { .. } => return false }
     kind == 1u8 || kind == 2u8
 }
@@ -26,7 +33,7 @@ priv fn strip_appimage_suffix(name: str) -> str {
     name.clone()
 }
 
-pub fn create_list_element_from_file(path: str) -> AppEntry needs { std.sys.Fs } fails { std.sys.IoError, UnsupportedFile } {
+priv fn entry_from_file(path: str, trusted: bool) -> AppEntry needs { std.sys.Fs } fails { std.sys.IoError, UnsupportedFile } {
     let kind = appimage_type(path)?
     if kind == 0u8 {
         fail UnsupportedFile { path: path.clone() }
@@ -42,9 +49,56 @@ pub fn create_list_element_from_file(path: str) -> AppEntry needs { std.sys.Fs }
         size
         arch: appimage_arch(path)?
         status: .NotInstalled
-        trusted: true
+        trusted
         appimage_type: kind
     }
+}
+
+pub fn create_list_element_from_file(path: str) -> AppEntry needs { std.sys.Fs } fails { std.sys.IoError, UnsupportedFile } {
+    entry_from_file(path, true)?
+}
+
+pub fn create_preview_from_file(path: str) -> AppEntry needs { std.sys.Fs } fails { std.sys.IoError, UnsupportedFile } {
+    entry_from_file(path, false)?
+}
+
+pub fn preview_local_file(path: str, default_folder: str) -> LocalFilePreview needs { std.sys.Fs } fails { std.sys.IoError, UnsupportedFile } {
+    let entry = create_preview_from_file(path)?
+    LocalFilePreview {
+        entry
+        duplicate_path: installed_copy_path(path, default_folder)
+    }
+}
+
+pub fn apply_extracted_metadata(move entry: AppEntry, move meta: ExtractedMetadata) -> AppEntry {
+    let out = entry
+    out.icon_path = meta.icon_path
+    out.desktop_file_path = meta.desktop_file_path
+    match move meta.desktop_entry {
+        .Some(desktop) => {
+            if !desktop.name.is_empty() {
+                out.name = desktop.name
+            }
+            out.description = desktop.comment
+            let version = desktop.x_keys.lookup_str("X-AppImage-Version") ?? ""
+            if !version.is_empty() {
+                out.version = .Some(version)
+            }
+            out.terminal = desktop.terminal
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn load_preview_metadata(move entry: AppEntry, settings: Settings) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ExtractError } {
+    let meta = extract_metadata(entry.file_path, settings.block_unsafe_extractor)?
+    apply_extracted_metadata(move entry, move meta)
+}
+
+pub fn load_preview_metadata_with_tools(move entry: AppEntry, extraction_root: str, block_unsafe_extractor: bool, tools: ExtractTools) -> AppEntry needs { std.sys.Fs, std.sys.Process } fails { ExtractError } {
+    let meta = extract_metadata_with_tools(entry.file_path, extraction_root, block_unsafe_extractor, tools)?
+    apply_extracted_metadata(move entry, move meta)
 }
 
 priv fn files_equal(a: str, b: str) -> bool needs { std.sys.Fs } {

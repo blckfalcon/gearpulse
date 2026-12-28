@@ -212,3 +212,27 @@ test "button labels are optically centered with cap trim" {
     let .Some(close_ix) = w.slab.shown.find(close_id) else { assert false; return }
     assert w.slab.shown.style[close_ix].text_trim is .Cap
 }
+
+test "installed list draws untrusted preview entry without touching disk" {
+    let apps: Vec<gearpulse.core.AppEntry> = [
+        gearpulse.core.AppEntry {
+            name: "Preview"
+            description: "Lazy metadata"
+            file_path: "/path/that/does/not/exist/Preview.AppImage"
+            version: .Some("0.1")
+            size: 2048u64
+            status: .NotInstalled
+            trusted: false
+            appimage_type: 2u8
+        },
+    ]
+    let s = State { apps: apps }
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let texts = painted_texts(w)
+    assert has_text(texts, "Preview")
+    assert has_text(texts, "Lazy metadata")
+    assert has_text(texts, "0.1 · 2.0 KB")
+}
