@@ -367,3 +367,245 @@ test "app config path follows XDG config home" {
         assert apps_config_path() == "/tmp/xdg/gearpulse/apps.json"
     }
 }
+
+test "desktop exec quoting uses freedesktop double quotes and round-trips" {
+    assert quote_exec_arg("simple") == "simple"
+    assert quote_exec_arg("/opt/app.AppImage") == "/opt/app.AppImage"
+    assert quote_exec_arg("") == r#""""#
+    assert quote_exec_arg("/opt/My App/app") == r#""/opt/My App/app""#
+    assert quote_exec_arg(r#"say "hi" $5 \x"#) == r#""say \"hi\" \$5 \\x""#
+    let raw = "a`b";
+    assert quote_exec_arg(raw) == r#""a\`b""#
+    let args: Vec<str> = ["--flag", "a b", ""]
+    assert join_exec_argv(args) == r#"--flag "a b" """#
+    let rebuilt = join_exec_argv(["app", r#"a "b" $c \d"#])
+    let tokens = tokenize_desktop_exec(rebuilt)
+    assert tokens.len() == 2u64
+    assert tokens[0] == "app"
+    assert tokens[1] == r#"a "b" $c \d"#
+}
+
+test "desktop exec tokenizer accepts single quotes" {
+    let tokens = tokenize_desktop_exec("'/opt/My App/app' 'say hi' '' plain")
+    assert tokens.len() == 4u64
+    assert tokens[0] == "/opt/My App/app"
+    assert tokens[1] == "say hi"
+    assert tokens[2] == ""
+    assert tokens[3] == "plain"
+    assert tokenize_desktop_exec("'env'")[0] == "env"
+}
+
+test "desktop exec extraction filters field codes and builds env prefixed commands" {
+    assert is_desktop_field_code("%f")
+    assert is_desktop_field_code("%F")
+    assert is_desktop_field_code("%u")
+    assert is_desktop_field_code("%U")
+    assert is_desktop_field_code("%i")
+    assert is_desktop_field_code("%c")
+    assert is_desktop_field_code("%k")
+    assert !is_desktop_field_code("%x")
+    assert !is_desktop_field_code("F")
+    let filtered = filter_field_codes(["one", "%F", "%u", "two"])
+    assert filtered.len() == 2u64
+    assert filtered[0] == "one"
+    assert filtered[1] == "two"
+    let parts = extract_exec_parts(r#"env FOO=bar "BAZ=two words" "/opt/My App/app" --flag %F %u --url=%u"#)
+    assert parts.env_vars.len() == 2u64
+    assert parts.env_vars[0] == "FOO=bar"
+    assert parts.env_vars[1] == "BAZ=two words"
+    assert parts.executable == "/opt/My App/app"
+    assert parts.arguments.len() == 2u64
+    assert parts.arguments[0] == "--flag"
+    assert parts.arguments[1] == "--url=%u"
+    let args: Vec<str> = ["--flag", "%F", "two words"]
+    let envs: Vec<str> = ["FOO=bar", "BAZ=two words"]
+    let command = build_exec_command("/opt/My App/app", args, envs)
+    assert command == r#"env FOO=bar "BAZ=two words" "/opt/My App/app" --flag "two words""#
+    let parsed = extract_exec_parts(command)
+    assert parsed.env_vars.len() == 2u64
+    assert parsed.executable == "/opt/My App/app"
+    assert parsed.arguments.len() == 2u64
+    assert parsed.arguments[1] == "two words"
+    let no_env = build_exec_command("/opt/app", ["%U"], [])
+    assert no_env == "/opt/app"
+}
+
+test "desktop integration env helpers add once and remove all" {
+    let envs: Vec<str> = ["A=1"]
+    assert add_desktop_integration_env(mut envs)
+    assert envs.len() == 2u64
+    assert envs[0] == "A=1"
+    assert envs[1] == "DESKTOPINTEGRATION=1"
+    assert !add_desktop_integration_env(mut envs)
+    assert envs.len() == 2u64
+    let existing_desktop: Vec<str> = ["DESKTOPINTEGRATION=0"]
+    assert !add_desktop_integration_env(mut existing_desktop)
+    assert existing_desktop.len() == 1u64
+    let many: Vec<str> = ["A=1", "DESKTOPINTEGRATION=1", "B=2", "DESKTOPINTEGRATION=0"]
+    assert remove_desktop_integration_env(mut many)
+    assert many.len() == 2u64
+    assert many[0] == "A=1"
+    assert many[1] == "B=2"
+    assert !remove_desktop_integration_env(mut many)
+}
+
+test "desktop value encoding round-trips escaped strings and render" {
+    assert encode_desktop_value("hello world") == "hello world"
+    assert encode_desktop_value("line1\nline2\tend\r\\slash") == r#"line1\nline2\tend\r\\slash"#
+    assert encode_desktop_value(" lead") == r#"\slead"#
+    assert encode_desktop_value("trail ") == r#"trail\s"#
+    assert encode_desktop_value("  ") == r#"\s\s"#
+    let text = "[Desktop Entry]\nName=Demo App\nComment= Say \"hi\"\nX-Empty=\n"
+    let file = parse_desktop_file(text)
+    let rendered = render_desktop_file(file)
+    let reparsed = parse_desktop_file(rendered)
+    assert reparsed == parse_desktop_file(text)
+    let custom = DesktopGroup { name: "Desktop Entry", entries: Map.new() }
+    custom.entries.insert("Name", encode_desktop_value("  weird\tname\nnext\\end  "))
+    let round = parse_desktop_file(render_desktop_file(DesktopFile { groups: [custom] })).desktop_entry()
+    assert round.name == "  weird\tname\nnext\\end  "
+}
+
+test "integrated desktop patches keys, actions and preserves unknown groups" {
+    let source = r#"[Desktop Entry]
+Type=Application
+Name=Demo App
+Name[de]=Demo Deutsch
+Comment=Great app
+Exec="/opt/src/demo" --flag %F
+TryExec=/opt/src/demo
+Icon=demo
+Terminal=false
+Actions=action1;
+X-Custom-Key=keep me
+
+[Desktop Action action1]
+Name=Action One
+Exec="/opt/src/demo" --new %U
+Icon=demo
+X-Action-Key=keep action
+
+[Other Group]
+Pattern=*.demo
+"#
+    let args: Vec<str> = ["--flag", "two words"]
+    let envs: Vec<str> = ["FOO=bar", "DESKTOPINTEGRATION=1"]
+    let options = DesktopIntegration {
+        appimage_path: "/home/u/Apps/Demo.AppImage"
+        icon: "/home/u/Apps/.icons/demo.png"
+        exec_arguments: args
+        env_variables: envs
+        version: "1.2.3"
+        update_logic: .Replace
+    }
+    let text = build_integrated_desktop(source, options)
+    let file = parse_desktop_file(text)
+    assert file.groups.len() == 3u64
+    assert file.groups[0].name == "Desktop Entry"
+    assert file.groups[1].name == "Desktop Action action1"
+    assert file.groups[2].name == "Other Group"
+    assert file.groups[2].entries.get_str("Pattern")? == "*.demo"
+    let entry = file.desktop_entry()
+    assert entry.name == "Demo App"
+    assert entry.localized_names.get_str("de")? == "Demo Deutsch"
+    assert entry.comment == "Great app"
+    assert entry.try_exec == "/home/u/Apps/Demo.AppImage"
+    assert entry.icon == "/home/u/Apps/.icons/demo.png"
+    assert entry.exec == "env FOO=bar DESKTOPINTEGRATION=1 /home/u/Apps/Demo.AppImage --flag \"two words\""
+    assert entry.x_keys.get_str("X-AppImage-Version")? == "1.2.3"
+    assert entry.x_keys.get_str("X-AppImage-Name")? == "Demo App"
+    assert entry.x_keys.get_str("X-Custom-Key")? == "keep me"
+    assert file.groups[1].entries.get_str("Exec")? == "/home/u/Apps/Demo.AppImage --new"
+    assert file.groups[1].entries.get_str("Icon")? == "/home/u/Apps/.icons/demo.png"
+    assert file.groups[1].entries.get_str("X-Action-Key")? == "keep action"
+    assert file.groups[1].entries.get_str("Name")? == "Action One"
+    let parsed_parts = extract_exec_parts(entry.exec)
+    assert parsed_parts.env_vars.len() == 2u64
+    assert parsed_parts.env_vars[0] == "FOO=bar"
+    assert parsed_parts.env_vars[1] == "DESKTOPINTEGRATION=1"
+    assert parsed_parts.executable == "/home/u/Apps/Demo.AppImage"
+    assert parsed_parts.arguments.len() == 2u64
+    assert parsed_parts.arguments[1] == "two words"
+}
+
+test "integrated desktop uses icon fallback and creates missing section" {
+    let source = "[Other Group]\nFoo=Bar\n"
+    let options = DesktopIntegration {
+        appimage_path: "/home/u/My Apps/App.AppImage"
+        exec_arguments: ["--x"]
+        version: "2.0"
+        update_logic: .Replace
+    }
+    let text = build_integrated_desktop(source, options)
+    let file = parse_desktop_file(text)
+    assert file.groups.len() == 2u64
+    assert file.groups[0].name == "Desktop Entry"
+    assert file.groups[1].name == "Other Group"
+    let entry = file.desktop_entry()
+    assert entry.icon == "applications-other"
+    assert entry.try_exec == "/home/u/My Apps/App.AppImage"
+    assert entry.exec == "env DESKTOPINTEGRATION=1 \"/home/u/My Apps/App.AppImage\" --x"
+    let parts = extract_exec_parts(entry.exec)
+    assert parts.env_vars.len() == 1u64
+    assert parts.env_vars[0] == "DESKTOPINTEGRATION=1"
+    assert parts.executable == "/home/u/My Apps/App.AppImage"
+    assert parts.arguments.len() == 1u64
+    assert parts.arguments[0] == "--x"
+}
+
+test "keep installs suffix Name with version or md5 fallback" {
+    assert keep_version("1.2.3", "abcdef123456") == "1.2.3"
+    assert keep_version("", "abcdef123456") == "abcdef"
+    assert keep_version("", "") == ""
+    assert keep_display_name("Demo", "1.2.3", "") == "Demo (1.2.3)"
+    assert keep_display_name("Demo", "", "abcdef123456") == "Demo (abcdef)"
+    assert keep_display_name("Demo", "", "") == "Demo"
+    let source = r#"[Desktop Entry]
+Type=Application
+Name=Demo
+Exec=/opt/demo %F
+"#
+    let keep = build_integrated_desktop(source, DesktopIntegration {
+        appimage_path: "/home/u/Apps/Demo.AppImage"
+        exec_arguments: []
+        version: ""
+        md5: "abcdef123456"
+        update_logic: .Keep
+    })
+    let keep_file = parse_desktop_file(keep)
+    let keep_entry = keep_file.desktop_entry()
+    assert keep_entry.name == "Demo (abcdef)"
+    assert keep_entry.x_keys.get_str("X-AppImage-Name")? == "Demo"
+    assert !keep_entry.x_keys.contains("X-AppImage-Version")
+    let keep_versioned = build_integrated_desktop(source, DesktopIntegration {
+        appimage_path: "/home/u/Apps/Demo.AppImage"
+        version: "3.4"
+        md5: "abcdef123456"
+        update_logic: .Keep
+    })
+    let versioned_file = parse_desktop_file(keep_versioned)
+    let versioned_entry = versioned_file.desktop_entry()
+    assert versioned_entry.name == "Demo (3.4)"
+    assert versioned_entry.x_keys.get_str("X-AppImage-Version")? == "3.4"
+    assert versioned_entry.x_keys.get_str("X-AppImage-Name")? == "Demo"
+}
+
+test "replacement update arguments keep customized values only" {
+    let new_defaults: Vec<str> = ["--new", "%U", "new value"]
+    let customized = resolve_update_arguments(r#"--custom "two words" %F"#, "--old", new_defaults)
+    assert customized.len() == 2u64
+    assert customized[0] == "--custom"
+    assert customized[1] == "two words"
+    let single_quoted = resolve_update_arguments("'--custom' 'x y'", "--old", new_defaults)
+    assert single_quoted.len() == 2u64
+    assert single_quoted[0] == "--custom"
+    assert single_quoted[1] == "x y"
+    let equals_default = resolve_update_arguments("--old", "--old", new_defaults)
+    assert equals_default.len() == 2u64
+    assert equals_default[0] == "--new"
+    assert equals_default[1] == "new value"
+    let empty_previous = resolve_update_arguments("", "--old", new_defaults)
+    assert empty_previous.len() == 2u64
+    assert empty_previous[0] == "--new"
+    assert empty_previous[1] == "new value"
+}

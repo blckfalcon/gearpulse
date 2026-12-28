@@ -187,13 +187,13 @@ pub fn tokenize_desktop_exec(command: str) -> Vec<str> {
     let args: Vec<str> = []
     let current = std.text.Builder.with_capacity(32)
     let in_token = false
-    let quoted = false
+    let quote = 0u8
     let i = 0u64
     while i < command.len() {
         let b = command.byte(i)
-        if quoted {
+        if quote == 34u8 {
             if b == 34u8 {
-                quoted = false
+                quote = 0u8
                 i += 1u64
             } else if b == 92u8 && i + 1u64 < command.len() {
                 let next = command.byte(i + 1u64)
@@ -209,6 +209,15 @@ pub fn tokenize_desktop_exec(command: str) -> Vec<str> {
                 current.push_scalar(decoded.c)
                 i += decoded.len
             }
+        } else if quote == 39u8 {
+            if b == 39u8 {
+                quote = 0u8
+                i += 1u64
+            } else {
+                let decoded = std.text.decode_char(command, i)
+                current.push_scalar(decoded.c)
+                i += decoded.len
+            }
         } else {
             if std.text.is_ascii_space(b) {
                 if in_token {
@@ -218,7 +227,11 @@ pub fn tokenize_desktop_exec(command: str) -> Vec<str> {
                 }
                 i += 1u64
             } else if b == 34u8 {
-                quoted = true
+                quote = 34u8
+                in_token = true
+                i += 1u64
+            } else if b == 39u8 {
+                quote = 39u8
                 in_token = true
                 i += 1u64
             } else {
@@ -237,4 +250,342 @@ pub fn tokenize_desktop_exec(command: str) -> Vec<str> {
 
 pub fn DesktopEntry.exec_argv(entry: DesktopEntry) -> Vec<str> {
     tokenize_desktop_exec(entry.exec)
+}
+
+pub fn is_desktop_field_code(token: str) -> bool {
+    if token.len() != 2u64 || token.byte(0u64) != 37u8 { return false }
+    let code = token.byte(1u64)
+    code == 102u8 || code == 70u8 || code == 117u8 || code == 85u8 || code == 105u8 || code == 99u8 || code == 107u8
+}
+
+pub fn filter_field_codes(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in args {
+        if !is_desktop_field_code(arg) {
+            out.push(arg.clone())
+        }
+    }
+    out
+}
+
+priv fn is_exec_reserved(b: u8) -> bool {
+    if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 || b == 92u8 || b == 62u8 || b == 60u8 || b == 126u8 || b == 124u8 || b == 38u8 || b == 59u8 || b == 36u8 || b == 42u8 || b == 63u8 || b == 35u8 || b == 40u8 || b == 41u8 || b == 96u8 {
+        return true
+    }
+    b < 32u8 || b == 127u8
+}
+
+pub fn quote_exec_arg(arg: str) -> str {
+    let needs_quote = arg.is_empty()
+    if !needs_quote {
+        let i = 0u64
+        while i < arg.len() {
+            if is_exec_reserved(arg.byte(i)) {
+                needs_quote = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    if !needs_quote { return arg.clone() }
+    let out = std.text.Builder.with_capacity(arg.len() + 2u64)
+    out.push_scalar(34u32)
+    let i = 0u64
+    while i < arg.len() {
+        let b = arg.byte(i)
+        if b == 34u8 || b == 92u8 || b == 36u8 || b == 96u8 {
+            out.push_scalar(92u32)
+            out.push_scalar(b.to_u32())
+            i += 1u64
+        } else {
+            let decoded = std.text.decode_char(arg, i)
+            out.push_scalar(decoded.c)
+            i += decoded.len
+        }
+    }
+    out.push_scalar(34u32)
+    out.finish()
+}
+
+pub fn join_exec_argv(argv: [str]) -> str {
+    let parts: Vec<str> = []
+    for arg in argv {
+        parts.push(quote_exec_arg(arg))
+    }
+    std.text.join(parts, " ")
+}
+
+@derive(Eq, Show, std.Default)
+pub struct ExecParts {
+    pub env_vars: Vec<str> = []
+    pub executable: str = ""
+    pub arguments: Vec<str> = []
+}
+
+pub fn extract_exec_parts(command: str) -> ExecParts {
+    let parts = ExecParts {}
+    for token in tokenize_desktop_exec(command) {
+        if token == "env" || is_desktop_field_code(token) { continue }
+        if token.contains("=") && !token.starts_with("/") && !token.starts_with("-") {
+            parts.env_vars.push(token.clone())
+        } else if parts.executable.is_empty() && !token.starts_with("-") {
+            parts.executable = token.clone()
+        } else {
+            parts.arguments.push(token.clone())
+        }
+    }
+    parts
+}
+
+pub fn build_exec_command(executable: str, arguments: [str], env_variables: [str]) -> str {
+    let tokens: Vec<str> = []
+    let env_tokens: Vec<str> = []
+    for env in env_variables {
+        if !env.is_empty() {
+            env_tokens.push(quote_exec_arg(env))
+        }
+    }
+    if !env_tokens.is_empty() {
+        tokens.push("env")
+        for token in env_tokens {
+            tokens.push(token.clone())
+        }
+    }
+    tokens.push(quote_exec_arg(executable))
+    for arg in filter_field_codes(arguments) {
+        tokens.push(quote_exec_arg(arg))
+    }
+    std.text.join(tokens, " ")
+}
+
+pub fn resolve_update_arguments(previous_arguments: str, previous_default_arguments: str, new_default_arguments: [str]) -> Vec<str> {
+    if !previous_arguments.is_empty() && previous_arguments != previous_default_arguments {
+        return filter_field_codes(tokenize_desktop_exec(previous_arguments))
+    }
+    filter_field_codes(new_default_arguments)
+}
+
+pub fn add_desktop_integration_env(mut envs: Vec<str>) -> bool {
+    let i = 0u64
+    while i < envs.len() {
+        if envs[i].starts_with("DESKTOPINTEGRATION=") { return false }
+        i += 1u64
+    }
+    envs.push("DESKTOPINTEGRATION=1")
+    true
+}
+
+pub fn remove_desktop_integration_env(mut envs: Vec<str>) -> bool {
+    let changed = false
+    let kept: Vec<str> = []
+    let i = 0u64
+    while i < envs.len() {
+        let value = envs.get_cloned(i) ?? ""
+        if value.starts_with("DESKTOPINTEGRATION=") {
+            changed = true
+        } else {
+            kept.push(value)
+        }
+        i += 1u64
+    }
+    envs.clear()
+    for value in kept {
+        envs.push(value.clone())
+    }
+    changed
+}
+
+pub fn keep_version(version: str, md5: str) -> str {
+    if !version.is_empty() { return version.clone() }
+    if md5.len() >= 6u64 {
+        md5[0..6].clone()
+    } else {
+        md5.clone()
+    }
+}
+
+pub fn keep_display_name(name: str, version: str, md5: str) -> str {
+    let suffix = keep_version(version, md5)
+    if name.is_empty() || suffix.is_empty() { return name.clone() }
+    "${name} (${suffix})"
+}
+
+pub fn encode_desktop_value(value: str) -> str {
+    let out = std.text.Builder.with_capacity(value.len())
+    let start = 0u64
+    while start < value.len() && value.byte(start) == 32u8 {
+        start += 1u64
+    }
+    let end = value.len()
+    while end > start && value.byte(end - 1u64) == 32u8 {
+        end -= 1u64
+    }
+    let i = 0u64
+    while i < value.len() {
+        if i < start || i >= end {
+            out.push_scalar(92u32)
+            out.push_scalar(115u32)
+            i += 1u64
+            continue
+        }
+        let b = value.byte(i)
+        if b == 92u8 {
+            out.push_scalar(92u32)
+            out.push_scalar(92u32)
+            i += 1u64
+        } else if b == 10u8 {
+            out.push_scalar(92u32)
+            out.push_scalar(110u32)
+            i += 1u64
+        } else if b == 9u8 {
+            out.push_scalar(92u32)
+            out.push_scalar(116u32)
+            i += 1u64
+        } else if b == 13u8 {
+            out.push_scalar(92u32)
+            out.push_scalar(114u32)
+            i += 1u64
+        } else {
+            let decoded = std.text.decode_char(value, i)
+            out.push_scalar(decoded.c)
+            i += decoded.len
+        }
+    }
+    out.finish()
+}
+
+pub fn render_desktop_file(file: DesktopFile) -> str {
+    let out = std.text.Builder.with_capacity(128)
+    let first = true
+    for group in file.groups {
+        if !first { out.push_scalar(10u32) }
+        first = false
+        out.push_scalar(91u32)
+        out.push_str(group.name)
+        out.push_scalar(93u32)
+        out.push_scalar(10u32)
+        for pair in group.entries.entries() {
+            out.push_str(pair.0)
+            out.push_scalar(61u32)
+            out.push_str(pair.1)
+            out.push_scalar(10u32)
+        }
+    }
+    out.finish()
+}
+
+priv fn set_desktop_entry_value(entries: Map<str, str>, key: str, value: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let found = false
+    for pair in entries.entries() {
+        if pair.0 == key {
+            out.insert(key.clone(), value.clone())
+            found = true
+        } else {
+            out.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    if !found {
+        out.insert(key.clone(), value.clone())
+    }
+    out
+}
+
+@derive(Eq, Show, std.Default)
+pub struct DesktopIntegration {
+    pub appimage_path: str = ""
+    pub icon: str = ""
+    pub exec_arguments: Vec<str> = []
+    pub env_variables: Vec<str> = []
+    pub version: str = ""
+    pub md5: str = ""
+    pub update_logic: UpdateLogic = .Replace
+}
+
+priv struct MainGroupPatch {
+    keep_name: str
+    appimage_path: str
+    main_exec: str
+    icon: str
+    version: str
+    source_name: str
+}
+
+priv fn patch_main_group(entries: Map<str, str>, patch: MainGroupPatch) -> DesktopGroup {
+    let patched = entries.clone()
+    if !patch.keep_name.is_empty() {
+        patched = set_desktop_entry_value(patched, "Name", encode_desktop_value(patch.keep_name))
+    }
+    patched = set_desktop_entry_value(patched, "TryExec", encode_desktop_value(patch.appimage_path))
+    patched = set_desktop_entry_value(patched, "Exec", encode_desktop_value(patch.main_exec))
+    patched = set_desktop_entry_value(patched, "Icon", encode_desktop_value(patch.icon))
+    if !patch.version.is_empty() {
+        patched = set_desktop_entry_value(patched, "X-AppImage-Version", encode_desktop_value(patch.version))
+    }
+    if !patch.source_name.is_empty() {
+        patched = set_desktop_entry_value(patched, "X-AppImage-Name", encode_desktop_value(patch.source_name))
+    }
+    DesktopGroup { name: "Desktop Entry", entries: patched }
+}
+
+priv fn patch_action_group(group: DesktopGroup, appimage_path: str, icon: str) -> DesktopGroup {
+    let entries = group.entries.clone()
+    let raw_exec = entries.lookup_str("Exec") ?? ""
+    let decoded_exec = decode_desktop_value(raw_exec)
+    let parts = extract_exec_parts(decoded_exec)
+    let argv: Vec<str> = []
+    argv.push(appimage_path.clone())
+    for arg in parts.arguments {
+        argv.push(arg.clone())
+    }
+    let action_exec = join_exec_argv(argv)
+    entries = set_desktop_entry_value(entries, "Exec", encode_desktop_value(action_exec))
+    entries = set_desktop_entry_value(entries, "Icon", encode_desktop_value(icon))
+    DesktopGroup { name: group.name.clone(), entries }
+}
+
+pub fn build_integrated_desktop(source_text: str, options: DesktopIntegration) -> str {
+    let file = parse_desktop_file(source_text)
+    let source_entry = file.desktop_entry()
+    let source_name = source_entry.name.clone()
+    let icon = if options.icon.is_empty() { "applications-other" } else { options.icon.clone() }
+    let env_vars = options.env_variables.clone()
+    add_desktop_integration_env(mut env_vars)
+    let main_exec = build_exec_command(options.appimage_path, options.exec_arguments, env_vars)
+    let keep_name = if options.update_logic == .Keep && !source_name.is_empty() {
+        keep_display_name(source_name, options.version, options.md5)
+    } else {
+        ""
+    }
+    let main_patch = MainGroupPatch {
+        keep_name: keep_name.clone()
+        appimage_path: options.appimage_path.clone()
+        main_exec: main_exec.clone()
+        icon: icon.clone()
+        version: options.version.clone()
+        source_name: source_name.clone()
+    }
+    let groups: Vec<DesktopGroup> = []
+    let found_main = false
+    for group in file.groups {
+        if group.name == "Desktop Entry" {
+            found_main = true
+            groups.push(patch_main_group(group.entries, main_patch))
+        } else if group.name.starts_with("Desktop Action ") {
+            groups.push(patch_action_group(group, options.appimage_path, icon))
+        } else {
+            groups.push(group.clone())
+        }
+    }
+    if !found_main {
+        let empty: Map<str, str> = Map.new()
+        let main_group = patch_main_group(empty, main_patch)
+        let ordered: Vec<DesktopGroup> = []
+        ordered.push(main_group)
+        for group in groups {
+            ordered.push(group.clone())
+        }
+        return render_desktop_file(DesktopFile { groups: ordered })
+    }
+    render_desktop_file(DesktopFile { groups })
 }
