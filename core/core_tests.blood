@@ -102,3 +102,93 @@ test "entry info line joins version and size" {
     let without = AppEntry { name: "Tool", file_path: "/a/tool.AppImage", size: 2048u64 }
     assert without.info_line() == "2.0 KB"
 }
+
+test "app config key hashes the app path with md5" {
+    assert app_config_key("") == "d41d8cd98f00b204e9800998ecf8427e"
+    assert app_config_key("/tmp/Apps/demo.AppImage") == "c382564da6ee95ed8a401bb75c8cc92c"
+}
+
+test "save_settings_if_changed skips unchanged settings and persists changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-settings-save")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("settings.json")?
+        let first = Settings { appimages_default_folder: "~/Apps" }
+        assert save_settings_if_changed(path, Settings {}, first)?
+        assert load_settings(path) == first
+        std.sys.write_text(path, "marker")?
+        assert !save_settings_if_changed(path, first, first)?
+        assert std.sys.Fs.read_text(path)? == "marker"
+        std.sys.write_text(path, std.json.encode(first))?
+        let second = Settings { appimages_default_folder: "~/Apps", debug_logs: true }
+        assert save_settings_if_changed(path, first, second)?
+        assert load_settings(path) == second
+    }
+}
+
+test "app config round-trips per path and keeps other apps intact" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-app-config")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("config/gearpulse/apps.json")?
+        let app_path = dir.join("Apps/Demo.AppImage")?
+        let options: Map<str, str> = Map.new()
+        options.insert("repository", "owner/demo")
+        options.insert("prerelease", "false")
+        let config = AppConfig {
+            folder: "/home/user/Apps"
+            website: "https://example.com/demo"
+            exec_arguments: "--flag value"
+            default_exec_arguments: "--flag value"
+            env_variables: ["FOO=bar", "DESKTOPINTEGRATION=1"]
+            update_manager: .Some(UpdateManagerConfig { manager: "github", options })
+        }
+        set_app_config(path, app_path, config)?
+        assert get_app_config(path, app_path) == config
+        assert get_app_config(path, "/other/app.AppImage") == AppConfig {}
+        let other = AppConfig { website: "https://other.example" }
+        set_app_config(path, "/other/app.AppImage", other)?
+        assert get_app_config(path, app_path) == config
+        assert get_app_config(path, "/other/app.AppImage") == other
+        assert load_app_configs(path).len() == 2
+        delete_app_config(path, app_path)?
+        assert get_app_config(path, app_path) == AppConfig {}
+        assert get_app_config(path, "/other/app.AppImage") == other
+        delete_app_config(path, app_path)?
+        assert load_app_configs(path).len() == 1
+    }
+}
+
+test "corrupted app config files fall back to defaults" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-app-config-bad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("config/gearpulse/apps.json")?
+        std.sys.Fs.make_dir_all(dir.join("config/gearpulse")?)?
+        std.sys.Fs.write(path, std.bytes.of_str("not json"))?
+        assert load_app_configs(path).len() == 0
+        assert get_app_config(path, "/x") == AppConfig {}
+        std.sys.Fs.write(path, std.bytes.of_str("{\"abc\":{\"env_variables\":\"bad\"}}"))?
+        assert load_app_configs(path).len() == 0
+        std.sys.write_text(path, "   ")?
+        assert load_app_configs(path).len() == 0
+        let bad: Vec<u8> = [0xffu8]
+        std.sys.Fs.write(path, bad)?
+        assert load_app_configs(path).len() == 0
+        let recovered = AppConfig { website: "https://example.com" }
+        set_app_config(path, "/x", recovered)?
+        assert get_app_config(path, "/x") == recovered
+    }
+}
+
+test "app config path follows XDG config home" {
+    let home_env = std.sys.EnvMap.from([("HOME", "/home/tester")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env = std.sys.Env.Fixed(home_env) } {
+        assert app_config_dir() == "/home/tester/.config/gearpulse"
+        assert apps_config_path() == "/home/tester/.config/gearpulse/apps.json"
+    }
+    let xdg_env = std.sys.EnvMap.from([("HOME", "/home/tester"), ("XDG_CONFIG_HOME", "/tmp/xdg")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env = std.sys.Env.Fixed(xdg_env) } {
+        assert apps_config_path() == "/tmp/xdg/gearpulse/apps.json"
+    }
+}

@@ -20,12 +20,16 @@ priv fn state_dir() -> str needs { std.sys.Env } {
     std.sys.state_dir() ?? std.path.join(home_dir(), ".local/state")
 }
 
-priv fn app_config_dir() -> str needs { std.sys.Env } {
+pub fn app_config_dir() -> str needs { std.sys.Env } {
     std.path.join(config_dir(), "gearpulse")
 }
 
 pub fn settings_path() -> str needs { std.sys.Env } {
     std.path.join(app_config_dir(), "settings.json")
+}
+
+pub fn apps_config_path() -> str needs { std.sys.Env } {
+    std.path.join(app_config_dir(), "apps.json")
 }
 
 priv fn applications_dir() -> str needs { std.sys.Env } {
