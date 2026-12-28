@@ -1,0 +1,151 @@
+namespace gearpulse.core
+
+@derive(Copy, Eq, Show)
+pub enum UninstallFailure {
+    Io
+    NotInstalled
+}
+
+@derive(Eq, Show)
+pub struct UninstallError {
+    pub failure: UninstallFailure
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct UninstallPaths {
+    pub applications_dir: str
+    pub apps_config_path: str
+}
+
+@derive(Eq, Show)
+pub struct UninstallTools {
+    pub gio: str = "gio"
+    pub update_desktop_database: str = "update-desktop-database"
+}
+
+@derive(Copy)
+pub struct UninstallOptions {
+    pub force_delete: bool = false
+}
+
+pub fn uninstall_app(move entry: AppEntry, move options: UninstallOptions) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { UninstallError } {
+    let paths = UninstallPaths {
+        applications_dir: applications_dir()
+        apps_config_path: apps_config_path()
+    }
+    uninstall_app_with(move entry, move options, paths, UninstallTools {})?
+}
+
+pub fn uninstall_app_with(move entry: AppEntry, move options: UninstallOptions, paths: UninstallPaths, tools: UninstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process } fails { UninstallError } {
+    if entry.status != .Installed && entry.status != .Uninstalling {
+        fail UninstallError { failure: .NotInstalled, message: "App is not installed: ${entry.file_path}" }
+    }
+
+    let app_path = entry.file_path.clone()
+    let desktop_path = match entry.desktop_file_path {
+        .Some(path) if !path.is_empty() => path.clone()
+        _ => ""
+    }
+
+    let icon_candidates: Vec<str> = []
+    match entry.icon_path {
+        .Some(path) if !path.is_empty() => uninstall_push_unique_path(mut icon_candidates, path)
+        _ => {}
+    }
+    if !desktop_path.is_empty() {
+        let desktop_text = read_desktop_text_quiet(desktop_path)
+        if !desktop_text.is_empty() {
+            let desktop = parse_desktop_entry(desktop_text)
+            if desktop.icon.starts_with("/") {
+                uninstall_push_unique_path(mut icon_candidates, desktop.icon)
+            }
+        }
+    }
+
+    if options.force_delete {
+        remove_path(app_path, "AppImage")?
+    } else {
+        trash_path(app_path, tools.gio) catch {
+            std.sys.IoError { .. } => fail UninstallError { failure: .Io, message: "Cannot remove AppImage: ${app_path}" }
+        }
+    }
+
+    if !desktop_path.is_empty() && is_desktop_in_applications(desktop_path, paths.applications_dir) {
+        remove_path(desktop_path, "desktop entry")?
+    }
+
+    for icon in icon_candidates {
+        if is_copied_icon(icon) {
+            remove_path(icon, "app icon")?
+        }
+    }
+
+    delete_app_config(paths.apps_config_path, app_path) catch {
+        std.sys.IoError { .. } => fail UninstallError { failure: .Io, message: "Cannot remove app configuration: ${paths.apps_config_path}" }
+    }
+
+    uninstall_refresh_desktop_database(tools, paths.applications_dir)
+
+    let updated = entry
+    updated.status = .NotInstalled
+    updated.desktop_file_path = .None
+    updated.icon_path = .None
+    updated
+}
+
+priv fn remove_path(path: str, label: str) -> () needs { std.sys.Fs } fails { UninstallError } {
+    std.sys.Fs.remove_tree(path) catch {
+        std.sys.IoError { .. } => fail UninstallError { failure: .Io, message: "Cannot remove ${label}: ${path}" }
+    }
+}
+
+priv fn read_desktop_text_quiet(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+}
+
+priv fn uninstall_push_unique_path(mut out: Vec<str>, path: str) {
+    for existing in out {
+        if existing == path { return }
+    }
+    out.push(path.clone())
+}
+
+priv fn path_parent(path: str) -> str {
+    std.path.parent(path) catch { std.NotFound { .. } => return "" }
+}
+
+priv fn path_base(path: str) -> str {
+    std.path.file_name(path) catch { std.NotFound { .. } => return "" }
+}
+
+priv fn is_desktop_in_applications(desktop_path: str, applications_dir: str) -> bool {
+    if applications_dir.is_empty() || !desktop_path.ends_with(".desktop") { return false }
+    let parent = path_parent(std.path.normalize(desktop_path))
+    parent == std.path.normalize(applications_dir)
+}
+
+priv fn is_copied_icon(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    let current = path_parent(std.path.normalize(path))
+    while !current.is_empty() && current != "/" {
+        if path_base(current) == ".icons" { return true }
+        let next = path_parent(current)
+        if next == current || next.is_empty() { return false }
+        current = next
+    }
+    false
+}
+
+priv fn uninstall_refresh_desktop_database(tools: UninstallTools, applications_dir: str) needs { std.sys.Process } {
+    let cmd = std.sys.command(tools.update_desktop_database)
+    std.sys.arg(mut cmd, applications_dir)
+    std.sys.arg(mut cmd, "-q")
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return
+        std.sys.Nonzero { .. } => return
+    }
+}

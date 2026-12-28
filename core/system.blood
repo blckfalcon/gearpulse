@@ -46,3 +46,24 @@ pub fn log_line(settings: Settings, message: str, debug: bool) -> () needs { std
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
 }
+
+pub fn trash_path(path: str, gio_tool: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let exists = std.sys.Fs.exists(path)?
+    if !exists { return }
+    let cmd = std.sys.command(gio_tool)
+    std.sys.arg(mut cmd, "trash")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, path)
+    let trashed = try {
+        let _out = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+    if trashed {
+        let still_exists = std.sys.Fs.exists(path)?
+        if !still_exists { return }
+    }
+    std.sys.Fs.remove_tree(path)?
+}
