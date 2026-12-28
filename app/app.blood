@@ -32,6 +32,7 @@ pub struct State {
     pub settings: gearpulse.core.Settings = gearpulse.core.Settings {}
     pub appimages_dir: str = "~/AppImages"
     pub apps: Vec<gearpulse.core.AppEntry> = []
+    pub icons: Map<str, IconTexture> = Map.new()
     pub screen: Screen = .Installed
     pub menu_open: bool = false
     pub search_open: bool = false
@@ -383,7 +384,7 @@ priv fn draw_apps_card(mut v: ui.View<Msg>, s: State, p: Palette) {
         for i in 0..s.apps.len() {
             let entry = s.apps[i]
             if matches_query(entry, s.search_query) {
-                draw_app_row(mut v, i, entry, p)
+                draw_app_row(mut v, i, entry, s, p)
                 seen += 1u64
                 if seen < total {
                     v.rect("row_divider_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
@@ -399,7 +400,7 @@ priv fn app_initial(name: str) -> str {
     std.text.upper(name[0..d.len].clone())
 }
 
-priv fn draw_app_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppEntry, p: Palette) {
+priv fn draw_app_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppEntry, s: State, p: Palette) {
     let row_st = v.style(ui.Style {
         bg: .Some(p.card_bg)
         hover_bg: .Some(p.row_hover)
@@ -409,6 +410,7 @@ priv fn draw_app_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppE
     let tile_st = v.style(ui.Style {
         bg: .Some(p.app_tile_bg)
         radius: 10.0
+        clip_children: true
     })
     let letter_st = v.style(ui.Style {
         color: .Some(p.accent)
@@ -426,10 +428,20 @@ priv fn draw_app_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppE
         color: .Some(p.faint)
         font: ui.Font.sized(12.0, ui.FACE_REGULAR)
     })
-    let initial = app_initial(entry.name)
     v.row_ix(index, ui.Box { w: .Fill, h: .Fixed(72.0), style: row_st, align: .Center, gap: 12.0 }) { mut v =>
-        v.row("tile", ui.Box { w: .Fixed(44.0), h: .Fixed(44.0), style: tile_st, align: .Center, justify: .Center }) { mut v =>
-            v.text("letter", initial, letter_st)
+        v.row("tile", ui.Box { w: .Fixed(ROW_ICON_POINTS), h: .Fixed(ROW_ICON_POINTS), style: tile_st, align: .Center, justify: .Center }) { mut v =>
+            let show_icon = false
+            if s.icons.get_view_str(entry.file_path) is .Some(texture) {
+                if !texture.image.is_none() {
+                    let (iw, ih) = fit_icon_size(texture.width, texture.height, ROW_ICON_POINTS)
+                    v.image("icon", ui.Size { w: iw, h: ih }, texture.image)
+                    v.decorative()
+                    show_icon = true
+                }
+            }
+            if !show_icon {
+                v.text("letter", app_initial(entry.name), letter_st)
+            }
         }
         v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
             v.text("name", entry.name, name_st)
@@ -600,9 +612,56 @@ priv fn draw_notice(mut v: ui.View<Msg>, s: State, p: Palette) {
     }
 }
 
-pub fn run(move state: State) -> u8 needs { ui.WindowHost } {
-    ui.app.run("Gear Pulse", 700.0, 700.0, state, draw,
-        |mut st: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
-            on(mut st, move msg, mut cmds)
-        })
+pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = move state
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "Gear Pulse", 700.0, 700.0)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        sync_app_icons(mut s, mut lw.sh)
+                        draw(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    on(mut s, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => { pump = .Done }
+            }
+        }
+        clean = true
+    }
+    0u8
 }

@@ -314,8 +314,20 @@ priv fn strip_leading_slashes(raw: str) -> str {
     out
 }
 
+priv fn read_kind_prefix(path: str, max_bytes: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File || st.len == 0u64 { return .None }
+    let want = std.num.min<u64>(st.len, max_bytes)
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let n = std.sys.Fs.read_at(fd, 0u64, want, mut buf) catch { std.sys.IoError { .. } => return .None }
+    if n == 0u64 { return .None }
+    .Some(buf)
+}
+
 priv fn detect_image_kind(path: str) -> Option<str> needs { std.sys.Fs } {
-    let prefix = std.sys.Fs.read_regular_bounded(path, 512u64) catch { std.sys.IoError { .. } => return .None }
+    let prefix = read_kind_prefix(path, 512u64) ?? return .None
     let bytes = prefix.view_of()
     if bytes.len() >= 8u64
         && bytes[0] == 0x89u8

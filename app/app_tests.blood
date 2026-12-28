@@ -213,6 +213,100 @@ test "button labels are optically centered with cap trim" {
     assert w.slab.shown.style[close_ix].text_trim is .Cap
 }
 
+test "installed row falls back to the initial-letter tile without an icon" {
+    let apps: Vec<gearpulse.core.AppEntry> = [
+        gearpulse.core.AppEntry { name: "demo", file_path: "/a/demo.AppImage", size: 2048u64 },
+    ]
+    let s = State { apps: apps }
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let texts = painted_texts(w)
+    assert w.slab.v.decl.images.len() == 0u64
+    assert has_text(texts, "D")
+    assert has_text(texts, "demo")
+}
+
+test "installed row renders an uploaded icon texture instead of its letter" {
+    let apps: Vec<gearpulse.core.AppEntry> = [
+        gearpulse.core.AppEntry {
+            name: "demo"
+            file_path: "/a/demo.AppImage"
+            version: .Some("1.0")
+            size: 2048u64
+        },
+    ]
+    let s = State { apps: apps }
+    let signature = app_icon_signature(s.apps[0])
+    s.icons.insert("/a/demo.AppImage", IconTexture {
+        signature: signature.clone()
+        image: ui.ImageId { raw: 7u32 }
+        width: 2u64
+        height: 4u64
+    })
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let texts = painted_texts(w)
+    assert w.slab.v.decl.images.len() == 1u64
+    assert w.slab.v.decl.images[0].image.raw == 7u32
+    assert !has_text(texts, "D")
+    assert fit_icon_size(2u64, 4u64, 44.0) == (22.0, 44.0)
+    assert fit_icon_size(0u64, 0u64, 44.0) == (44.0, 44.0)
+
+    s.apps[0].version = .Some("2.0")
+    s.apps[0].icon_path = .Some("/cache/reloaded/icon.svg")
+    let reloaded_signature = app_icon_signature(s.apps[0])
+    assert reloaded_signature != signature
+    s.icons.insert("/a/demo.AppImage", IconTexture {
+        signature: reloaded_signature
+        image: ui.ImageId { raw: 8u32 }
+        width: 2u64
+        height: 2u64
+    })
+    let w2 = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w2.prefer(.Instant)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(s, mut sh2, ui.OutlineText {}, draw)
+    assert w2.slab.v.decl.images.len() == 1u64
+    assert w2.slab.v.decl.images[0].image.raw == 8u32
+}
+
+test "icon cache signatures change when reloaded metadata changes version or icon path" {
+    let application = gearpulse.core.AppEntry {
+        name: "demo"
+        file_path: "/a/demo.AppImage"
+        icon_path: .Some("/cache/old/icon.png")
+        version: .Some("1.0")
+    }
+    let old_signature = app_icon_signature(application)
+    let reloaded = gearpulse.core.AppEntry {
+        name: "demo"
+        file_path: "/a/demo.AppImage"
+        icon_path: .Some("/cache/new/icon.svg")
+        version: .Some("2.0")
+    }
+    let new_signature = app_icon_signature(reloaded)
+    assert old_signature != new_signature
+
+    provide { std.sys.Host, ui.WindowHost } {
+        let s = State { apps: [application] }
+        s.icons.insert("/a/demo.AppImage", IconTexture {
+            signature: old_signature
+            image: ui.ImageId { raw: 3u32 }
+            width: 2u64
+            height: 2u64
+        })
+        s.apps[0].icon_path = .Some("/cache/new/icon.svg")
+        s.apps[0].version = .Some("2.0")
+        let sh = ui.Window.headless(.Dark)
+        sync_app_icons(mut s, mut sh)
+        assert s.icons.get_view_str("/a/demo.AppImage") is .None
+    }
+}
+
 test "installed list draws untrusted preview entry without touching disk" {
     let apps: Vec<gearpulse.core.AppEntry> = [
         gearpulse.core.AppEntry {

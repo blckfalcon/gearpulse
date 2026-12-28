@@ -1,0 +1,98 @@
+namespace gearpulse.app
+
+pub const APP_ICON_PIXEL_SIZE: u64 = 128u64
+pub const ROW_ICON_POINTS: f32 = 44.0
+
+pub struct IconTexture {
+    pub signature: str
+    pub image: ui.ImageId
+    pub width: u64
+    pub height: u64
+}
+
+pub fn app_icon_signature(entry: gearpulse.core.AppEntry) -> str {
+    let version = match entry.version {
+        .Some(found) => found.clone()
+        .None => ""
+    }
+    let icon = match entry.icon_path {
+        .Some(found) => found.clone()
+        .None => ""
+    }
+    let desktop = match entry.desktop_file_path {
+        .Some(found) => found.clone()
+        .None => ""
+    }
+    "${entry.file_path}|${version}|${icon}|${desktop}"
+}
+
+pub fn fit_icon_size(width: u64, height: u64, box_pt: f32) -> (f32, f32) {
+    if width == 0u64 || height == 0u64 { return (box_pt, box_pt) }
+    let scale = std.num.min<f32>(box_pt / width.to_f32(), box_pt / height.to_f32())
+    (width.to_f32() * scale, height.to_f32() * scale)
+}
+
+pub fn sync_app_icons(mut state: State, mut sh: ui.Window) needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
+    let roots: Vec<str> = []
+    let roots_loaded = false
+    let index = 0u64
+    while index < state.apps.len() {
+        let entry = state.apps[index]
+        let signature = app_icon_signature(entry)
+        let existing_image = ui.ImageId.none()
+        let current = false
+        if state.icons.get_view_str(entry.file_path) is .Some(texture) {
+            if texture.signature == signature {
+                current = true
+            } else {
+                existing_image = texture.image
+            }
+        }
+        index += 1u64
+        if current { continue }
+        if !roots_loaded {
+            let found = gearpulse.core.default_icon_roots()
+            for root in move found {
+                roots.push(root)
+            }
+            roots_loaded = true
+        }
+        let loaded = gearpulse.core.load_icon(entry, roots, APP_ICON_PIXEL_SIZE)
+        if loaded is .Some(data) {
+            let image = if existing_image.is_none() {
+                sh.upload_image(data.rgba.view_of(), data.width, data.height)
+            } else {
+                sh.replace_image(existing_image, data.rgba.view_of(), data.width, data.height)
+            }
+            if image.is_none() {
+                if !existing_image.is_none() { sh.release_image(existing_image) }
+                let _ = state.icons.remove(entry.file_path.clone())
+            } else {
+                state.icons.insert(entry.file_path.clone(), IconTexture {
+                    signature: signature.clone()
+                    image
+                    width: data.width
+                    height: data.height
+                })
+            }
+        } else {
+            if !existing_image.is_none() { sh.release_image(existing_image) }
+            let _ = state.icons.remove(entry.file_path.clone())
+        }
+    }
+
+    let stale: Vec<str> = []
+    for key in state.icons.keys_view() {
+        let present = false
+        for entry in state.apps {
+            if entry.file_path == key { present = true }
+        }
+        if !present { stale.push(key.clone()) }
+    }
+    for key in stale {
+        if state.icons.get_view_str(key) is .Some(texture) {
+            sh.release_image(texture.image)
+        }
+        let _ = state.icons.remove(key)
+    }
+}

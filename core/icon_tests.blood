@@ -1,0 +1,204 @@
+namespace gearpulse.core
+
+priv fn icon_write_text(base: str, rel: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(base, rel)
+    if std.path.parent_view(path) is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn icon_write_bytes(base: str, rel: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(base, rel)
+    if std.path.parent_view(path) is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn red_png() -> Vec<u8> {
+    let raw: [u8; 74] = [
+        0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8,
+        0x08u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x72u8, 0xb6u8, 0x0du8,
+        0x24u8, 0x00u8, 0x00u8, 0x00u8, 0x11u8, 0x49u8, 0x44u8, 0x41u8,
+        0x54u8, 0x78u8, 0x9cu8, 0x63u8, 0xf8u8, 0xcfu8, 0xc0u8, 0xf0u8,
+        0x1fu8, 0x84u8, 0x19u8, 0x60u8, 0x0cu8, 0x00u8, 0x47u8, 0xcau8,
+        0x07u8, 0xf9u8, 0x67u8, 0x59u8, 0x6eu8, 0xb7u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x49u8, 0x45u8, 0x4eu8, 0x44u8, 0xaeu8, 0x42u8,
+        0x60u8, 0x82u8,
+    ]
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 74u64 {
+        out.push(raw[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn red_svg() -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"#ff0000\"/></svg>"
+}
+
+priv fn hidden_svg() -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><text x=\"0\" y=\"8\">no vector text</text></svg>"
+}
+
+priv fn png_source(path: str) -> IconSource {
+    IconSource { path: path.clone(), format: .Raster }
+}
+
+priv fn svg_source(path: str) -> IconSource {
+    IconSource { path: path.clone(), format: .Svg }
+}
+
+test "icon candidates follow desktop path, extracted icon, then theme lookup" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-icon-candidates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+
+        let desktop_icon = std.path.join(root, "desktop-icon.png")
+        std.sys.Fs.write(desktop_icon, red_png())?
+        let extracted = std.path.join(root, "cache/icon.png")
+        icon_write_bytes(root, "cache/icon.png", red_png())?
+        let theme_root = std.path.join(root, "theme")
+        let theme_icon = std.path.join(theme_root, "hicolor/256x256/apps/demo.png")
+        icon_write_bytes(root, "theme/hicolor/256x256/apps/demo.png", red_png())?
+
+        let desktop_abs = std.path.join(root, "apps/abs.desktop")
+        icon_write_text(root, "apps/abs.desktop", "[Desktop Entry]\nType=Application\nName=Abs\nIcon=${desktop_icon}\nExec=/bin/true\n")?
+        let desktop_name = std.path.join(root, "apps/name.desktop")
+        icon_write_text(root, "apps/name.desktop", "[Desktop Entry]\nType=Application\nName=Named\nIcon=demo\nExec=/bin/true\n")?
+
+        let roots: Vec<str> = []
+        roots.push(theme_root.clone())
+
+        let abs_entry = AppEntry {
+            name: "Abs"
+            file_path: "/apps/abs.AppImage"
+            desktop_file_path: .Some(desktop_abs)
+            icon_path: .Some(extracted.clone())
+        }
+        let abs_candidates = icon_candidates(abs_entry, roots)
+        assert abs_candidates.len() == 2u64
+        assert abs_candidates[0].path == desktop_icon
+        assert abs_candidates[0].format == .Raster
+        assert abs_candidates[1].path == extracted
+
+        let named_entry = AppEntry {
+            name: "Named"
+            file_path: "/apps/named.AppImage"
+            desktop_file_path: .Some(desktop_name.clone())
+            icon_path: .Some(extracted.clone())
+        }
+        let named_candidates = icon_candidates(named_entry, roots)
+        assert named_candidates.len() == 2u64
+        assert named_candidates[0].path == extracted
+        assert named_candidates[1].path == theme_icon
+
+        let theme_only = AppEntry {
+            name: "Named"
+            file_path: "/apps/theme.AppImage"
+            desktop_file_path: .Some(desktop_name)
+        }
+        let theme_candidates = icon_candidates(theme_only, roots)
+        assert theme_candidates.len() == 1u64
+        assert theme_candidates[0].path == theme_icon
+
+        let none_entry = AppEntry { name: "Bare", file_path: "/apps/bare.AppImage" }
+        assert icon_candidates(none_entry, roots).len() == 0u64
+
+        let traversal = std.path.join(root, "apps/traversal.desktop")
+        icon_write_text(root, "apps/traversal.desktop", "[Desktop Entry]\nType=Application\nName=Bad\nIcon=../../etc/passwd\nExec=/bin/true\n")?
+        let traversal_entry = AppEntry {
+            name: "Bad"
+            file_path: "/apps/bad.AppImage"
+            desktop_file_path: .Some(traversal)
+        }
+        assert icon_candidates(traversal_entry, roots).len() == 0u64
+    }
+}
+
+test "PNG and SVG fixtures decode to RGBA and malformed input falls back without trapping" {
+    let png_bytes = red_png()
+    let png = decode_icon_bytes(png_bytes.view_of(), png_source("memory.png"), 32u64)
+    let .Some(png_data) = png else { assert false; return }
+    assert png_data.width == 2u64
+    assert png_data.height == 2u64
+    assert png_data.rgba.len() == 16u64
+    assert png_data.rgba[0] == 255u8
+    assert png_data.rgba[1] == 0u8
+    assert png_data.rgba[2] == 0u8
+    assert png_data.rgba[3] == 255u8
+    assert png_data.source.format == .Raster
+
+    let svg_text = red_svg()
+    let svg_bytes = std.bytes.of_str(svg_text)
+    let svg_icon = decode_icon_bytes(svg_bytes.view_of(), svg_source("memory.svg"), 32u64)
+    let .Some(svg_data) = svg_icon else { assert false; return }
+    assert svg_data.width == 32u64
+    assert svg_data.height == 32u64
+    assert svg_data.rgba.len() == 32u64 * 32u64 * 4u64
+    assert svg_data.rgba[0] > 200u8
+    assert svg_data.rgba[1] < 50u8
+    assert svg_data.rgba[2] < 50u8
+    assert svg_data.rgba[3] > 200u8
+    assert svg_data.source.format == .Svg
+
+    let malformed: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8]
+    assert decode_icon_bytes(malformed.view_of(), png_source("bad.png"), 32u64) is .None
+    let broken_svg = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><rect")
+    assert decode_icon_bytes(broken_svg.view_of(), svg_source("bad.svg"), 32u64) is .None
+    let blank_svg = std.bytes.of_str(hidden_svg())
+    assert decode_icon_bytes(blank_svg.view_of(), svg_source("blank.svg"), 32u64) is .None
+}
+
+test "load_icon falls through unsupported SVG to theme PNG and caches by app version" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-icon-load")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+
+        let desktop = std.path.join(root, "apps/demo.desktop")
+        icon_write_text(root, "apps/demo.desktop", "[Desktop Entry]\nType=Application\nName=Demo\nIcon=demo\nExec=/bin/true\n")?
+        let extracted_svg = std.path.join(root, "cache/icon.svg")
+        icon_write_text(root, "cache/icon.svg", hidden_svg())?
+        let theme_root = std.path.join(root, "theme")
+        let theme_png = std.path.join(theme_root, "hicolor/512x512/apps/demo.png")
+        icon_write_bytes(root, "theme/hicolor/512x512/apps/demo.png", red_png())?
+
+        let roots: Vec<str> = []
+        roots.push(theme_root)
+        let entry = AppEntry {
+            name: "Demo"
+            file_path: "/apps/demo.AppImage"
+            desktop_file_path: .Some(desktop)
+            icon_path: .Some(extracted_svg.clone())
+            version: .Some("1.0")
+        }
+        let loaded = load_icon(entry, roots, 32u64)
+        let .Some(data) = loaded else { assert false; return }
+        assert data.source.path == theme_png
+        assert data.width == 2u64
+        assert data.height == 2u64
+
+        let missing = AppEntry { name: "Missing", file_path: "/apps/missing.AppImage" }
+        assert load_icon(missing, roots, 32u64) is .None
+
+        let key_v1 = icon_cache_key(entry, png_source(theme_png))
+        let entry_v2 = AppEntry {
+            name: "Demo"
+            file_path: "/apps/demo.AppImage"
+            desktop_file_path: .Some(std.path.join(root, "apps/demo.desktop"))
+            icon_path: .Some(extracted_svg)
+            version: .Some("2.0")
+        }
+        let key_v2 = icon_cache_key(entry_v2, png_source(theme_png))
+        assert key_v1 != key_v2
+        let key_other_path = icon_cache_key(entry, png_source("/other/icon.png"))
+        assert key_v1 != key_other_path
+    }
+}
