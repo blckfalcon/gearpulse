@@ -1,0 +1,104 @@
+namespace gearpulse.core
+
+test "human_bytes formats binary sizes" {
+    assert human_bytes(0u64) == "0B"
+    assert human_bytes(512u64) == "512B"
+    assert human_bytes(1024u64) == "1.0 KB"
+    assert human_bytes(31u64 * 1024u64 * 1024u64) == "31.0 MB"
+    assert human_bytes(1024u64 * 1024u64 * 1024u64) == "1.0 GB"
+    assert human_bytes(std.u64.MAX) == "16.0 EB"
+}
+
+test "settings JSON round-trips and defaults missing fields" {
+    let defaults = Settings {}
+    assert defaults.appimages_default_folder == "~/AppImages"
+    assert defaults.move_appimage_on_integration
+    assert defaults.block_unsafe_extractor
+    let custom = Settings {
+        appimages_default_folder: "/srv/Apps"
+        move_appimage_on_integration: false
+        exec_as_name_for_terminal_apps: true
+        debug_logs: true
+    }
+    let encoded = std.json.encode(custom)
+    let decoded = Settings.parse(encoded)
+    assert decoded == custom
+    let partial = Settings.parse("{\"appimages_default_folder\":\"/tmp/Apps\"}")
+    assert partial.appimages_default_folder == "/tmp/Apps"
+    assert partial.move_appimage_on_integration
+    let broken = Settings.parse("not json")
+    assert broken == defaults
+}
+
+test "settings load and save use a JSON file and fall back when absent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("nested/settings.json")?
+        let missing = load_settings(path)
+        assert missing == Settings {}
+        let written = Settings { appimages_default_folder: "~/Custom", preview_minimal_ui: false }
+        save_settings(path, written)?
+        let loaded = load_settings(path)
+        assert loaded == written
+    }
+}
+
+test "tilde expansion only touches a leading home marker" {
+    assert expand_tilde_in("~/AppImages", "/home/bob") == "/home/bob/AppImages"
+    assert expand_tilde_in("~", "/home/bob") == "/home/bob"
+    assert expand_tilde_in("/opt/Apps", "/home/bob") == "/opt/Apps"
+    assert expand_tilde_in("~other/Apps", "/home/bob") == "~other/Apps"
+    assert expand_tilde_in("relative/Apps", "/home/bob") == "relative/Apps"
+}
+
+test "AppImage magic detection covers type 1, type 2 and short headers" {
+    let t1: [u8; 11] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x41u8, 0x49u8, 1u8]
+    let t2: [u8; 11] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x41u8, 0x49u8, 2u8]
+    let other: [u8; 11] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x7fu8, 0x45u8, 0x4cu8]
+    let short: [u8; 4] = [0x41u8, 0x49u8, 2u8, 0u8]
+    assert appimage_type_from_bytes(t1) == 1u8
+    assert appimage_type_from_bytes(t2) == 2u8
+    assert appimage_type_from_bytes(other) == 0u8
+    assert appimage_type_from_bytes(short) == 0u8
+    assert appimage_type_from_bytes([]) == 0u8
+}
+
+test "AppImage type reads the executable header from disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-type")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sample.AppImage")?
+        let data: Vec<u8> = []
+        for _ in 0..8u64 { data.push(0u8) }
+        data.push(0x41u8)
+        data.push(0x49u8)
+        data.push(2u8)
+        data.push(0u8)
+        std.sys.Fs.write(path, data)?
+        assert appimage_type(path)? == 2u8
+    }
+}
+
+test "AppImage MIME list" {
+    assert is_supported_mime("application/vnd.appimage")
+    assert is_supported_mime("application/x-appimage")
+    assert is_supported_mime("application/x-iso9660-appimage")
+    assert is_supported_mime("application/vnd.efi.iso")
+    assert !is_supported_mime("application/zip")
+    assert !is_supported_mime("")
+}
+
+test "file output maps known architectures" {
+    assert arch_from_file_text("ELF 64-bit LSB pie executable, x86-64, version 1") == Arch.X86_64
+    assert arch_from_file_text("ELF 64-bit LSB pie executable, x86_64, version 1") == Arch.X86_64
+    assert arch_from_file_text("ELF 64-bit LSB executable, ARM aarch64, version 1") == Arch.Arm64
+    assert arch_from_file_text("ASCII text") == Arch.Unknown
+}
+
+test "entry info line joins version and size" {
+    let with_version = AppEntry { name: "VSCodium", file_path: "/a/app.AppImage", version: .Some("1.110"), size: 165u64 * 1024u64 * 1024u64 }
+    assert with_version.info_line() == "1.110 · 165.0 MB"
+    let without = AppEntry { name: "Tool", file_path: "/a/tool.AppImage", size: 2048u64 }
+    assert without.info_line() == "2.0 KB"
+}

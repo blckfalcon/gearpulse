@@ -1,0 +1,20 @@
+namespace gearpulse.core
+
+priv fn human_bytes(bytes: u64) -> str {
+    if bytes < 1024u64 { return "${bytes}B" }
+    let value = bytes.to_f64()
+    let unit = 0u64
+    while value >= 1024.0 && unit < 6u64 {
+        value = value / 1024.0
+        unit += 1u64
+    }
+    let suffix = match unit {
+        1u64 => "KB"
+        2u64 => "MB"
+        3u64 => "GB"
+        4u64 => "TB"
+        5u64 => "PB"
+        _ => "EB"
+    }
+    "${std.text.fmt_f64_fixed(value, 1)} $suffix"
+}

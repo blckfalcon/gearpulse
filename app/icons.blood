@@ -1,0 +1,71 @@
+namespace gearpulse.app
+
+
+priv fn stroke(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+}
+
+pub fn icon_plus<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 1.6)
+        let mid = size * 0.5
+        c.line(ui.canvas.Pt.new(mid, 3.0), ui.canvas.Pt.new(mid, size - 3.0), st)
+        c.line(ui.canvas.Pt.new(3.0, mid), ui.canvas.Pt.new(size - 3.0, mid), st)
+    })
+    v.decorative()
+}
+
+pub fn icon_search<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 1.6)
+        let center = ui.canvas.Pt.new(size * 0.43, size * 0.43)
+        c.arc(center, size * 0.28, 0.0, 6.2831853, st)
+        c.line(ui.canvas.Pt.new(size * 0.64, size * 0.64), ui.canvas.Pt.new(size - 3.0, size - 3.0), st)
+    })
+    v.decorative()
+}
+
+pub fn icon_menu<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 1.6)
+        let x0 = 3.0
+        let x1 = size - 3.0
+        c.line(ui.canvas.Pt.new(x0, 3.0), ui.canvas.Pt.new(x1, 3.0), st)
+        c.line(ui.canvas.Pt.new(x0, size * 0.5), ui.canvas.Pt.new(x1, size * 0.5), st)
+        c.line(ui.canvas.Pt.new(x0, size - 3.0), ui.canvas.Pt.new(x1, size - 3.0), st)
+    })
+    v.decorative()
+}
+
+pub fn icon_back<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 1.8)
+        c.line(ui.canvas.Pt.new(size * 0.64, 3.0), ui.canvas.Pt.new(3.0, size * 0.5), st)
+        c.line(ui.canvas.Pt.new(3.0, size * 0.5), ui.canvas.Pt.new(size * 0.64, size - 3.0), st)
+    })
+    v.decorative()
+}
+
+pub fn icon_chevron_right<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 1.5)
+        c.line(ui.canvas.Pt.new(size * 0.36, 3.0), ui.canvas.Pt.new(size * 0.7, size * 0.5), st)
+        c.line(ui.canvas.Pt.new(size * 0.7, size * 0.5), ui.canvas.Pt.new(size * 0.36, size - 3.0), st)
+    })
+    v.decorative()
+}
+
+pub fn icon_lightbulb<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 2.4)
+        let cx = size * 0.5
+        let cy = size * 0.4
+        let r = size * 0.24
+        c.arc(ui.canvas.Pt.new(cx, cy), r, -1.05, 4.19, st)
+        c.line(ui.canvas.Pt.new(cx - r * 0.55, cy + r * 0.95), ui.canvas.Pt.new(cx - r * 0.3, size * 0.78), st)
+        c.line(ui.canvas.Pt.new(cx + r * 0.55, cy + r * 0.95), ui.canvas.Pt.new(cx + r * 0.3, size * 0.78), st)
+        c.line(ui.canvas.Pt.new(cx - r * 0.35, size * 0.82), ui.canvas.Pt.new(cx + r * 0.35, size * 0.82), st)
+        c.line(ui.canvas.Pt.new(cx - r * 0.22, size * 0.91), ui.canvas.Pt.new(cx + r * 0.22, size * 0.91), st)
+    })
+    v.decorative()
+}

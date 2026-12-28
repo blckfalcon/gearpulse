@@ -1,0 +1,31 @@
+namespace gearpulse.core
+
+priv fn is_supported_mime(mime: str) -> bool {
+    mime == "application/x-iso9660-appimage"
+        || mime == "application/vnd.appimage"
+        || mime == "application/x-appimage"
+        || mime == "application/vnd.efi.iso"
+}
+
+priv fn appimage_type_from_bytes(bytes: [u8]) -> u8 {
+    if bytes.len() < 11u64 { return 0u8 }
+    if bytes[8] == 0x41u8 && bytes[9] == 0x49u8 && bytes[10] == 1u8 { return 1u8 }
+    if bytes[8] == 0x41u8 && bytes[9] == 0x49u8 && bytes[10] == 2u8 { return 2u8 }
+    0u8
+}
+
+priv fn appimage_type(path: str) -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = std.sys.Fs.read_regular_bounded(path, 16u64)?
+    appimage_type_from_bytes(header.view_of())
+}
+
+priv fn arch_from_file_text(text: str) -> Arch {
+    let lower = std.text.lower(text)
+    if lower.contains("aarch64") || lower.contains(" arm ") {
+        Arch.Arm64
+    } else if lower.contains("x86-64") || lower.contains("x86_64") {
+        Arch.X86_64
+    } else {
+        Arch.Unknown
+    }
+}

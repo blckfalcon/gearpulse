@@ -1,0 +1,50 @@
+namespace gearpulse.core
+
+@derive(Copy, Eq, Show)
+pub enum InstallStatus {
+    NotInstalled
+    Installed
+    Installing
+    Uninstalling
+    Updating
+    Error
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdateLogic {
+    Keep
+    Replace
+}
+
+@derive(Copy, Eq, Show)
+pub enum Arch {
+    Unknown
+    X86_64
+    Arm64
+}
+
+pub struct AppEntry {
+    pub name: str
+    pub description: str = ""
+    pub file_path: str
+    pub desktop_file_path: Option<str> = .None
+    pub icon_path: Option<str> = .None
+    pub version: Option<str> = .None
+    pub size: u64 = 0
+    pub arch: Arch = .Unknown
+    pub status: InstallStatus = .NotInstalled
+    pub trusted: bool = false
+    pub external_folder: bool = false
+    pub terminal: bool = false
+    pub exec_arguments: str = ""
+    pub env_variables: Vec<str> = []
+    pub appimage_type: u8 = 0
+}
+
+pub fn AppEntry.info_line(entry: AppEntry) -> str {
+    let size = human_bytes(entry.size)
+    match entry.version {
+        .Some(version) if !version.is_empty() => "${version} · $size"
+        _ => size
+    }
+}

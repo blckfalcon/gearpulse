@@ -1,0 +1,47 @@
+namespace gearpulse.core
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.home_dir() ?? "."
+}
+
+priv fn config_dir() -> str needs { std.sys.Env } {
+    std.sys.config_dir() ?? std.path.join(home_dir(), ".config")
+}
+
+priv fn data_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? std.path.join(home_dir(), ".local/share")
+}
+
+priv fn cache_dir() -> str needs { std.sys.Env } {
+    std.sys.cache_dir() ?? std.path.join(home_dir(), ".cache")
+}
+
+priv fn state_dir() -> str needs { std.sys.Env } {
+    std.sys.state_dir() ?? std.path.join(home_dir(), ".local/state")
+}
+
+priv fn app_config_dir() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "gearpulse")
+}
+
+pub fn settings_path() -> str needs { std.sys.Env } {
+    std.path.join(app_config_dir(), "settings.json")
+}
+
+priv fn applications_dir() -> str needs { std.sys.Env } {
+    std.path.join(data_dir(), "applications")
+}
+
+priv fn expand_tilde_in(path: str, home: str) -> str {
+    if path == "~" {
+        home.clone()
+    } else if path.starts_with("~/") {
+        std.path.join(home, path[2..path.len()].clone())
+    } else {
+        path.clone()
+    }
+}
+
+pub fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    expand_tilde_in(path, home_dir())
+}

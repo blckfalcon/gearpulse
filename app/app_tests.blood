@@ -1,0 +1,214 @@
+namespace gearpulse.app
+
+priv fn scene_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move msg, mut cmds)
+    move cmds
+}
+
+priv fn painted_texts(w: ui.Scene<Msg>) -> Vec<str> {
+    let out: Vec<str> = []
+    let d = w.slab.v.decl
+    let bytes = d.bytes
+    for i in 0..d.len() {
+        let len = d.text_len[i].to_u64()
+        if len > 0u64 {
+            let off = d.text_at[i].to_u64()
+            let text = std.text.from_utf8_slice(bytes[off..off + len]) ?? ""
+            out.push(text)
+        }
+    }
+    let pt = d.paint_texts
+    for p in pt {
+        let off = p.byte_off.to_u64()
+        let len = p.byte_len.to_u64()
+        let text = std.text.from_utf8_slice(bytes[off..off + len]) ?? ""
+        out.push(text)
+    }
+    out
+}
+
+priv fn has_text(texts: Vec<str>, needle: str) -> bool {
+    for text in texts {
+        if text.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn menu_item_id(index: u64) -> ui.Id {
+    ui.key("root").child("menu_layer").child("menu_panel").index(index)
+}
+
+priv fn sample_apps() -> Vec<gearpulse.core.AppEntry> {
+    [
+        gearpulse.core.AppEntry {
+            name: "LibreWolf"
+            description: "A privacy-focused browser"
+            file_path: "/home/u/AppImages/librewolf.appimage"
+            version: .Some("128.0")
+            size: 132u64 * 1024u64 * 1024u64
+            status: .Installed
+        },
+        gearpulse.core.AppEntry {
+            name: "VSCodium"
+            description: "Code Editing. Redefined."
+            file_path: "/home/u/AppImages/vscodium.appimage"
+            version: .Some("1.110")
+            size: 165u64 * 1024u64 * 1024u64
+            status: .Installed
+        },
+    ]
+}
+
+test "shell draws the installed heading, actions and empty state" {
+    let s = State {}
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let texts = painted_texts(w)
+    dbg(w.slab.v.decl.len())
+    dbg(texts.len())
+    assert has_text(texts, "Installed")
+    assert has_text(texts, "Installed applications")
+    assert has_text(texts, "Check for updates")
+    assert has_text(texts, "Get started")
+    assert has_text(texts, "Show welcome screen")
+    assert has_text(texts, "Open Preferences")
+    assert has_text(texts, "Open")
+}
+
+test "menu opens, closes with Escape, and routes to preferences" {
+    let s = State {}
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+
+    w.input_with(mut s, .Activate { id: menu_button_id() }, draw, scene_on)
+    assert s.menu_open
+    let _ = w.step_with(s, mut sh, text, draw)
+    let texts = painted_texts(w)
+    assert has_text(texts, "Preferences")
+    assert has_text(texts, "Open Log File")
+    assert has_text(texts, "Show tutorial")
+    assert has_text(texts, "About Gear Pulse")
+
+    w.input_with(mut s, .Key { key: .Escape }, draw, scene_on)
+    assert !s.menu_open
+
+    w.input_with(mut s, .Activate { id: menu_button_id() }, draw, scene_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    w.input_with(mut s, .Activate { id: menu_item_id(0u64) }, draw, scene_on)
+    assert s.screen is .Preferences
+    assert !s.menu_open
+}
+
+test "about dialog opens from the menu and closes" {
+    let s = State {}
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    w.input_with(mut s, .Activate { id: menu_button_id() }, draw, scene_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    w.input_with(mut s, .Activate { id: menu_item_id(3u64) }, draw, scene_on)
+    assert s.about_open
+    let _ = w.step_with(s, mut sh, text, draw)
+    let texts = painted_texts(w)
+    assert has_text(texts, "Gear Pulse")
+    assert has_text(texts, "Version 0.1.0")
+    w.input_with(mut s, .Activate { id: ui.key("root").child("about_layer").child("about_center").child("about_panel").child("close_about") }, draw, scene_on)
+    assert !s.about_open
+}
+
+test "search button opens the filter bar" {
+    let s = State {}
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    w.input_with(mut s, .Activate { id: search_button_id() }, draw, scene_on)
+    assert s.search_open
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert w.rect_of(search_field_id()) is .Some(_)
+}
+
+test "installed list renders app rows and filters by query" {
+    let s = State { apps: sample_apps(), search_query: "vsc" }
+    assert filtered_count(s) == 1u64
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let texts = painted_texts(w)
+    assert has_text(texts, "VSCodium")
+    assert has_text(texts, "Code Editing. Redefined.")
+    assert has_text(texts, "1.110 · 165.0 MB")
+    assert !has_text(texts, "LibreWolf")
+    assert !has_text(texts, "Get started")
+}
+
+test "query matching ignores case and spaces" {
+    let entry = gearpulse.core.AppEntry { name: "LibreWolf", file_path: "/a/app.AppImage" }
+    assert matches_query(entry, "")
+    assert matches_query(entry, "wolf")
+    assert matches_query(entry, "LIBRE")
+    assert !matches_query(entry, "chromium")
+    let spaced = gearpulse.core.AppEntry { name: "Visual Studio Code", file_path: "/a/app.AppImage" }
+    assert matches_query(spaced, "studio")
+    assert matches_query(spaced, "visual")
+}
+
+test "all apps render without a query" {
+    let s = State { apps: sample_apps() }
+    assert filtered_count(s) == 2u64
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let texts = painted_texts(w)
+    assert has_text(texts, "LibreWolf")
+    assert has_text(texts, "VSCodium")
+    assert has_text(texts, "128.0 · 132.0 MB")
+}
+
+test "default appearance is dark and blood-themed" {
+    let s = State {}
+    assert s.theme is .Dark
+    let p = palette(s.theme)
+    assert p.accent.r > p.accent.g && p.accent.r > p.accent.b
+    assert p.window_bg.r < 0.01 && p.window_bg.g < 0.01 && p.window_bg.b < 0.01
+    assert p.card_bg.r < 0.01 && p.card_bg.b > p.card_bg.r
+}
+
+test "button labels are optically centered with cap trim" {
+    let s = State {}
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+
+    let check_id = ui.key("root").child("main").child("installed").child("toolbar").child("check_updates")
+    let .Some(check_ix) = w.slab.shown.find(check_id) else { assert false; return }
+    assert w.slab.shown.style[check_ix].text_trim is .Cap
+
+    let welcome_id = ui.key("root").child("main").child("installed").child("empty").child("empty_actions").child("welcome_button")
+    let .Some(welcome_ix) = w.slab.shown.find(welcome_id) else { assert false; return }
+    assert w.slab.shown.style[welcome_ix].text_trim is .Cap
+
+    let prefs_id = ui.key("root").child("main").child("installed").child("empty").child("empty_actions").child("preferences_button")
+    let .Some(prefs_ix) = w.slab.shown.find(prefs_id) else { assert false; return }
+    assert w.slab.shown.style[prefs_ix].text_trim is .Cap
+
+    w.input_with(mut s, .Activate { id: menu_button_id() }, draw, scene_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    w.input_with(mut s, .Activate { id: menu_item_id(3u64) }, draw, scene_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    let close_id = ui.key("root").child("about_layer").child("about_center").child("about_panel").child("close_about")
+    let .Some(close_ix) = w.slab.shown.find(close_id) else { assert false; return }
+    assert w.slab.shown.style[close_ix].text_trim is .Cap
+}

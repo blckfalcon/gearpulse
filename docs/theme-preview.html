@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Gear Pulse — Dark Red / Crimson Theme Variations</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 28px; background: #060607; color: #e9e9ee; font: 14px/1.45 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  .pagehead { max-width: 1560px; margin: 0 auto 22px; display: flex; align-items: baseline; gap: 16px; }
+  .pagehead h1 { margin: 0; font-size: 24px; letter-spacing: -0.2px; }
+  .pagehead p { margin: 0; color: #9a9aa5; font-size: 13px; }
+  .grid { max-width: 1560px; margin: 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+  .card { background: #101013; border: 1px solid #24242c; border-radius: 16px; padding: 16px; }
+  .cardhead { display: flex; gap: 12px; margin-bottom: 12px; }
+  .num { flex: none; width: 34px; height: 34px; border-radius: 9px; background: #1d1d24; color: #b8b8c4; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 14px; }
+  .titleblock h2 { margin: 0 0 3px; font-size: 17px; }
+  .tag { font-size: 12px; font-weight: 500; color: #a4a4b0; margin-left: 4px; }
+  .titleblock p { margin: 0; color: #9b9ba7; font-size: 12.5px; max-width: 620px; }
+  .mock { border-radius: 12px; overflow: hidden; background: var(--window-bg); border: 1px solid #000; padding: 10px 10px 0; }
+  .win { width: 100%; max-width: 660px; margin: 0 auto; background: var(--window-bg); border-radius: 11px 11px 0 0; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+  .hdr { height: 48px; background: var(--header-bg); display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 10px; color: var(--text); position: relative; }
+  .open { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 14px; }
+  .plus { font-size: 18px; line-height: 1; }
+  .wtitle { font-weight: 600; font-size: 14px; text-align: center; }
+  .hicons { display: flex; gap: 8px; justify-content: flex-end; color: var(--text); }
+  .hic { width: 28px; height: 28px; border-radius: 7px; background: var(--button-bg); display: flex; align-items: center; justify-content: center; font-size: 15px; }
+  .hdiv { height: 1px; background: var(--divider); }
+  .wbody { padding: 16px 22px 0; background: var(--window-bg); min-height: 372px; position: relative; }
+  .toolbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  .heading { font-size: 21px; font-weight: 800; color: var(--text); letter-spacing: -0.3px; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; height: 32px; padding: 0 12px; border-radius: 8px; font-size: 12px; font-weight: 600; border: 1px solid transparent; white-space: nowrap; }
+  .btn.neutral { background: var(--button-bg); border-color: var(--button-border); color: var(--text); }
+  .btn.primary { background: var(--accent); color: var(--accent-text); }
+  .btn.danger { background: var(--danger-bg); border-color: var(--danger-bg); color: var(--danger); }
+  .list { background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 12px; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 12px; padding: 10px 13px; border-bottom: 1px solid var(--divider); color: var(--text); }
+  .row:last-child { border-bottom: none; }
+  .row.hover { background: var(--row-hover); }
+  .tile { width: 40px; height: 40px; flex: none; border-radius: 10px; background: var(--app-tile-bg); display: flex; align-items: center; justify-content: center; color: var(--accent); font-weight: 800; font-size: 17px; }
+  .apptxt { flex: 1; min-width: 0; }
+  .name { font-size: 14px; font-weight: 700; }
+  .desc { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta { font-size: 11px; color: var(--faint); margin-top: 1px; }
+  .badge { color: var(--accent); font-size: 12px; }
+  .chev { color: var(--faint); font-size: 19px; }
+  .detailrow { display: flex; align-items: center; gap: 7px; margin-top: 14px; }
+  .pill { display: inline-flex; align-items: center; height: 26px; padding: 0 10px; border-radius: 999px; background: var(--pill-bg); border: 1px solid var(--card-border); color: var(--muted); font-size: 11px; font-weight: 600; }
+  .pill-active { background: var(--card-bg); color: var(--text); border-color: var(--button-border); }
+  .flex { flex: 1; }
+  .toast { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); background: var(--toast-bg); color: var(--toast-text); border: 1px solid var(--card-border); padding: 7px 14px; border-radius: 9px; font-size: 11.5px; font-weight: 600; box-shadow: 0 6px 18px rgba(0,0,0,.35); white-space: nowrap; }
+  .swatches { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px 10px; padding: 12px 4px 2px; }
+  .swatch { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .chip { width: 16px; height: 16px; border-radius: 4px; border: 1px solid rgba(255,255,255,.18); flex: none; }
+  .sw-name { color: #ababb8; font-size: 11px; white-space: nowrap; }
+  code { color: #7f7f8c; font: 10.5px ui-monospace, Menlo, monospace; }
+  .footer { max-width: 1560px; margin: 20px auto 0; color: #858592; font-size: 12px; }
+</style>
+</head>
+<body>
+  <div class="pagehead">
+    <h1>Gear Pulse — Dark Red / Crimson Themes</h1>
+    <p>Six variations using the real layout and tokens. Pick a number (1–6).</p>
+  </div>
+  <div class="grid"><section class="card" id="theme-1">
+      <div class="cardhead">
+        <div class="num">1</div>
+        <div class="titleblock">
+          <h2>Obsidian Blood <span class="tag">Pure crimson on warm bone-black</span></h2>
+          <p>The classic blood look: near-black charcoal with a faint maroon tint, true crimson accent, bone-white text. Safe, readable, close to the current palette.</p>
+        </div>
+      </div>
+      <div class="mock" style="--window-bg:#0d0a0b;--header-bg:#120c0e;--card-bg:#181012;--card-border:#3a1c20;--row-hover:#261216;--row-pressed:#3a161a;--divider:#32181c;--text:#f5e8e8;--muted:#b28e92;--faint:#7c6064;--accent:#c41222;--accent-hover:#e02634;--accent-text:#fff5f5;--button-bg:#261619;--button-hover:#361a1e;--button-pressed:#4a1c21;--button-border:#4e2226;--pill-bg:#2a1619;--danger:#ff7878;--danger-bg:#5c1c22;--danger-hover:#7c222a;--app-tile-bg:#3e1218;--overlay-bg:#1a1012;--toast-bg:#281014;--toast-text:#fff0f0">
+      <div class="win">
+        <div class="hdr">
+          <div class="open"><span class="plus">+</span><span>Open</span></div>
+          <div class="wtitle">Installed</div>
+          <div class="hicons"><span class="hic">⌕</span><span class="hic">☰</span></div>
+        </div>
+        <div class="hdiv"></div>
+        <div class="wbody">
+          <div class="toolbar">
+            <div class="heading">Installed applications</div>
+            <div class="btn neutral">Check for updates</div>
+          </div>
+          <div class="list"><div class="row hover">
+          <div class="tile"><span>L</span></div>
+          <div class="apptxt"><div class="name">LibreWolf</div><div class="desc">A privacy-focused browser</div><div class="meta">128.0 · 126.3 MB</div></div>
+          <span class="badge">▲</span><span class="chev">›</span>
+        </div><div class="row">
+          <div class="tile"><span>O</span></div>
+          <div class="apptxt"><div class="name">OpenRGB</div><div class="desc">Control RGB lighting</div><div class="meta">0.9 · 31.0 MB</div></div>
+          <span class="chev">›</span>
+        </div><div class="row">
+          <div class="tile"><span>V</span></div>
+          <div class="apptxt"><div class="name">VSCodium</div><div class="desc">Code Editing. Redefined.</div><div class="meta">1.110.11631 · 165.4 MB</div></div>
+          <span class="chev">›</span>
+        </div></div>
+          <div class="detailrow">
+            <span class="pill pill-active">1.110.11631</span>
+            <span class="pill">165.4 MB</span>
+            <span class="pill">AppImage Type 2</span>
+            <span class="flex"></span>
+            <span class="btn neutral">Launch</span>
+            <span class="btn danger">Remove</span>
+            <span class="btn primary">Update</span>
+          </div>
+          <div class="toast">Update available · 2 apps</div>
+        </div>
+      </div>
+    </div>
+    <div class="swatches"><div class="swatch"><span class="chip" style="background:#0d0a0b"></span><span class="sw-name">window</span><code>#0d0a0b</code></div><div class="swatch"><span class="chip" style="background:#181012"></span><span class="sw-name">card</span><code>#181012</code></div><div class="swatch"><span class="chip" style="background:#f5e8e8"></span><span class="sw-name">text</span><code>#f5e8e8</code></div><div class="swatch"><span class="chip" style="background:#c41222"></span><span class="sw-name">accent</span><code>#c41222</code></div><div class="swatch"><span class="chip" style="background:#e02634"></span><span class="sw-name">accent hover</span><code>#e02634</code></div><div class="swatch"><span class="chip" style="background:#ff7878"></span><span class="sw-name">danger</span><code>#ff7878</code></div><div class="swatch"><span class="chip" style="background:#3e1218"></span><span class="sw-name">tile</span><code>#3e1218</code></div><div class="swatch"><span class="chip" style="background:#261619"></span><span class="sw-name">button</span><code>#261619</code></div></div>
+    </section><section class="card" id="theme-2">
+      <div class="cardhead">
+        <div class="num">2</div>
+        <div class="titleblock">
+          <h2>Ember &amp; Cinder <span class="tag">Molten vermilion / burnt orange-red</span></h2>
+          <p>Warm umber-black surfaces with an ember-orange red accent. Feels hotter and less pink than crimson; highlights look like glowing coals.</p>
+        </div>
+      </div>
+      <div class="mock" style="--window-bg:#100c0a;--header-bg:#17100d;--card-bg:#1f1612;--card-border:#4a2c1d;--row-hover:#2c1c15;--row-pressed:#43241a;--divider:#3a241a;--text:#f6e9de;--muted:#bd9b86;--faint:#8a6f5f;--accent:#e04a1f;--accent-hover:#f26434;--accent-text:#fff7f2;--button-bg:#2a1c15;--button-hover:#3d261b;--button-pressed:#552b1d;--button-border:#5b3020;--pill-bg:#2f1d15;--danger:#ff8a66;--danger-bg:#642a1c;--danger-hover:#7e3421;--app-tile-bg:#4a2014;--overlay-bg:#201510;--toast-bg:#331710;--toast-text:#fff3ea">
+      <div class="win">
+        <div class="hdr">
+          <div class="open"><span class="plus">+</span><span>Open</span></div>
+          <div class="wtitle">Installed</div>
+          <div class="hicons"><span class="hic">⌕</span><span class="hic">☰</span></div>
+        </div>
+        <div class="hdiv"></div>
+        <div class="wbody">
+          <div class="toolbar">
+            <div class="heading">Installed applications</div>
+            <div class="btn neutral">Check for updates</div>
+          </div>
+          <div class="list"><div class="row hover">
+          <div class="tile"><span>L</span></div>
+          <div class="apptxt"><div class="name">LibreWolf</div><div class="desc">A privacy-focused browser</div><div class="meta">128.0 · 126.3 MB</div></div>
+          <span class="badge">▲</span><span class="chev">›</span>
+        </div><div class="row">
+          <div class="tile"><span>O</span></div>
+          <div class="apptxt"><div class="name">OpenRGB</div><div class="desc">Control RGB lighting</div><div class="meta">0.9 · 31.0 MB</div></div>
+          <span class="chev">›</span>
+        </div><div class="row">
+          <div class="tile"><span>V</span></div>
+          <div class="apptxt"><div class="name">VSCodium</div><div class="desc">Code Editing. Redefined.</div><div class="meta">1.110.11631 · 165.4 MB</div></div>
+          <span class="chev">›</span>
+        </div></div>
+          <div class="detailrow">
+            <span class="pill pill-active">1.110.11631</span>
+            <span class="pill">165.4 MB</span>
+            <span class="pill">AppImage Type 2</span>
+            <span class="flex"></span>
+            <span class="btn neutral">Launch</span>
+            <span class="btn danger">Remove</span>
+            <span class="btn primary">Update</span>
+          </div>
+          <div class="toast">Update available · 2 apps</div>
+        </div>
+      </div>
+    </div>
+    <div class="swatches"><div class="swatch"><span class="chip" style="background:#100c0a"></span><span class="sw-name">window</span><code>#100c0a</code></div><div class="swatch"><span class="chip" style="background:#1f1612"></span><span class="sw-name">card</span><code>#1f1612</code></div><div class="swatch"><span class="chip" style="background:#f6e9de"></span><span class="sw-name">text</span><code>#f6e9de</code></div><div class="swatch"><span class="chip" style="background:#e04a1f"></span><span class="sw-name">accent</span><code>#e04a1f</code></div><div class="swatch"><span class="chip" style="background:#f26434"></span><span class="sw-name">accent hover</span><code>#f26434</code></div><div class="swatch"><span class="chip" style="background:#ff8a66"></span><span class="sw-name">danger</span><code>#ff8a66</code></div><div class="swatch"><span class="chip" style="background:#4a2014"></span><span class="sw-name">tile</span><code>#4a2014</code></div><div class="swatch"><span class="chip" style="background:#2a1c15"></span><span class="sw-name">button</span><code>#2a1c15</code></div></div>
+    </section><section class="card" id="theme-3">
+      <div class="cardhead">
+        <div class="num">3</div>
+        <div class="titleblock">
+          <h2>Bordeaux <span class="tag">Deep wine surfaces, muted burgundy accent</span></h2>
+          <p>Plum-wine blacks with a richer, slightly cooler crimson-raspberry accent and cream-rose text. More luxurious / subdued than pure red.</p>
+        </div>
+      </div>
+      <div class="mock" style="--window-bg:#120a0f;--header-bg:#190d14;--card-bg:#22121b;--card-border:#4d2437;--row-hover:#301825;--row-pressed:#482035;--divider:#3d1d2c;--text:#f5e6ee;--muted:#bf98ad;--faint:#8d6b7c;--accent:#b02a55;--accent-hover:#cc3b68;--accent-text:#fff3f8;--button-bg:#2c1622;--button-hover:#3f1d30;--button-pressed:#582640;--button-border:#5e2a42;--pill-bg:#321a27;--danger:#ff7fa5;--danger-bg:#5f2138;--danger-hover:#782947;--app-tile-bg:#451a2c;--overlay-bg:#24131d;--toast-bg:#33121e;--toast-text:#fff0f7">
+      <div class="win">
+        <div class="hdr">
+          <div class="open"><span class="plus">+</span><span>Open</span></div>
+          <div class="wtitle">Installed</div>
+          <div class="hicons"><span class="hic">⌕</span><span class="hic">☰</span></div>
+        </div>
+        <div class="hdiv"></div>
+        <div class="wbody">
+          <div class="toolbar">
+            <div class="heading">Installed applications</div>
+            <div class="btn neutral">Check for updates</div>
+          </div>
+          <div class="list"><div class="row hover">
+          <div class="tile"><span>L</span></div>
+          <div class="apptxt"><div class="name">LibreWolf</div><div class="desc">A privacy-focused browser</div><div class="meta">128.0 · 126.3 MB</div></div>
+          <span class="badge">▲</span><span class="chev">›</span>
+        </div><div class="row">
+          <div class="tile"><span>O</span></div>
+          <div class="apptxt"><div class="name">OpenRGB</div><div class="desc">Control RGB lighting</div><div class="meta">0.9 · 31.0 MB</div></div>
+          <span class="chev">›</span>
+        </div><div class="row">
+          <div class="tile"><span>V</span></div>
+          <div class="apptxt"><div class="name">VSCodium</div><div class="desc">Code Editing. Redefined.</div><div class="meta">1.110.11631 · 165.4 MB</div></div>
+          <span class="chev">›</span>
+        </div></div>
+          <div class="detailrow">
+            <span class="pill pill-active">1.110.11631</span>
+            <span class="pill">165.4 MB</span>
+            <span class="pill">AppImage Type 2</span>
+            <span class="flex"></span>
+            <span class="btn neutral">Launch</span>
+            <span class="btn danger">Remove</span>
+            <span class="btn primary">Update</span>
+          </div>
+          <div class="toast">Update available · 2 apps</div>
+        </div>
+      </div>
+    </div>
+    <div class="swatches"><div class="swatch"><span class="chip" style="background:#120a0f"></span><span class="sw-name">window</span><code>#120a0f</code></div><div class="swatch"><span class="chip" style="background:#22121b"></span><span class="sw-name">card</span><code>#22121b</code></div><div class="swatch"><span class="chip" style="background:#f5e6ee"></span><span class="sw-name">text</span><code>#f5e6ee</code></div><div class="swatch"><span class="chip" style="background:#b02a55"></span><span class="sw-name">accent</span><code>#b02a55</code></div><div class="swatch"><span class="chip" style="background:#cc3b68"></span><span class="sw-name">accent hover</span><code>#cc3b68</code></div><div class="swatch"><span class="chip" style="background:#ff7fa5"></span><span class="sw-name">danger</span><code>#ff7fa5</code></div><div class="swatch"><span class="chip" style="background:#451a2c"></span><span class="sw-name">tile</span><code>#451a2c</code></div><div class="swatch"><span class="chip" style="background:#2c1622"></span><span class="sw-name">button</span><code>#2c1622</code></div></div>
+    </section><section class="card" id="theme-4">
+      <div class="cardhead">
+        <div class="num">4</div>
+        <div class="titleblock">
+          <h2>Neon Sanguine <span class="tag">Electric crimson on cold blue-black</span></h2>
+          <p>Cool near-black shadows with a high-contrast neon crimson/magenta-red accent and steel-white text. The most modern / cyber / high-energy option.</p>
+        </div>
+      </div>
+      <div class="mock" style="--window-bg:#07070b;--header-bg:#0c0c13;--card-bg:#12121c;--card-border:#3a1b2f;--row-hover:#1b1324;--row-pressed:#2d1834;--divider:#28172c;--text:#f2f4ff;--muted:#9a9db8;--faint:#666a86;--accent:#ff1744;--accent-hover:#ff3d63;--accent-text:#ffffff;--button-bg:#1b1526;--button-hover:#2a1c36;--button-pressed:#3b203f;--button-border:#48264a;--pill-bg:#22172e;--danger:#ff5c7a;--danger-bg:#521329;--danger-hover:#6b1834;--app-tile-bg:#3a0f22;--overlay-bg:#141020;--toast-bg:#220c18;--toast-text:#fff0f4">
+      <div class="win">
+        <div class="hdr">
+          <div class="open"><span class="plus">+</span><span>Open</span></div>
+          <div class="wtitle">Installed</div>
+          <div class="hicons"><span class="hic">⌕</span><span class="hic">☰</span></div>
+        </div>
+        <div class="hdiv"></div>
+        <div class="wbody">
+          <div class="toolbar">
+            <div class="heading">Installed applications</div>
+            <div class="btn neutral">Check for updates</div>
+          </div>
+          <div class="list"><div class="row hover">
+          <div class="tile"><span>L</span></div>
+          <div class="apptxt"><div class="name">LibreWolf</div><div class="desc">A privacy-focused browser</div><div class="meta">128.0 · 126.3 MB</div></div>
+          <span class="badge">▲</span><span class="chev">›</span>
+        </div><div class="row">
+          <div class="tile"><span>O</span></div>
+          <div class="apptxt"><div class="name">OpenRGB</div><div class="desc">Control RGB lighting</div><div class="meta">0.9 · 31.0 MB</div></div>
+          <span class="chev">›</span>
+        </div><div class="row">
+          <div class="tile"><span>V</span></div>
+          <div class="apptxt"><div class="name">VSCodium</div><div class="desc">Code Editing. Redefined.</div><div class="meta">1.110.11631 · 165.4 MB</div></div>
+          <span class="chev">›</span>
+        </div></div>
+          <div class="detailrow">
+            <span class="pill pill-active">1.110.11631</span>
+            <span class="pill">165.4 MB</span>
+            <span class="pill">AppImage Type 2</span>
+            <span class="flex"></span>
+            <span class="btn neutral">Launch</span>
+            <span class="btn danger">Remove</span>
+            <span class="btn primary">Update</span>
+          </div>
+          <div class="toast">Update available · 2 apps</div>
+        </div>
+      </div>
+    </div>
+    <div class="swatches"><div class="swatch"><span class="chip" style="background:#07070b"></span><span class="sw-name">window</span><code>#07070b</code></div><div class="swatch"><span class="chip" style="background:#12121c"></span><span class="sw-name">card</span><code>#12121c</code></div><div class="swatch"><span class="chip" style="background:#f2f4ff"></span><span class="sw-name">text</span><code>#f2f4ff</code></div><div class="swatch"><span class="chip" style="background:#ff1744"></span><span class="sw-name">accent</span><code>#ff1744</code></div><div class="swatch"><span class="chip" style="background:#ff3d63"></span><span class="sw-name">accent hover</span><code>#ff3d63</code></div><div class="swatch"><span class="chip" style="background:#ff5c7a"></span><span class="sw-name">danger</span><code>#ff5c7a</code></div><div class="swatch"><span class="chip" style="background:#3a0f22"></span><span class="sw-name">tile</span><code>#3a0f22</code></div><div class="swatch"><span class="chip" style="background:#1b1526"></span><span class="sw-name">button</span><code>#1b1526</code></div></div>
+    </section><section class="card" id="theme-5">
+      <div class="cardhead">
+        <div class="num">5</div>
+        <div class="titleblock">
+          <h2>Oxblood &amp; Rust <span class="tag">Earthy dark umber with dried-blood rust</span></h2>
+          <p>Brown-black umber surfaces with a muted rust/oxblood accent and parchment text. Grim, aged, earthy; the least saturated and least &#x27;neon&#x27;.</p>
+        </div>
+      </div>
+      <div class="mock" style="--window-bg:#0f0b09;--header-bg:#15100c;--card-bg:#1d1511;--card-border:#3f2a20;--row-hover:#281d17;--row-pressed:#3b261c;--divider:#33251d;--text:#efe4d4;--muted:#b09a83;--faint:#7d6c5b;--accent:#9b2c1c;--accent-hover:#bb3a27;--accent-text:#fff5ee;--button-bg:#261c16;--button-hover:#36271d;--button-pressed:#4a2e20;--button-border:#523324;--pill-bg:#2b2019;--danger:#e67e5f;--danger-bg:#4f2419;--danger-hover:#663023;--app-tile-bg:#3a1c12;--overlay-bg:#1c1410;--toast-bg:#2a1610;--toast-text:#fbf0e6">
+      <div class="win">
+        <div class="hdr">
+          <div class="open"><span class="plus">+</span><span>Open</span></div>
+          <div class="wtitle">Installed</div>
+          <div class="hicons"><span class="hic">⌕</span><span class="hic">☰</span></div>
+        </div>
+        <div class="hdiv"></div>
+        <div class="wbody">
+          <div class="toolbar">
+            <div class="heading">Installed applications</div>
+            <div class="btn neutral">Check for updates</div>
+          </div>
+          <div class="list"><div class="row hover">
+          <div class="tile"><span>L</span></div>
+          <div class="apptxt"><div class="name">LibreWolf</div><div class="desc">A privacy-focused browser</div><div class="meta">128.0 · 126.3 MB</div></div>
+          <span class="badge">▲</span><span class="chev">›</span>
+        </div><div class="row">
+          <div class="tile"><span>O</span></div>
+          <div class="apptxt"><div class="name">OpenRGB</div><div class="desc">Control RGB lighting</div><div class="meta">0.9 · 31.0 MB</div></div>
+          <span class="chev">›</span>
+        </div><div class="row">
+          <div class="tile"><span>V</span></div>
+          <div class="apptxt"><div class="name">VSCodium</div><div class="desc">Code Editing. Redefined.</div><div class="meta">1.110.11631 · 165.4 MB</div></div>
+          <span class="chev">›</span>
+        </div></div>
+          <div class="detailrow">
+            <span class="pill pill-active">1.110.11631</span>
+            <span class="pill">165.4 MB</span>
+            <span class="pill">AppImage Type 2</span>
+            <span class="flex"></span>
+            <span class="btn neutral">Launch</span>
+            <span class="btn danger">Remove</span>
+            <span class="btn primary">Update</span>
+          </div>
+          <div class="toast">Update available · 2 apps</div>
+        </div>
+      </div>
+    </div>
+    <div class="swatches"><div class="swatch"><span class="chip" style="background:#0f0b09"></span><span class="sw-name">window</span><code>#0f0b09</code></div><div class="swatch"><span class="chip" style="background:#1d1511"></span><span class="sw-name">card</span><code>#1d1511</code></div><div class="swatch"><span class="chip" style="background:#efe4d4"></span><span class="sw-name">text</span><code>#efe4d4</code></div><div class="swatch"><span class="chip" style="background:#9b2c1c"></span><span class="sw-name">accent</span><code>#9b2c1c</code></div><div class="swatch"><span class="chip" style="background:#bb3a27"></span><span class="sw-name">accent hover</span><code>#bb3a27</code></div><div class="swatch"><span class="chip" style="background:#e67e5f"></span><span class="sw-name">danger</span><code>#e67e5f</code></div><div class="swatch"><span class="chip" style="background:#3a1c12"></span><span class="sw-name">tile</span><code>#3a1c12</code></div><div class="swatch"><span class="chip" style="background:#261c16"></span><span class="sw-name">button</span><code>#261c16</code></div></div>
+    </section><section class="card" id="theme-6">
+      <div class="cardhead">
+        <div class="num">6</div>
+        <div class="titleblock">
+          <h2>Crimson Velvet <span class="tag">Velvet red-rose on plum-black</span></h2>
+          <p>Deep plum-black surfaces with a rich magenta-leaning crimson accent, rose-tinted text and mauve cards. Lush and dramatic, clearly more pink than Bordeaux.</p>
+        </div>
+      </div>
+      <div class="mock" style="--window-bg:#0e090d;--header-bg:#150d13;--card-bg:#1d121a;--card-border:#42243a;--row-hover:#2a1826;--row-pressed:#3f1f36;--divider:#351b2d;--text:#f6e8f0;--muted:#bf9db4;--faint:#8a6d80;--accent:#d7265e;--accent-hover:#ef3f78;--accent-text:#fff3f8;--button-bg:#281621;--button-hover:#3a1d31;--button-pressed:#521f41;--button-border:#572643;--pill-bg:#2e1827;--danger:#ff7aa3;--danger-bg:#5a1d38;--danger-hover:#732548;--app-tile-bg:#421530;--overlay-bg:#20131b;--toast-bg:#300f1d;--toast-text:#fff0f7">
+      <div class="win">
+        <div class="hdr">
+          <div class="open"><span class="plus">+</span><span>Open</span></div>
+          <div class="wtitle">Installed</div>
+          <div class="hicons"><span class="hic">⌕</span><span class="hic">☰</span></div>
+        </div>
+        <div class="hdiv"></div>
+        <div class="wbody">
+          <div class="toolbar">
+            <div class="heading">Installed applications</div>
+            <div class="btn neutral">Check for updates</div>
+          </div>
+          <div class="list"><div class="row hover">
+          <div class="tile"><span>L</span></div>
+          <div class="apptxt"><div class="name">LibreWolf</div><div class="desc">A privacy-focused browser</div><div class="meta">128.0 · 126.3 MB</div></div>
+          <span class="badge">▲</span><span class="chev">›</span>
+        </div><div class="row">
+          <div class="tile"><span>O</span></div>
+          <div class="apptxt"><div class="name">OpenRGB</div><div class="desc">Control RGB lighting</div><div class="meta">0.9 · 31.0 MB</div></div>
+          <span class="chev">›</span>
+        </div><div class="row">
+          <div class="tile"><span>V</span></div>
+          <div class="apptxt"><div class="name">VSCodium</div><div class="desc">Code Editing. Redefined.</div><div class="meta">1.110.11631 · 165.4 MB</div></div>
+          <span class="chev">›</span>
+        </div></div>
+          <div class="detailrow">
+            <span class="pill pill-active">1.110.11631</span>
+            <span class="pill">165.4 MB</span>
+            <span class="pill">AppImage Type 2</span>
+            <span class="flex"></span>
+            <span class="btn neutral">Launch</span>
+            <span class="btn danger">Remove</span>
+            <span class="btn primary">Update</span>
+          </div>
+          <div class="toast">Update available · 2 apps</div>
+        </div>
+      </div>
+    </div>
+    <div class="swatches"><div class="swatch"><span class="chip" style="background:#0e090d"></span><span class="sw-name">window</span><code>#0e090d</code></div><div class="swatch"><span class="chip" style="background:#1d121a"></span><span class="sw-name">card</span><code>#1d121a</code></div><div class="swatch"><span class="chip" style="background:#f6e8f0"></span><span class="sw-name">text</span><code>#f6e8f0</code></div><div class="swatch"><span class="chip" style="background:#d7265e"></span><span class="sw-name">accent</span><code>#d7265e</code></div><div class="swatch"><span class="chip" style="background:#ef3f78"></span><span class="sw-name">accent hover</span><code>#ef3f78</code></div><div class="swatch"><span class="chip" style="background:#ff7aa3"></span><span class="sw-name">danger</span><code>#ff7aa3</code></div><div class="swatch"><span class="chip" style="background:#421530"></span><span class="sw-name">tile</span><code>#421530</code></div><div class="swatch"><span class="chip" style="background:#281621"></span><span class="sw-name">button</span><code>#281621</code></div></div>
+    </section></div>
+  <div class="footer">Mock uses the app's actual token roles: window, header, card, border, hover, text, muted, faint, accent, accent hover, button, pill, danger, tile, toast.</div>
+</body>
+</html>

@@ -1,0 +1,608 @@
+namespace gearpulse.app
+
+@derive(Copy, Eq, Show)
+pub enum Screen {
+    Installed
+    Preferences
+    Welcome
+}
+
+@derive(Eq)
+pub enum Msg {
+    OpenFile
+    ToggleSearch
+    SetSearch { query: str }
+    CloseSearch
+    ToggleMenu
+    CloseMenu
+    OpenPreferences
+    OpenWelcome
+    ShowAbout
+    CloseAbout
+    OpenLogFile
+    CheckUpdates
+    SelectApp { index: u64 }
+    Back
+    Quit
+    ClearNotice { id: u64 }
+}
+
+pub struct State {
+    pub theme: ui.tokens.Theme = .Dark
+    pub settings: gearpulse.core.Settings = gearpulse.core.Settings {}
+    pub appimages_dir: str = "~/AppImages"
+    pub apps: Vec<gearpulse.core.AppEntry> = []
+    pub screen: Screen = .Installed
+    pub menu_open: bool = false
+    pub search_open: bool = false
+    pub search_query: str = ""
+    pub about_open: bool = false
+    pub notice: str = ""
+    pub notice_seq: u64 = 0
+}
+
+priv fn search_field_id() -> ui.Id {
+    ui.key("root").child("main").child("installed").child("search_bar").child("search_field")
+}
+
+priv fn open_button_id() -> ui.Id {
+    ui.key("root").child("main").child("header").child("bar").child("open_button")
+}
+
+priv fn menu_button_id() -> ui.Id {
+    ui.key("root").child("main").child("header").child("bar").child("menu_button")
+}
+
+priv fn search_button_id() -> ui.Id {
+    ui.key("root").child("main").child("header").child("bar").child("search_button")
+}
+
+pub fn matches_query(entry: gearpulse.core.AppEntry, query: str) -> bool {
+    let needle = std.text.lower(query).replace(" ", "")
+    if needle.is_empty() { return true }
+    std.text.lower(entry.name).contains(needle)
+}
+
+pub fn filtered_count(s: State) -> u64 {
+    let count = 0u64
+    for entry in s.apps {
+        if matches_query(entry, s.search_query) { count += 1u64 }
+    }
+    count
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = palette(s.theme)
+    let root_st = v.style(ui.Style { bg: .Some(p.window_bg) })
+    v.stack("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        draw_main(mut v, s, p)
+        if s.menu_open { draw_menu_layer(mut v, p) }
+        if s.about_open { draw_about(mut v, p) }
+        if !s.notice.is_empty() { draw_notice(mut v, s, p) }
+        if s.about_open {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseAbout)
+        } else if s.menu_open {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseMenu)
+        }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .OpenFile => show_notice(mut s, mut cmds, "Opening AppImage files arrives with the provider")
+        .ToggleSearch => {
+            s.search_open = !s.search_open
+            if s.search_open {
+                cmds.focus(search_field_id())
+            } else {
+                s.search_query = ""
+            }
+        }
+        .SetSearch { query } => { s.search_query = query }
+        .CloseSearch => {
+            s.search_open = false
+            s.search_query = ""
+        }
+        .ToggleMenu => { s.menu_open = !s.menu_open }
+        .CloseMenu => { s.menu_open = false }
+        .OpenPreferences => {
+            s.menu_open = false
+            s.screen = .Preferences
+        }
+        .OpenWelcome => {
+            s.menu_open = false
+            s.screen = .Welcome
+        }
+        .OpenLogFile => {
+            s.menu_open = false
+            show_notice(mut s, mut cmds, "Log file arrives with logging support")
+        }
+        .ShowAbout => {
+            s.menu_open = false
+            s.about_open = true
+        }
+        .CloseAbout => { s.about_open = false }
+        .CheckUpdates => show_notice(mut s, mut cmds, "Update checks arrive with the provider")
+        .SelectApp { index: _ } => show_notice(mut s, mut cmds, "App details arrive with the provider")
+        .Back => { s.screen = .Installed }
+        .Quit => cmds.quit()
+        .ClearNotice { id } => {
+            if id == s.notice_seq { s.notice = "" }
+        }
+    }
+}
+
+priv fn show_notice(mut s: State, mut cmds: ui.Cmds<Msg>, text: str) {
+    s.notice = text.clone()
+    s.notice_seq += 1u64
+    let id = s.notice_seq
+    cmds.after(std.time.millis(3200), .ClearNotice { id })
+}
+
+priv fn draw_main(mut v: ui.View<Msg>, s: State, p: Palette) {
+    v.col("main", ui.Box { h: .Fill }) { mut v =>
+        draw_header(mut v, s, p)
+        let divider_st = v.style(ui.Style { bg: .Some(p.divider) })
+        v.rect("header_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+        match s.screen {
+            .Installed => draw_installed(mut v, s, p)
+            .Preferences => draw_placeholder(mut v, "Preferences", p)
+            .Welcome => draw_placeholder(mut v, "Welcome to Gear Pulse", p)
+        }
+    }
+}
+
+priv fn draw_header(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let header_st = v.style(ui.Style { bg: .Some(p.header_bg) })
+    let title = match s.screen {
+        .Installed => "Installed"
+        .Preferences => "Preferences"
+        .Welcome => "Welcome"
+    }
+    v.stack("header", ui.Box { h: .Fixed(HEADER_HEIGHT), style: header_st }) { mut v =>
+        let title_st = v.style(ui.Style {
+            color: .Some(p.text)
+            font: ui.Font.sized(FONT_TITLE, ui.FACE_SEMIBOLD)
+        })
+        v.row("title_row", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("title", title, title_st)
+        }
+        let bar_st = v.style(ui.Style {
+            pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
+        })
+        v.row("bar", ui.Box { h: .Fill, style: bar_st, align: .Center, gap: 4.0 }) { mut v =>
+            if s.screen is .Installed {
+                draw_open_button(mut v, p)
+            } else {
+                draw_back_button(mut v, p)
+            }
+            v.spacer("bar_spacer", .Fill, .Fixed { pt: 0.0 })
+            if s.screen is .Installed {
+                draw_search_button(mut v, p)
+                draw_menu_button(mut v, s.menu_open, p)
+            }
+        }
+    }
+}
+
+priv fn draw_open_button(mut v: ui.View<Msg>, p: Palette) {
+    let id = v.scope_id().child("open_button")
+    let st = v.style(ui.Style {
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
+        radius: 8.0
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 12.0, bottom: 0.0 }
+        focus_for: id
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(FONT_TITLE, ui.FACE_SEMIBOLD)
+    })
+    v.row("open_button", ui.Box { w: .Hug, h: .Fixed(34.0), style: st, align: .Center, gap: 6.0 }) { mut v =>
+        icon_plus(mut v, "plus", 16.0, p.text)
+        v.text("label", "Open", label_st)
+    }
+    v.on_click(.OpenFile)
+    v.describe_click_label("Open a new AppImage")
+}
+
+priv fn draw_back_button(mut v: ui.View<Msg>, p: Palette) {
+    let id = v.scope_id().child("back_button")
+    let st = v.style(ui.Style {
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
+        radius: 8.0
+        pad: ui.Insets.zero()
+        focus_for: id
+    })
+    v.row("back_button", ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), style: st, align: .Center, justify: .Center }) { mut v =>
+        icon_back(mut v, "icon", 17.0, p.text)
+    }
+    v.on_click(.Back)
+    v.describe_click_label("Back")
+}
+
+priv fn draw_search_button(mut v: ui.View<Msg>, p: Palette) {
+    let id = v.scope_id().child("search_button")
+    let st = v.style(ui.Style {
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
+        radius: 8.0
+        pad: ui.Insets.zero()
+        focus_for: id
+    })
+    v.row("search_button", ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), style: st, align: .Center, justify: .Center }) { mut v =>
+        icon_search(mut v, "icon", 17.0, p.text)
+    }
+    v.on_click(.ToggleSearch)
+    v.describe_click_label("Search installed applications")
+}
+
+priv fn draw_menu_button(mut v: ui.View<Msg>, open: bool, p: Palette) {
+    let id = v.scope_id().child("menu_button")
+    let st = v.style(ui.Style {
+        bg: .Some(if open { p.button_pressed } else { ui.Color.clear() })
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
+        radius: 8.0
+        pad: ui.Insets.zero()
+        focus_for: id
+    })
+    v.row("menu_button", ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), style: st, align: .Center, justify: .Center }) { mut v =>
+        icon_menu(mut v, "icon", 17.0, p.text)
+    }
+    v.on_click(.ToggleMenu)
+    v.describe(if open { ui.EXPANDED } else { 0u8 }, "Main menu")
+    v.describe_click_label("Main menu")
+}
+
+priv fn draw_installed(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let vw = v.width()
+    let content_w = std.num.min<f32>(CONTENT_MAX_WIDTH, std.f32.max(vw - 40.0, 0.0))
+    let side = std.f32.max((vw - content_w) * 0.5, 20.0)
+    let content_st = v.style(ui.Style {
+        pad: ui.Insets { left: side, top: 18.0, right: side, bottom: 18.0 }
+    })
+    v.col("installed", ui.Box { h: .Fill, style: content_st, gap: 12.0 }) { mut v =>
+        if s.search_open { draw_search_bar(mut v, s, p) }
+        v.row("toolbar", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            let heading_st = v.style(ui.Style {
+                color: .Some(p.text)
+                font: ui.Font.sized(FONT_HEADING, ui.FACE_BOLD)
+            })
+            v.text_box("heading", "Installed applications", .Fill, .Hug, heading_st)
+            v.describe_heading()
+            draw_check_updates_button(mut v, p)
+        }
+        if filtered_count(s) == 0u64 {
+            draw_empty_state(mut v, s, p)
+        } else {
+            draw_apps_card(mut v, s, p)
+        }
+    }
+}
+
+priv fn draw_search_bar(mut v: ui.View<Msg>, s: State, p: Palette) {
+    v.row("search_bar", ui.Box { h: .Hug, w: .Fill }) { mut v =>
+        let field_id = v.scope_id().child("search_field")
+        let field_st = v.style(ui.Style {
+            pad: ui.Insets.xy(12.0, 5.0)
+            radius: 9.0
+            focus_for: field_id
+            bg: .Some(p.card_bg)
+            border_w: 1.0
+            border: .Some(p.card_border)
+            hover_border: .Some(p.faint)
+            pressed_border: .Some(p.accent)
+            color: .Some(p.text)
+        })
+        v.field("search_field", "Filter installed applications", s.search_query.clone(), ui.FieldSpec {
+            h: .Fixed(34.0)
+            font: .Some(ui.Font.sized(13.5, ui.FACE_REGULAR))
+            style: field_st
+        }, |move query| .SetSearch { query })
+    }
+}
+
+priv fn draw_check_updates_button(mut v: ui.View<Msg>, p: Palette) {
+    let id = v.scope_id().child("check_updates")
+    let st = v.style(ui.Style {
+        bg: .Some(p.button_bg)
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
+        border_w: 1.0
+        border: .Some(p.button_border)
+        radius: 8.0
+        pad: ui.Insets.xy(14.0, 0.0)
+        color: .Some(p.text)
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+        focus_for: id
+    })
+    v.button_box("check_updates", "Check for updates", .Hug, .Fixed(36.0), st, .CheckUpdates)
+}
+
+priv fn draw_empty_state(mut v: ui.View<Msg>, s: State, p: Palette) {
+    v.col("empty", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+        let tile_st = v.style(ui.Style { bg: .Some(p.pill_bg), radius: 52.0, corners: .Rounded })
+        v.row("bulb_tile", ui.Box { w: .Fixed(104.0), h: .Fixed(104.0), style: tile_st, align: .Center, justify: .Center }) { mut v =>
+            icon_lightbulb(mut v, "bulb", 52.0, p.accent)
+        }
+        let title_st = v.style(ui.Style {
+            color: .Some(p.text)
+            font: ui.Font.sized(FONT_HEADING, ui.FACE_BOLD)
+        })
+        v.text("empty_title", "Get started", title_st)
+        let body_st = v.style(ui.Style {
+            color: .Some(p.text)
+            font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        })
+        v.text("empty_line1", "Drag and drop an AppImage here or click on the \"+\" icon.", body_st)
+        let hint_st = v.style(ui.Style {
+            color: .Some(p.muted)
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        })
+        v.text("empty_line2", "Apps are kept in ${s.appimages_dir}. Change that in Preferences.", hint_st)
+        v.col("empty_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            draw_pill_button(mut v, "welcome_button", "Show welcome screen", .OpenWelcome, p)
+            draw_pill_button(mut v, "preferences_button", "Open Preferences", .OpenPreferences, p)
+        }
+    }
+}
+
+priv fn draw_pill_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, p: Palette) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(p.button_bg)
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
+        border_w: 1.0
+        border: .Some(p.button_border)
+        radius: 18.0
+        pad: ui.Insets.xy(16.0, 0.0)
+        color: .Some(p.text)
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+        focus_for: id
+    })
+    v.button_box(key, label, .Hug, .Fixed(36.0), st, move msg)
+}
+
+priv fn draw_apps_card(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        border_w: 1.0
+        border: .Some(p.card_border)
+        radius: 12.0
+        clip_children: true
+    })
+    let divider_st = v.style(ui.Style { bg: .Some(p.divider) })
+    let total = filtered_count(s)
+    v.col("apps_card", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+        let seen = 0u64
+        for i in 0..s.apps.len() {
+            let entry = s.apps[i]
+            if matches_query(entry, s.search_query) {
+                draw_app_row(mut v, i, entry, p)
+                seen += 1u64
+                if seen < total {
+                    v.rect("row_divider_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+                }
+            }
+        }
+    }
+}
+
+priv fn app_initial(name: str) -> str {
+    if name.is_empty() { return "?" }
+    let d = std.text.decode_char(name, 0u64)
+    std.text.upper(name[0..d.len].clone())
+}
+
+priv fn draw_app_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppEntry, p: Palette) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        hover_bg: .Some(p.row_hover)
+        pressed_bg: .Some(p.row_pressed)
+        pad: ui.Insets { left: 14.0, top: 0.0, right: 12.0, bottom: 0.0 }
+    })
+    let tile_st = v.style(ui.Style {
+        bg: .Some(p.app_tile_bg)
+        radius: 10.0
+    })
+    let letter_st = v.style(ui.Style {
+        color: .Some(p.accent)
+        font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+    })
+    let desc_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    let info_st = v.style(ui.Style {
+        color: .Some(p.faint)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let initial = app_initial(entry.name)
+    v.row_ix(index, ui.Box { w: .Fill, h: .Fixed(72.0), style: row_st, align: .Center, gap: 12.0 }) { mut v =>
+        v.row("tile", ui.Box { w: .Fixed(44.0), h: .Fixed(44.0), style: tile_st, align: .Center, justify: .Center }) { mut v =>
+            v.text("letter", initial, letter_st)
+        }
+        v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("name", entry.name, name_st)
+            if !entry.description.is_empty() {
+                v.text("description", entry.description, desc_st)
+            }
+            v.text("info", gearpulse.core.AppEntry.info_line(entry), info_st)
+        }
+        icon_chevron_right(mut v, "chevron", 14.0, p.faint)
+    }
+    v.on_click(.SelectApp { index })
+    v.describe_click_label("Open details for ${entry.name}")
+}
+
+priv fn draw_placeholder(mut v: ui.View<Msg>, title: str, p: Palette) {
+    v.col("placeholder", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        let title_st = v.style(ui.Style {
+            color: .Some(p.text)
+            font: ui.Font.sized(FONT_HEADING, ui.FACE_BOLD)
+        })
+        v.text("title", title, title_st)
+        let body_st = v.style(ui.Style {
+            color: .Some(p.muted)
+            font: ui.Font.sized(13.5, ui.FACE_REGULAR)
+        })
+        v.text("body", "This screen is on the way. See PLAN.md for its ticket.", body_st)
+    }
+}
+
+priv fn draw_menu_layer(mut v: ui.View<Msg>, p: Palette) {
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets { left: 0.0, top: HEADER_HEIGHT + 4.0, right: 10.0, bottom: 0.0 }
+    })
+    v.col("menu_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st, align: .End, justify: .Start }) { mut v =>
+        let panel_st = v.style(ui.Style {
+            bg: .Some(p.overlay_bg)
+            border_w: 1.0
+            border: .Some(p.card_border)
+            radius: 10.0
+            pad: ui.Insets.all(6.0)
+            shadow_blur: 18.0
+            shadow_dy: 5.0
+            shadow_alpha: 0.18
+        })
+        v.col("menu_panel", ui.Box { w: .Fixed(226.0), h: .Hug, gap: 2.0, style: panel_st }) { mut v =>
+            draw_menu_item(mut v, 0u64, "Preferences", "Ctrl+,", .OpenPreferences, p)
+            draw_menu_item(mut v, 1u64, "Open Log File", "", .OpenLogFile, p)
+            draw_menu_item(mut v, 2u64, "Show tutorial", "F1", .OpenWelcome, p)
+            draw_menu_item(mut v, 3u64, "About Gear Pulse", "", .ShowAbout, p)
+        }
+    }
+}
+
+priv fn draw_menu_item(mut v: ui.View<Msg>, index: u64, label: str, accel: str, move msg: Msg, p: Palette) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.row_hover)
+        pressed_bg: .Some(p.row_pressed)
+        pad: ui.Insets.xy(10.0, 0.0)
+        radius: 6.0
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(p.text)
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    let accel_st = v.style(ui.Style {
+        color: .Some(p.faint)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    v.row_ix(index, ui.Box { w: .Fill, h: .Fixed(34.0), style: st, align: .Center, gap: 8.0 }) { mut v =>
+        v.text_box("label", label, .Fill, .Hug, label_st)
+        if !accel.is_empty() {
+            v.text("accel", accel, accel_st)
+        }
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+priv fn draw_about(mut v: ui.View<Msg>, p: Palette) {
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.scrim)
+    })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.stack("about_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+        v.on_click(.CloseAbout)
+        v.decorative()
+        v.col("about_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                bg: .Some(p.overlay_bg)
+                border_w: 1.0
+                border: .Some(p.card_border)
+                radius: 14.0
+                pad: ui.Insets.all(24.0)
+                shadow_blur: 24.0
+                shadow_dy: 8.0
+                shadow_alpha: 0.24
+            })
+            v.col("about_panel", ui.Box { w: .Fixed(360.0), h: .Hug, gap: 10.0, style: panel_st, align: .Center }) { mut v =>
+                v.describe_dialog()
+                let title_st = v.style(ui.Style {
+                    color: .Some(p.text)
+                    font: ui.Font.sized(20.0, ui.FACE_BOLD)
+                })
+                v.text("app_name", "Gear Pulse", title_st)
+                let body_st = v.style(ui.Style {
+                    color: .Some(p.muted)
+                    font: ui.Font.sized(13.5, ui.FACE_REGULAR)
+                })
+                v.text_box("description", "A Blood-native AppImage manager.", .Fill, .Hug, body_st)
+                let version_st = v.style(ui.Style {
+                    color: .Some(p.faint)
+                    font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                })
+                v.text("version", "Version 0.1.0 · Scaffold", version_st)
+                draw_primary_button(mut v, "close_about", "Close", .CloseAbout, p)
+            }
+        }
+    }
+}
+
+priv fn draw_primary_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, p: Palette) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(p.accent)
+        hover_bg: .Some(p.accent_hover)
+        pressed_bg: .Some(p.accent_hover)
+        radius: 8.0
+        pad: ui.Insets.xy(16.0, 0.0)
+        color: .Some(p.accent_text)
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+        text_trim: .Cap
+        focus_for: id
+    })
+    v.button_box(key, label, .Hug, .Fixed(36.0), st, move msg)
+}
+
+priv fn draw_notice(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 24.0 }
+    })
+    let toast_st = v.style(ui.Style {
+        bg: .Some(p.toast_bg)
+        radius: 10.0
+        pad: ui.Insets.xy(16.0, 10.0)
+        shadow_blur: 16.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.25
+    })
+    let text_st = v.style(ui.Style {
+        color: .Some(p.toast_text)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    v.col("notice_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st, align: .Center, justify: .End }) { mut v =>
+        v.row("notice_toast", ui.Box { w: .Hug, h: .Hug, style: toast_st }) { mut v =>
+            v.text("notice_text", s.notice, text_st)
+        }
+        v.on_click(.ClearNotice { id: s.notice_seq })
+    }
+}
+
+pub fn run(move state: State) -> u8 needs { ui.WindowHost } {
+    ui.app.run("Gear Pulse", 700.0, 700.0, state, draw,
+        |mut st: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
+            on(mut st, move msg, mut cmds)
+        })
+}
