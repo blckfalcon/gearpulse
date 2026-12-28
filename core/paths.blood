@@ -36,6 +36,18 @@ pub fn applications_dir() -> str needs { std.sys.Env } {
     std.path.join(data_dir(), "applications")
 }
 
+pub fn app_cache_dir() -> str needs { std.sys.Env } {
+    std.path.join(cache_dir(), "gearpulse")
+}
+
+pub fn run_temp_dir() -> str needs { std.sys.Env } {
+    std.path.join(app_cache_dir(), "tmp")
+}
+
+pub fn log_path() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(state_dir(), "gearpulse"), "gearpulse.log")
+}
+
 priv fn expand_tilde_in(path: str, home: str) -> str {
     if path == "~" {
         home.clone()

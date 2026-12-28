@@ -2,21 +2,31 @@ namespace gearpulse
 
 const USAGE: str = "Usage: gearpulse [OPTION...]\n\nManage AppImages with a native desktop UI.\n\nOptions:\n  -h, --help       Show this help screen\n  -v, --version    Show the application version\n\nCLI integration commands will be added in follow-up tickets (see PLAN.md).\n"
 
+pub fn early_response(args: Vec<str>) -> Option<str> {
+    for arg in args {
+        if arg == "--help" || arg == "-h" {
+            return .Some(USAGE)
+        }
+        if arg == "--version" || arg == "-v" {
+            return .Some("gearpulse 0.1.0\n")
+        }
+    }
+    .None
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
-        let args = std.os.args()
-        for arg in args {
-            if arg == "--help" || arg == "-h" {
-                let _ = std.sys.Stdio.write_out(USAGE) ?? ()
-                return 0
-            }
-            if arg == "--version" || arg == "-v" {
-                let _ = std.sys.Stdio.write_out("gearpulse 0.1.0\n") ?? ()
-                return 0
-            }
+        if early_response(std.os.args()) is .Some(text) {
+            let _ = std.sys.Stdio.write_out(text) ?? ()
+            return 0
         }
         let settings = core.load_settings(core.settings_path())
+        core.prepare_run_temp() ?? ()
+        core.prepare_log() ?? ()
+        core.log_line(settings, "Starting Gear Pulse", false) ?? ()
         let folder = core.expand_tilde(settings.appimages_default_folder)
-        app.run(move app.State { settings, appimages_dir: folder })
+        let status = app.run(move app.State { settings, appimages_dir: folder })
+        core.cleanup_run_temp() ?? ()
+        status
     }
 }

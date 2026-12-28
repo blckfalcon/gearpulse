@@ -1,0 +1,122 @@
+namespace gearpulse.core
+
+priv fn numbered_lines(count: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < count {
+        out.push("line\n")
+        i += 1u64
+    }
+    out
+}
+
+test "path helpers follow XDG env and default extraction root" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-paths")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cache = std.path.join(root, "cache")
+        let state = std.path.join(root, "state")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root),
+            ("XDG_CACHE_HOME", cache.clone()),
+            ("XDG_STATE_HOME", state.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            let app_cache = std.path.join(cache, "gearpulse")
+            assert app_cache_dir() == app_cache
+            assert run_temp_dir() == std.path.join(app_cache, "tmp")
+            assert log_path() == std.path.join(std.path.join(state, "gearpulse"), "gearpulse.log")
+            assert default_extraction_root() == std.path.join(run_temp_dir(), "appimages")
+        }
+    }
+}
+
+test "startup temp cleanup clears stale files and exit cleanup removes the tree" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-temp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cache = std.path.join(root, "cache")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root),
+            ("XDG_CACHE_HOME", cache),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            let temp = run_temp_dir()
+            std.sys.Fs.make_dir_all(temp)?
+            let stale = std.path.join(temp, "stale.tmp")
+            std.sys.write_text(stale, "stale")?
+            assert std.sys.Fs.exists(stale)?
+
+            prepare_run_temp()?
+            assert std.sys.Fs.exists(temp)?
+            assert !std.sys.Fs.exists(stale)?
+
+            let extraction = default_extraction_root()
+            std.sys.Fs.make_dir_all(extraction)?
+            std.sys.write_text(std.path.join(extraction, "leftover"), "x")?
+            cleanup_run_temp()?
+            assert !std.sys.Fs.exists(temp)?
+            assert !std.sys.Fs.exists(extraction)?
+        }
+    }
+}
+
+test "logs honor debug_logs and truncate over the line cap" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-log")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let state = std.path.join(root, "state")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root),
+            ("XDG_STATE_HOME", state.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            prepare_log()?
+            let path = log_path()
+            let log_parent = std.path.join(state, "gearpulse")
+            assert std.sys.Fs.exists(log_parent)?
+
+            let normal = Settings {}
+            log_line(normal, "started", false)?
+            assert std.sys.Fs.read_text(path)? == "[INFO] started\n"
+            log_line(normal, "hidden", true)?
+            assert std.sys.Fs.read_text(path)? == "[INFO] started\n"
+
+            let debug = Settings { debug_logs: true }
+            log_line(debug, "detail", true)?
+            assert std.sys.Fs.read_text(path)? == "[INFO] started\n[DEBUG] detail\n"
+
+            std.sys.write_text(path, numbered_lines(LOG_MAX_LINES))?
+            prepare_log()?
+            assert std.sys.Fs.read_text(path)?.lines().len() == LOG_MAX_LINES
+
+            std.sys.write_text(path, numbered_lines(LOG_MAX_LINES + 1u64))?
+            prepare_log()?
+            assert std.sys.Fs.read_text(path)? == ""
+
+            std.sys.write_text(path, "a\nb\nc\n")?
+            truncate_log(path, 2u64)?
+            assert std.sys.Fs.read_text(path)? == ""
+        }
+    }
+}
+
+test "help and version responses need no filesystem side effects" {
+    let help_args: Vec<str> = ["gearpulse", "--help"]
+    let help = gearpulse.early_response(help_args)
+    let .Some(help_text) = help else { assert false; return }
+    assert help_text.starts_with("Usage: gearpulse")
+    let short: Vec<str> = ["gearpulse", "-h"]
+    assert gearpulse.early_response(short).is_some()
+    let version_args: Vec<str> = ["gearpulse", "--version"]
+    let version = gearpulse.early_response(version_args)
+    let .Some(version_text) = version else { assert false; return }
+    assert version_text == "gearpulse 0.1.0\n"
+    let short_version: Vec<str> = ["gearpulse", "-v"]
+    assert gearpulse.early_response(short_version).is_some()
+    let unknown: Vec<str> = ["gearpulse", "--other"]
+    assert gearpulse.early_response(unknown).is_none()
+}

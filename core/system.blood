@@ -1,0 +1,48 @@
+namespace gearpulse.core
+
+pub const LOG_MAX_LINES: u64 = 5000u64
+
+pub fn prepare_run_temp() -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = run_temp_dir()
+    std.sys.Fs.remove_tree(dir)?
+    std.sys.Fs.make_dir_all(dir)?
+}
+
+pub fn cleanup_run_temp() -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(run_temp_dir())?
+}
+
+pub fn truncate_log(path: str, max_lines: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = std.sys.Fs.exists(path)?
+    if !exists { return }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return
+        std.Malformed { .. } => return
+    }
+    if text.lines().len() > max_lines {
+        std.sys.write_text(path, "")?
+    }
+}
+
+priv fn ensure_log_parent(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+}
+
+pub fn prepare_log() -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = log_path()
+    ensure_log_parent(path)?
+    truncate_log(path, LOG_MAX_LINES)?
+}
+
+pub fn log_line(settings: Settings, message: str, debug: bool) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if debug && !settings.debug_logs { return }
+    let path = log_path()
+    ensure_log_parent(path)?
+    let level = if debug { "DEBUG" } else { "INFO" }
+    let line = "[${level}] ${message}\n"
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+}

@@ -1,0 +1,406 @@
+namespace gearpulse.core
+
+@derive(Copy, Eq, Show)
+pub enum ExtractBackend {
+    Dwarfs
+    SevenZip
+    Unsquashfs
+    AppImageExtract
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExtractFailure {
+    Io
+    BlockedUnsafeExtractor
+    BackendFailed
+}
+
+@derive(Eq, Show)
+pub struct ExtractError {
+    pub failure: ExtractFailure
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct ExtractTools {
+    pub dwarfsck: str = "dwarfsck"
+    pub dwarfsextract: str = "dwarfsextract"
+    pub sevenzip: str = "7zz"
+    pub get_appimage_offset: str = "get_appimage_offset"
+    pub unsquashfs: str = "unsquashfs"
+}
+
+@derive(Eq, Show)
+pub struct ExtractedMetadata {
+    pub md5: str = ""
+    pub cache_dir: str = ""
+    pub desktop_entry: Option<DesktopEntry> = .None
+    pub desktop_file_path: Option<str> = .None
+    pub icon_path: Option<str> = .None
+    pub backend: ExtractBackend
+}
+
+pub const BLOCKED_UNSAFE_MESSAGE: str = "Any attempts at loading this app's metadata failed; if you want proceed using appimage-extract, please disable the security option in the settings."
+
+pub fn default_extraction_root() -> str needs { std.sys.Env } {
+    std.path.join(run_temp_dir(), "appimages")
+}
+
+pub fn extraction_cache_dir(extraction_root: str, md5: str) -> str {
+    std.path.join(extraction_root, md5)
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) ?? ()
+}
+
+pub fn clear_extraction_cache(extraction_root: str) -> () needs { std.sys.Fs } {
+    remove_tree_quiet(extraction_root)
+}
+
+pub fn extract_metadata(appimage_path: str, block_unsafe_extractor: bool) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ExtractError } {
+    let root = default_extraction_root()
+    extract_metadata_with_tools(appimage_path, root, block_unsafe_extractor, ExtractTools {})?
+}
+
+pub fn extract_metadata_with_tools(appimage_path: str, extraction_root: str, block_unsafe_extractor: bool, tools: ExtractTools) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process } fails { ExtractError } {
+    let md5 = hash_file(appimage_path, .Md5) catch {
+        std.sys.IoError { .. } => fail ExtractError { failure: .Io, message: "Cannot read AppImage: ${appimage_path}" }
+    }
+    let cache_dir = extraction_cache_dir(extraction_root, md5)
+    std.sys.Fs.remove_tree(cache_dir) catch {
+        std.sys.IoError { .. } => fail ExtractError { failure: .Io, message: "Cannot clear extraction cache: ${cache_dir}" }
+    }
+    std.sys.Fs.make_dir_all(cache_dir) catch {
+        std.sys.IoError { .. } => fail ExtractError { failure: .Io, message: "Cannot create extraction cache: ${cache_dir}" }
+    }
+    errdefer remove_tree_quiet(cache_dir)
+    let squashfs_root = std.path.join(cache_dir, "squashfs-root")
+    let backend = extract_with_backends(appimage_path, cache_dir, squashfs_root, block_unsafe_extractor, tools)?
+    let desktop_entry: Option<DesktopEntry> = .None
+    let desktop_file_path: Option<str> = .None
+    let icon_name = ""
+    if find_desktop_file(squashfs_root) is .Some(found) {
+        icon_name = found.entry.icon.clone()
+        let desktop_dest = std.path.join(cache_dir, "app.desktop")
+        std.sys.Fs.copy_file(found.source, desktop_dest) catch {
+            std.sys.IoError { .. } => fail ExtractError { failure: .Io, message: "Cannot cache desktop metadata for ${appimage_path}" }
+        }
+        desktop_entry = .Some(found.entry)
+        desktop_file_path = .Some(desktop_dest)
+    }
+    let root_resolved = std.path.resolve(squashfs_root) catch {
+        std.sys.IoError { .. } => squashfs_root.clone()
+    }
+    let icon_choice: Option<IconChoice> = .None
+    if resolve_diricon(squashfs_root, root_resolved) is .Some(choice) {
+        icon_choice = .Some(choice)
+    } else {
+        icon_choice = resolve_named_icon(root_resolved, icon_name)
+    }
+    let icon_path: Option<str> = .None
+    if icon_choice is .Some(choice) {
+        let icon_dest = std.path.join(cache_dir, "icon.${choice.kind}")
+        std.sys.Fs.copy_file(choice.source, icon_dest) catch {
+            std.sys.IoError { .. } => fail ExtractError { failure: .Io, message: "Cannot cache icon for ${appimage_path}" }
+        }
+        icon_path = .Some(icon_dest)
+    }
+    remove_tree_quiet(squashfs_root)
+    remove_tree_quiet(std.path.join(cache_dir, "app.appimage"))
+    ExtractedMetadata {
+        md5
+        cache_dir
+        desktop_entry
+        desktop_file_path
+        icon_path
+        backend
+    }
+}
+
+priv struct ToolResult {
+    ok: bool
+    stdout: str
+}
+
+priv fn run_tool(program: str, args: Vec<str>, cwd: str) -> ToolResult needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i = 0u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+        i += 1
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return ToolResult { ok: false, stdout: "" }
+        std.sys.Nonzero { .. } => return ToolResult { ok: false, stdout: "" }
+    }
+    ToolResult { ok: true, stdout: out.stdout }
+}
+
+priv fn extract_with_backends(appimage_path: str, cache_dir: str, squashfs_root: str, block_unsafe_extractor: bool, tools: ExtractTools) -> ExtractBackend needs { std.sys.Fs, std.sys.Process } fails { ExtractError } {
+    if try_dwarfs(appimage_path, squashfs_root, tools) { return .Dwarfs }
+    if try_sevenzip(appimage_path, cache_dir, squashfs_root, tools) { return .SevenZip }
+    if try_unsquashfs(appimage_path, squashfs_root, tools) { return .Unsquashfs }
+    if block_unsafe_extractor {
+        fail ExtractError { failure: .BlockedUnsafeExtractor, message: BLOCKED_UNSAFE_MESSAGE }
+    }
+    if try_appimage_extract(appimage_path, cache_dir, squashfs_root) { return .AppImageExtract }
+    fail ExtractError { failure: .BackendFailed, message: "Failed to extract metadata from AppImage: ${appimage_path}" }
+}
+
+priv fn try_dwarfs(appimage_path: str, squashfs_root: str, tools: ExtractTools) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let check_args: Vec<str> = []
+    check_args.push("--input=${appimage_path}")
+    check_args.push("-q")
+    check_args.push("-detail=0")
+    check_args.push("--no-check")
+    if !run_tool(tools.dwarfsck, check_args, "").ok { return false }
+    std.sys.Fs.remove_tree(squashfs_root) ?? ()
+    std.sys.Fs.make_dir_all(squashfs_root) ?? ()
+    let args: Vec<str> = []
+    args.push("--input=${appimage_path}")
+    args.push("--output=${squashfs_root}")
+    args.push("--pattern=**.png")
+    args.push("--pattern=**.svg")
+    args.push("--pattern=**.desktop")
+    args.push("--pattern=.DirIcon")
+    if run_tool(tools.dwarfsextract, args, "").ok { return true }
+    std.sys.Fs.remove_tree(squashfs_root) ?? ()
+    false
+}
+
+priv fn try_sevenzip(appimage_path: str, cache_dir: str, squashfs_root: str, tools: ExtractTools) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let test_args: Vec<str> = []
+    test_args.push("t")
+    test_args.push(appimage_path.clone())
+    test_args.push("-y")
+    test_args.push("-bso0")
+    test_args.push("-bsp0")
+    if !run_tool(tools.sevenzip, test_args, "").ok {
+        std.sys.Fs.remove_tree(squashfs_root) ?? ()
+        return false
+    }
+    let args: Vec<str> = []
+    args.push("x")
+    args.push(appimage_path.clone())
+    args.push("-o${squashfs_root}")
+    args.push("-y")
+    args.push("-bso0")
+    args.push("-bsp0")
+    args.push("-ir!*.png")
+    args.push("-ir!*.svg")
+    args.push("-ir!*.desktop")
+    args.push("-xr!*.desktop*/")
+    args.push("-xr!*.svg*/")
+    args.push("-xr!*.png*/")
+    args.push("-ir0!.DirIcon")
+    if run_tool(tools.sevenzip, args, cache_dir).ok { return true }
+    if has_root_desktop(squashfs_root) { return true }
+    std.sys.Fs.remove_tree(squashfs_root) ?? ()
+    false
+}
+
+priv fn has_root_desktop(squashfs_root: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(squashfs_root) catch { std.sys.IoError { .. } => return false }
+    for item in entries {
+        if item.name.ends_with(".desktop") { return true }
+    }
+    false
+}
+
+priv fn is_decimal_offset(text: str) -> bool {
+    if text.is_empty() { return false }
+    let i = 0u64
+    while i < text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn try_unsquashfs(appimage_path: str, squashfs_root: str, tools: ExtractTools) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let offset_args: Vec<str> = []
+    offset_args.push(appimage_path.clone())
+    let offset_result = run_tool(tools.get_appimage_offset, offset_args, "")
+    if !offset_result.ok { return false }
+    let offset = std.text.trim(offset_result.stdout)
+    if !is_decimal_offset(offset) { return false }
+    let list_args: Vec<str> = []
+    list_args.push("-o")
+    list_args.push(offset.clone())
+    list_args.push("-l")
+    list_args.push(appimage_path.clone())
+    if !run_tool(tools.unsquashfs, list_args, "").ok { return false }
+    std.sys.Fs.remove_tree(squashfs_root) ?? ()
+    let extract_args: Vec<str> = []
+    extract_args.push("-o")
+    extract_args.push(offset)
+    extract_args.push("-d")
+    extract_args.push(squashfs_root.clone())
+    extract_args.push(appimage_path.clone())
+    if run_tool(tools.unsquashfs, extract_args, "").ok { return true }
+    std.sys.Fs.remove_tree(squashfs_root) ?? ()
+    false
+}
+
+priv fn make_executable(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o755) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn try_appimage_extract(appimage_path: str, cache_dir: str, squashfs_root: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let copy_path = std.path.join(cache_dir, "app.appimage")
+    std.sys.Fs.remove_tree(copy_path) ?? ()
+    std.sys.Fs.copy_file(appimage_path, copy_path) catch { std.sys.IoError { .. } => return false }
+    if !make_executable(copy_path) {
+        std.sys.Fs.remove_tree(copy_path) ?? ()
+        return false
+    }
+    std.sys.Fs.remove_tree(squashfs_root) ?? ()
+    let args: Vec<str> = []
+    args.push("--appimage-extract")
+    let result = run_tool(copy_path, args, cache_dir)
+    std.sys.Fs.remove_tree(copy_path) ?? ()
+    if result.ok { return true }
+    std.sys.Fs.remove_tree(squashfs_root) ?? ()
+    false
+}
+
+priv struct FoundDesktop {
+    source: str
+    entry: DesktopEntry
+}
+
+priv fn find_desktop_file(squashfs_root: str) -> Option<FoundDesktop> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(squashfs_root) catch { std.sys.IoError { .. } => return .None }
+    for item in entries {
+        if !item.name.ends_with(".desktop") { continue }
+        let candidate = std.path.join(squashfs_root, item.name)
+        let text = std.sys.Fs.read_text(candidate) catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        let parsed = parse_desktop_file(text)
+        let has_group = false
+        for group in parsed.groups {
+            if group.name == "Desktop Entry" { has_group = true }
+        }
+        if !has_group { continue }
+        return .Some(FoundDesktop { source: candidate, entry: parse_desktop_entry(text) })
+    }
+    .None
+}
+
+priv struct IconChoice {
+    source: str
+    kind: str
+}
+
+priv fn path_within(root: str, candidate: str) -> bool {
+    let prefix = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    candidate.starts_with(prefix) && candidate.len() > prefix.len()
+}
+
+priv fn strip_leading_slashes(raw: str) -> str {
+    let out = raw.clone()
+    while out.starts_with("/") {
+        out = out[1..out.len()].clone()
+    }
+    out
+}
+
+priv fn detect_image_kind(path: str) -> Option<str> needs { std.sys.Fs } {
+    let prefix = std.sys.Fs.read_regular_bounded(path, 512u64) catch { std.sys.IoError { .. } => return .None }
+    let bytes = prefix.view_of()
+    if bytes.len() >= 8u64
+        && bytes[0] == 0x89u8
+        && bytes[1] == 0x50u8
+        && bytes[2] == 0x4eu8
+        && bytes[3] == 0x47u8
+        && bytes[4] == 0x0du8
+        && bytes[5] == 0x0au8
+        && bytes[6] == 0x1au8
+        && bytes[7] == 0x0au8 {
+        return .Some("png")
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    if std.text.lower(text).contains("<svg") { return .Some("svg") }
+    .None
+}
+
+priv fn resolve_image_candidate(root_resolved: str, raw: str) -> Option<IconChoice> needs { std.sys.Fs } {
+    let cleaned = strip_leading_slashes(raw)
+    if cleaned.is_empty() { return .None }
+    let resolved = std.path.resolve(std.path.join(root_resolved, cleaned)) catch { std.sys.IoError { .. } => return .None }
+    if !path_within(root_resolved, resolved) { return .None }
+    let st = std.sys.Fs.lstat(resolved) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File { return .None }
+    let kind = match detect_image_kind(resolved) {
+        .Some(found) => found
+        .None => return .None
+    }
+    .Some(IconChoice { source: resolved, kind })
+}
+
+priv fn resolve_diricon(squashfs_root: str, root_resolved: str) -> Option<IconChoice> needs { std.sys.Fs } {
+    let diricon = std.path.join(squashfs_root, ".DirIcon")
+    let st = std.sys.Fs.lstat(diricon) catch { std.sys.IoError { .. } => return .None }
+    if st.kind == .Symlink {
+        let target = std.sys.Fs.read_link(diricon) catch { std.sys.IoError { .. } => return .None }
+        return resolve_image_candidate(root_resolved, target)
+    }
+    if st.kind != .File { return .None }
+    let detected = detect_image_kind(diricon)
+    if detected is .Some(kind) {
+        return .Some(IconChoice { source: diricon, kind })
+    }
+    let text = std.sys.Fs.read_text(diricon) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let link = text.trim()
+    if link.is_empty() { return .None }
+    resolve_image_candidate(root_resolved, link)
+}
+
+priv fn strip_icon_extension(icon: str) -> str {
+    let lower = std.text.lower(icon)
+    if lower.ends_with(".png") || lower.ends_with(".svg") {
+        icon[0..icon.len() - 4u64].clone()
+    } else {
+        icon.clone()
+    }
+}
+
+priv fn resolve_named_icon(root_resolved: str, raw_icon: str) -> Option<IconChoice> needs { std.sys.Fs } {
+    let icon = strip_icon_extension(raw_icon)
+    let trimmed = icon.trim()
+    if trimmed.is_empty() { return .None }
+    let root_candidates: Vec<str> = []
+    root_candidates.push("${trimmed}.svg")
+    root_candidates.push("${trimmed}.png")
+    for candidate in root_candidates {
+        if resolve_image_candidate(root_resolved, candidate) is .Some(choice) {
+            return .Some(choice)
+        }
+    }
+    let icon_name = std.path.file_name(trimmed) catch { std.NotFound { .. } => trimmed.clone() }
+    let hicolor = "usr/share/icons/hicolor"
+    let icon_candidates: Vec<str> = []
+    icon_candidates.push("${hicolor}/scalable/apps/${icon_name}.svg")
+    icon_candidates.push("${hicolor}/512x512/apps/${icon_name}.png")
+    icon_candidates.push("${hicolor}/256x256/apps/${icon_name}.png")
+    icon_candidates.push("${hicolor}/128x128/apps/${icon_name}.png")
+    icon_candidates.push("${hicolor}/96x96/apps/${icon_name}.png")
+    for candidate in icon_candidates {
+        if resolve_image_candidate(root_resolved, candidate) is .Some(choice) {
+            return .Some(choice)
+        }
+    }
+    .None
+}
