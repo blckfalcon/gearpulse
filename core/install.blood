@@ -1,0 +1,618 @@
+namespace gearpulse.core
+
+@derive(Copy, Eq, Show)
+pub enum InstallFailure {
+    Io
+    UnsupportedFile
+}
+
+@derive(Eq, Show)
+pub struct InstallError {
+    pub failure: InstallFailure
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct InstallPaths {
+    pub appimages_dir: str
+    pub applications_dir: str
+    pub apps_config_path: str
+}
+
+@derive(Eq, Show)
+pub struct InstallTools {
+    pub update_desktop_database: str = "update-desktop-database"
+}
+
+pub struct InstallOptions {
+    pub update_logic: UpdateLogic = .Replace
+    pub updating_from: Option<AppEntry> = .None
+}
+
+pub fn install_app(move entry: AppEntry, settings: Settings, move options: InstallOptions) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { InstallError } {
+    let paths = InstallPaths {
+        appimages_dir: expand_tilde(settings.appimages_default_folder)
+        applications_dir: applications_dir()
+        apps_config_path: apps_config_path()
+    }
+    install_app_with(move entry, settings, move options, paths, InstallTools {})?
+}
+
+pub fn install_app_with(move entry: AppEntry, settings: Settings, move options: InstallOptions, paths: InstallPaths, tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process } fails { InstallError } {
+    let source_path = entry.file_path.clone()
+    if !can_install_file(source_path) {
+        fail InstallError { failure: .UnsupportedFile, message: "Not a supported AppImage: ${source_path}" }
+    }
+    let update_logic = options.update_logic
+    let replacing = options.updating_from
+
+    let has_updating = false
+    let replacing_path = ""
+    let replacing_desktop_path = ""
+    let replacing_icon_path = ""
+    let replacing_exec_arguments = ""
+    let replacing_env_variables: Vec<str> = []
+    let previous_config = AppConfig {}
+
+    match replacing {
+        .Some(old) if update_logic == .Replace => {
+            has_updating = true
+            replacing_path = old.file_path.clone()
+            match old.desktop_file_path {
+                .Some(path) => replacing_desktop_path = path
+                .None => {}
+            }
+            match old.icon_path {
+                .Some(path) => replacing_icon_path = path
+                .None => {}
+            }
+            replacing_exec_arguments = old.exec_arguments.clone()
+            replacing_env_variables = old.env_variables.clone()
+            previous_config = get_app_config(paths.apps_config_path, replacing_path)
+            if !replacing_desktop_path.is_empty() {
+                let old_text = read_text_or_empty(replacing_desktop_path)
+                if !old_text.trim().is_empty() {
+                    let old_entry = parse_desktop_entry(old_text)
+                    let old_parts = extract_exec_parts(old_entry.exec)
+                    if replacing_exec_arguments.is_empty() {
+                        replacing_exec_arguments = join_exec_argv(old_parts.arguments)
+                    }
+                    if replacing_env_variables.is_empty() {
+                        replacing_env_variables = old_parts.env_vars.clone()
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let source_text = load_source_desktop(entry, source_path)
+    let source_entry = parse_desktop_entry(source_text)
+    let source_name = source_entry.name.clone()
+    let terminal = source_entry.terminal || entry.terminal
+    let version = match entry.version {
+        .Some(found) => found.clone()
+        .None => ""
+    }
+    let source_parts = extract_exec_parts(source_entry.exec)
+    let new_default_args = source_parts.arguments.clone()
+    let new_default_joined = join_exec_argv(new_default_args)
+    let source_env_vars = source_parts.env_vars.clone()
+
+    let ext = if terminal && settings.exec_as_name_for_terminal_apps { "" } else { ".AppImage" }
+    let dest_appimage_path = ""
+    let dest_desktop_path = ""
+    let prefixed_filename = ""
+    let keep_conflict = false
+
+    if has_updating {
+        let old_base = install_base_name(replacing_path)
+        dest_appimage_path = std.path.join(paths.appimages_dir, old_base)
+        if !replacing_desktop_path.is_empty() {
+            let desktop_base = install_base_name(replacing_desktop_path)
+            dest_desktop_path = std.path.join(paths.applications_dir, desktop_base)
+            prefixed_filename = strip_desktop_suffix(desktop_base)
+        }
+        if prefixed_filename.is_empty() {
+            let old_stem = install_strip_appimage_suffix(old_base)
+            prefixed_filename = choose_base_component(old_stem, replacing_path)
+            dest_desktop_path = std.path.join(paths.applications_dir, "${prefixed_filename}.desktop")
+        }
+    } else {
+        let base = choose_base_component(source_name, source_path)
+        let base_free = !install_target_exists(paths, base, ext)
+        let same_installed = installed_name_exists(paths.applications_dir, source_name)
+        keep_conflict = update_logic == .Keep && (same_installed || !base_free)
+        if base_free {
+            prefixed_filename = base
+        } else {
+            prefixed_filename = choose_unique_prefixed(paths, base, version, ext)
+        }
+        dest_appimage_path = std.path.join(paths.appimages_dir, "${prefixed_filename}${ext}")
+        dest_desktop_path = std.path.join(paths.applications_dir, "${prefixed_filename}.desktop")
+    }
+
+    let resolved_args = if has_updating {
+        resolve_update_arguments(replacing_exec_arguments, previous_config.default_exec_arguments, new_default_args)
+    } else {
+        filter_field_codes(new_default_args)
+    }
+
+    let env_vars: Vec<str> = []
+    if has_updating && !replacing_env_variables.is_empty() {
+        env_vars = replacing_env_variables.clone()
+    } else if !entry.env_variables.is_empty() {
+        env_vars = entry.env_variables.clone()
+    } else {
+        env_vars = source_env_vars
+    }
+    let final_env_vars = env_vars.clone()
+    add_desktop_integration_env(mut final_env_vars)
+
+    let build_logic: UpdateLogic = if update_logic == .Keep && keep_conflict { UpdateLogic.Keep } else { UpdateLogic.Replace }
+    let md5 = if build_logic == .Keep && version.is_empty() {
+        file_md5_or_empty(source_path)
+    } else {
+        ""
+    }
+
+    let icon_source_path = ""
+    let icon_ext = ""
+    match entry.icon_path {
+        .Some(candidate) if !candidate.is_empty() => {
+            match icon_extension(candidate) {
+                .Some(found) => {
+                    icon_source_path = candidate.clone()
+                    icon_ext = found
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    let icons_dir = std.path.join(paths.appimages_dir, ".icons")
+    let icon_dest_path = ""
+    let has_icon_dest = false
+    if !icon_source_path.is_empty() {
+        icon_dest_path = std.path.join(icons_dir, "${prefixed_filename}.${icon_ext}")
+        has_icon_dest = true
+    }
+    let old_icon_cleanup: Option<str> = .None
+    if has_updating && !replacing_icon_path.is_empty() && replacing_icon_path != icon_dest_path {
+        if std.path.normalize(parent_dir(replacing_icon_path)) == std.path.normalize(icons_dir) {
+            old_icon_cleanup = .Some(replacing_icon_path.clone())
+        }
+    }
+
+    let desktop_icon = if has_icon_dest { icon_dest_path.clone() } else { "applications-other" }
+    let integration = DesktopIntegration {
+        appimage_path: dest_appimage_path.clone()
+        icon: desktop_icon
+        exec_arguments: resolved_args.clone()
+        env_variables: env_vars.clone()
+        version: version.clone()
+        md5: md5.clone()
+        update_logic: build_logic
+    }
+    let desktop_text = build_integrated_desktop(source_text, integration)
+    let written_entry = parse_desktop_entry(desktop_text)
+
+    let config_snapshot = snapshot_file(paths.apps_config_path)
+    let installed: Vec<str> = []
+    let backups: Vec<Backup> = []
+    let staged: Vec<str> = []
+
+    if !ensure_dir_ok(paths.appimages_dir) {
+        rollback_install(installed, backups, staged, config_snapshot)
+        fail InstallError { failure: .Io, message: "Cannot create AppImage folder: ${paths.appimages_dir}" }
+    }
+    if !ensure_dir_ok(paths.applications_dir) {
+        rollback_install(installed, backups, staged, config_snapshot)
+        fail InstallError { failure: .Io, message: "Cannot create applications folder: ${paths.applications_dir}" }
+    }
+    if has_icon_dest && !ensure_dir_ok(icons_dir) {
+        rollback_install(installed, backups, staged, config_snapshot)
+        fail InstallError { failure: .Io, message: "Cannot create icon folder: ${icons_dir}" }
+    }
+
+    let temp_app = seeded_sibling(dest_appimage_path, "app")
+    staged.push(temp_app.clone())
+    if !copy_file_ok(source_path, temp_app) {
+        rollback_install(installed, backups, staged, config_snapshot)
+        fail InstallError { failure: .Io, message: "Cannot copy AppImage to destination: ${dest_appimage_path}" }
+    }
+    if !make_executable_ok(temp_app) {
+        rollback_install(installed, backups, staged, config_snapshot)
+        fail InstallError { failure: .Io, message: "Cannot make AppImage executable: ${dest_appimage_path}" }
+    }
+
+    let temp_icon = ""
+    if has_icon_dest {
+        temp_icon = seeded_sibling(icon_dest_path, "icon")
+        staged.push(temp_icon.clone())
+        if !copy_file_ok(icon_source_path, temp_icon) {
+            rollback_install(installed, backups, staged, config_snapshot)
+            fail InstallError { failure: .Io, message: "Cannot copy app icon: ${icon_dest_path}" }
+        }
+    }
+
+    let temp_desktop = seeded_sibling(dest_desktop_path, "desktop")
+    staged.push(temp_desktop.clone())
+    if !write_new_text_ok(temp_desktop, desktop_text) {
+        rollback_install(installed, backups, staged, config_snapshot)
+        fail InstallError { failure: .Io, message: "Cannot stage desktop entry: ${dest_desktop_path}" }
+    }
+
+    let backup_targets: Vec<str> = []
+    push_unique_path(mut backup_targets, dest_appimage_path)
+    push_unique_path(mut backup_targets, dest_desktop_path)
+    if has_icon_dest {
+        push_unique_path(mut backup_targets, icon_dest_path)
+    }
+    if old_icon_cleanup is .Some(old_icon) {
+        push_unique_path(mut backup_targets, old_icon)
+    }
+    for target in backup_targets {
+        if !backup_path_ok(target, mut backups) {
+            rollback_install(installed, backups, staged, config_snapshot)
+            fail InstallError { failure: .Io, message: "Cannot stage backup for: ${target}" }
+        }
+    }
+
+    if !rename_ok(temp_app, dest_appimage_path) {
+        rollback_install(installed, backups, staged, config_snapshot)
+        fail InstallError { failure: .Io, message: "Cannot install AppImage: ${dest_appimage_path}" }
+    }
+    installed.push(dest_appimage_path.clone())
+    if !rename_ok(temp_desktop, dest_desktop_path) {
+        rollback_install(installed, backups, staged, config_snapshot)
+        fail InstallError { failure: .Io, message: "Cannot install desktop entry: ${dest_desktop_path}" }
+    }
+    installed.push(dest_desktop_path.clone())
+    if has_icon_dest {
+        if !rename_ok(temp_icon, icon_dest_path) {
+            rollback_install(installed, backups, staged, config_snapshot)
+            fail InstallError { failure: .Io, message: "Cannot install app icon: ${icon_dest_path}" }
+        }
+        installed.push(icon_dest_path.clone())
+    }
+
+    let target_config = get_app_config(paths.apps_config_path, dest_appimage_path)
+    target_config.default_exec_arguments = new_default_joined
+    if !set_app_config_ok(paths.apps_config_path, dest_appimage_path, target_config) {
+        rollback_install(installed, backups, staged, config_snapshot)
+        fail InstallError { failure: .Io, message: "Cannot save app configuration: ${paths.apps_config_path}" }
+    }
+
+    let should_move = settings.move_appimage_on_integration
+        && std.path.normalize(source_path) != std.path.normalize(dest_appimage_path)
+        && std.path.normalize(parent_dir(source_path)) != std.path.normalize(paths.appimages_dir)
+    if should_move {
+        if !remove_tree_ok(source_path) {
+            rollback_install(installed, backups, staged, config_snapshot)
+            fail InstallError { failure: .Io, message: "Cannot remove original AppImage after install: ${source_path}" }
+        }
+    }
+
+    for backup in backups {
+        std.sys.Fs.remove_tree(backup.backup_path) ?? ()
+    }
+    refresh_desktop_database(tools, paths.applications_dir)
+
+    let result_size = try {
+        std.sys.Fs.stat(dest_appimage_path)?.len
+    } catch {
+        std.sys.IoError { .. } => entry.size
+    }
+    let result_name = if !written_entry.name.is_empty() { written_entry.name } else { source_name }
+    let result_description = if !written_entry.comment.is_empty() { written_entry.comment } else { entry.description.clone() }
+    let result_icon: Option<str> = if has_icon_dest { .Some(icon_dest_path) } else { .None }
+    let result_version: Option<str> = if version.is_empty() { .None } else { .Some(version) }
+    AppEntry {
+        name: result_name
+        description: result_description
+        file_path: dest_appimage_path
+        desktop_file_path: .Some(dest_desktop_path)
+        icon_path: result_icon
+        version: result_version
+        size: result_size
+        arch: entry.arch
+        status: .Installed
+        trusted: true
+        external_folder: false
+        terminal
+        exec_arguments: join_exec_argv(resolved_args)
+        env_variables: final_env_vars
+        appimage_type: entry.appimage_type
+    }
+}
+
+priv struct Backup {
+    path: str
+    backup_path: str
+}
+
+priv struct ConfigSnapshot {
+    path: str
+    existed: bool
+    bytes: Vec<u8>
+}
+
+priv fn snapshot_file(path: str) -> ConfigSnapshot needs { std.sys.Fs } {
+    let existed = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !existed {
+        let bytes: Vec<u8> = []
+        return ConfigSnapshot { path: path.clone(), existed: false, bytes }
+    }
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+    ConfigSnapshot { path: path.clone(), existed: true, bytes }
+}
+
+priv fn restore_config_snapshot(snapshot: ConfigSnapshot) needs { std.sys.Fs } {
+    if snapshot.existed {
+        std.sys.Fs.write(snapshot.path, snapshot.bytes) ?? ()
+    } else {
+        std.sys.Fs.remove_tree(snapshot.path) ?? ()
+    }
+}
+
+priv fn rollback_install(installed: Vec<str>, backups: Vec<Backup>, staged: Vec<str>, snapshot: ConfigSnapshot) needs { std.sys.Fs } {
+    for path in installed {
+        std.sys.Fs.remove_tree(path) ?? ()
+    }
+    for entry in backups {
+        std.sys.Fs.rename(entry.backup_path, entry.path) ?? ()
+    }
+    for path in staged {
+        std.sys.Fs.remove_tree(path) ?? ()
+    }
+    restore_config_snapshot(snapshot)
+}
+
+priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+}
+
+priv fn file_md5_or_empty(path: str) -> str needs { std.sys.Fs } {
+    hash_file(path, .Md5) catch {
+        std.sys.IoError { .. } => return ""
+    }
+}
+
+priv fn install_base_name(path: str) -> str {
+    std.path.file_name(path) catch { std.NotFound { .. } => path.clone() }
+}
+
+priv fn install_strip_appimage_suffix(name: str) -> str {
+    if name.len() >= 9u64 && std.text.eq_ignore_ascii_case(name[name.len() - 9u64..name.len()], ".appimage") {
+        let stem = name[0..name.len() - 9u64].clone()
+        if !stem.is_empty() { return stem }
+    }
+    name.clone()
+}
+
+priv fn strip_desktop_suffix(name: str) -> str {
+    if name.len() > 8u64 && std.text.eq_ignore_ascii_case(name[name.len() - 8u64..name.len()], ".desktop") {
+        return name[0..name.len() - 8u64].clone()
+    }
+    name.clone()
+}
+
+priv fn sanitize_component(raw: str) -> str {
+    let lower = std.text.lower(raw)
+    let out = std.text.Builder.with_capacity(lower.len())
+    let i = 0u64
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if b == 32u8 {
+            out.push_scalar(95u32)
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 46u8 {
+            out.push_scalar(b.to_u32())
+        }
+        i += 1u64
+    }
+    let cleaned = out.finish()
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return ""
+    }
+    cleaned
+}
+
+priv fn sanitize_version(raw: str) -> str {
+    let lower = std.text.lower(raw)
+    let out = std.text.Builder.with_capacity(lower.len())
+    let i = 0u64
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 {
+            out.push_scalar(b.to_u32())
+        } else if b == 46u8 || b == 45u8 || b == 32u8 {
+            out.push_scalar(95u32)
+        }
+        i += 1u64
+    }
+    out.finish()
+}
+
+priv fn choose_base_component(source_name: str, source_path: str) -> str {
+    let cleaned = sanitize_component(source_name)
+    if !cleaned.is_empty() { return cleaned }
+    let fallback = sanitize_component(install_strip_appimage_suffix(install_base_name(source_path)))
+    if !fallback.is_empty() { return fallback }
+    "appimage"
+}
+
+priv fn fallback_desktop_text(entry: AppEntry, source_path: str) -> str {
+    let fallback_name = if !entry.name.is_empty() {
+        entry.name.clone()
+    } else {
+        install_strip_appimage_suffix(install_base_name(source_path))
+    }
+    let name = if fallback_name.trim().is_empty() { "AppImage" } else { fallback_name }
+    let out = std.text.Builder.with_capacity(96u64)
+    out.push_str("[Desktop Entry]\nType=Application\nName=")
+    out.push_str(encode_desktop_value(name))
+    out.push_str("\n")
+    if !entry.description.trim().is_empty() {
+        out.push_str("Comment=")
+        out.push_str(encode_desktop_value(entry.description))
+        out.push_str("\n")
+    }
+    if entry.terminal {
+        out.push_str("Terminal=true\n")
+    }
+    out.finish()
+}
+
+priv fn load_source_desktop(entry: AppEntry, source_path: str) -> str needs { std.sys.Fs } {
+    match entry.desktop_file_path {
+        .Some(path) if !path.is_empty() => {
+            let text = read_text_or_empty(path)
+            if !text.trim().is_empty() {
+                let parsed = parse_desktop_entry(text)
+                if !parsed.name.is_empty() { return text }
+            }
+        }
+        _ => {}
+    }
+    fallback_desktop_text(entry, source_path)
+}
+
+priv fn install_target_exists(paths: InstallPaths, prefixed: str, ext: str) -> bool needs { std.sys.Fs } {
+    let app_path = std.path.join(paths.appimages_dir, "${prefixed}${ext}")
+    let app_exists = std.sys.Fs.exists(app_path) catch { std.sys.IoError { .. } => return false }
+    if app_exists { return true }
+    let desktop_path = std.path.join(paths.applications_dir, "${prefixed}.desktop")
+    std.sys.Fs.exists(desktop_path) catch { std.sys.IoError { .. } => return false }
+}
+
+priv fn choose_unique_prefixed(paths: InstallPaths, base: str, version: str, ext: str) -> str needs { std.sys.Fs } {
+    let candidate = base.clone()
+    let used_version = false
+    let i = 0u64
+    while true {
+        if !install_target_exists(paths, candidate, ext) { return candidate }
+        if !used_version && !version.is_empty() {
+            used_version = true
+            let version_suffix = sanitize_version(version)
+            if !version_suffix.is_empty() {
+                candidate = "${base}_${version_suffix}"
+                continue
+            }
+        }
+        used_version = true
+        candidate = "${base}_${i}"
+        i += 1u64
+    }
+    candidate
+}
+
+priv fn installed_name_exists(apps_dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let listing = std.sys.Fs.list(apps_dir) catch { std.sys.IoError { .. } => return false }
+    for item in listing {
+        if !item.name.ends_with(".desktop") { continue }
+        let path = std.path.join(apps_dir, item.name)
+        let text = read_text_or_empty(path)
+        if text.is_empty() { continue }
+        let parsed = parse_desktop_entry(text)
+        if parsed.name == name { return true }
+        let origin = parsed.x_keys.lookup_str("X-AppImage-Name") ?? ""
+        if !origin.is_empty() && origin == name { return true }
+    }
+    false
+}
+
+priv fn icon_extension(path: str) -> Option<str> needs { std.sys.Fs } {
+    match detect_icon_format(path) {
+        .None => .None
+        .Some(.Svg) => .Some("svg")
+        .Some(.Raster) => .Some("png")
+    }
+}
+
+priv fn parent_dir(path: str) -> str {
+    std.path.parent(path) catch { std.NotFound { .. } => return "" }
+}
+
+priv fn seeded_sibling(path: str, tag: str) -> str needs { std.sys.Fs } {
+    let seed = std.sys.Fs.temp_seed(path)
+    let pid = seed.0
+    let nonce = seed.1
+    let out = std.text.Builder.with_capacity(path.len() + 48u64)
+    out.push_str(path)
+    out.push_str(".gearpulse-")
+    out.push_str(tag)
+    out.push_scalar(45u32)
+    out.push_i64(pid.to_i64())
+    out.push_scalar(45u32)
+    out.push_u64(nonce)
+    out.finish()
+}
+
+priv fn push_unique_path(mut out: Vec<str>, path: str) {
+    for existing in out {
+        if existing == path { return }
+    }
+    out.push(path.clone())
+}
+
+priv fn ensure_dir_ok(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn remove_tree_ok(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn copy_file_ok(from: str, to: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.copy_file(from, to) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn make_executable_ok(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(fd)
+    std.sys.set_file_mode(fd, 0o755) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn write_new_text_ok(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn rename_ok(from: str, to: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.rename(from, to) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn backup_path_ok(path: str, mut backups: Vec<Backup>) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return false }
+    if !exists { return true }
+    let backup_path = seeded_sibling(path, "bak")
+    std.sys.Fs.rename(path, backup_path) catch { std.sys.IoError { .. } => return false }
+    backups.push(Backup { path: path.clone(), backup_path })
+    true
+}
+
+priv fn set_app_config_ok(path: str, app_path: str, config: AppConfig) -> bool needs { std.sys.Fs } {
+    set_app_config(path, app_path, config) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn refresh_desktop_database(tools: InstallTools, applications_dir: str) needs { std.sys.Process } {
+    let cmd = std.sys.command(tools.update_desktop_database)
+    std.sys.arg(mut cmd, applications_dir)
+    std.sys.arg(mut cmd, "-q")
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return
+        std.sys.Nonzero { .. } => return
+    }
+}

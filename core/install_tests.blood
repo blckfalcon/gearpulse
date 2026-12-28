@@ -1,0 +1,595 @@
+namespace gearpulse.core
+
+priv fn it_write_exec(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+}
+
+priv fn it_write_appimage(path: str, marker: u8) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: [u8; 64] = [0u8; 64]
+    raw[0] = 0x7fu8
+    raw[1] = 0x45u8
+    raw[2] = 0x4cu8
+    raw[3] = 0x46u8
+    raw[4] = 2u8
+    raw[5] = 1u8
+    raw[8] = 0x41u8
+    raw[9] = 0x49u8
+    raw[10] = 2u8
+    raw[18] = 0x3eu8
+    raw[19] = 0x00u8
+    raw[32] = marker
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 64u64 {
+        out.push(raw[i])
+        i += 1u64
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn it_marker(path: str) -> u8 needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 0u8 }
+    if bytes.len() <= 32u64 { return 0u8 }
+    bytes[32]
+}
+
+priv fn it_paths(root: str) -> InstallPaths {
+    InstallPaths {
+        appimages_dir: std.path.join(root, "AppImages")
+        applications_dir: std.path.join(std.path.join(root, ".local/share"), "applications")
+        apps_config_path: std.path.join(std.path.join(root, ".config/gearpulse"), "apps.json")
+    }
+}
+
+priv fn it_write_db_stub(path: str, log_path: str, code: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let template = r#"#!/bin/sh
+echo 'update-desktop-database' >> '__LOG__'
+for a in "$@"; do
+  echo "$a" >> '__LOG__'
+done
+exit __CODE__
+"#
+    let script = template.replace("__LOG__", log_path).replace("__CODE__", code)
+    it_write_exec(path, script)?
+}
+
+priv fn it_prepared(root: str, tag: str, source: str, name: str, version: str, terminal: bool, desktop_exec: str, icon_ext: str) -> AppEntry needs { std.sys.Fs } {
+    let cache = std.path.join(root, "cache-${tag}")
+    std.sys.Fs.make_dir_all(cache) ?? ()
+    let desktop_path = std.path.join(cache, "app.desktop")
+    let terminal_text = if terminal { "true" } else { "false" }
+    let desktop_text = std.text.Builder.with_capacity(160u64)
+    desktop_text.push_str("[Desktop Entry]\nType=Application\nName=")
+    desktop_text.push_str(encode_desktop_value(name))
+    desktop_text.push_str("\nComment=")
+    desktop_text.push_str(encode_desktop_value("Cached ${name} comment"))
+    desktop_text.push_str("\nExec=")
+    desktop_text.push_str(encode_desktop_value(desktop_exec))
+    desktop_text.push_str("\nIcon=demo\nTerminal=${terminal_text}\nX-Custom-Key=keep me\n")
+    std.sys.write_text(desktop_path, desktop_text.finish()) ?? ()
+
+    let icon_path: Option<str> = if icon_ext.is_empty() {
+        .None
+    } else {
+        let icon_file = std.path.join(cache, "icon.${icon_ext}")
+        if icon_ext == "svg" {
+            std.sys.write_text(icon_file, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>") ?? ()
+        } else {
+            let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+            std.sys.Fs.write(icon_file, png) ?? ()
+        }
+        .Some(icon_file.clone())
+    }
+    let version_opt: Option<str> = if version.is_empty() { .None } else { .Some(version.clone()) }
+    AppEntry {
+        name: name.clone()
+        description: "Cached ${name} comment"
+        file_path: source.clone()
+        desktop_file_path: .Some(desktop_path)
+        icon_path
+        version: version_opt
+        size: 64u64
+        arch: .X86_64
+        status: .NotInstalled
+        trusted: true
+        terminal
+        appimage_type: 2u8
+    }
+}
+
+priv fn it_has_temp_file(dir: str) -> bool needs { std.sys.Fs } {
+    let listing = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return false }
+    for item in listing {
+        if item.name.contains(".gearpulse-") { return true }
+    }
+    false
+}
+
+priv fn it_count_desktop_files(apps_dir: str) -> u64 needs { std.sys.Fs } {
+    let listing = std.sys.Fs.list(apps_dir) catch { std.sys.IoError { .. } => return 0u64 }
+    let count = 0u64
+    for item in listing {
+        if item.name.ends_with(".desktop") { count += 1u64 }
+    }
+    count
+}
+
+priv fn it_settings(paths: InstallPaths) -> Settings {
+    Settings {
+        appimages_default_folder: paths.appimages_dir.clone()
+        move_appimage_on_integration: false
+    }
+}
+
+test "fresh install copies AppImage, icon, desktop entry and config" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-install-fresh")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = it_paths(root)
+        let tools_dir = std.path.join(root, "tools")
+        std.sys.Fs.make_dir_all(tools_dir)?
+        let log_path = std.path.join(root, "db.log")
+        let tool = std.path.join(tools_dir, "update-desktop-database")
+        it_write_db_stub(tool, log_path, "0")?
+        let tools = InstallTools { update_desktop_database: tool }
+
+        let source = std.path.join(root, "My App 2.0!.AppImage")
+        it_write_appimage(source, 1u8)?
+        let entry = it_prepared(root, "fresh", source, "My App 2.0!", "1.2.3", false, "/opt/demo --flag %F %u", "svg")
+        let settings = it_settings(paths)
+        let result = install_app_with(move entry, settings, InstallOptions { update_logic: .Keep, updating_from: .None }, paths, tools)?
+
+        let dest_app = std.path.join(paths.appimages_dir, "my_app_2.0.AppImage")
+        let dest_desktop = std.path.join(paths.applications_dir, "my_app_2.0.desktop")
+        let dest_icon = std.path.join(std.path.join(paths.appimages_dir, ".icons"), "my_app_2.0.svg")
+        assert result.name == "My App 2.0!"
+        assert result.file_path == dest_app
+        assert result.desktop_file_path == .Some(dest_desktop.clone())
+        assert result.icon_path == .Some(dest_icon.clone())
+        assert result.status == .Installed
+        assert result.trusted
+        assert !result.terminal
+        assert result.version == .Some("1.2.3")
+        assert result.size == 64u64
+        assert result.arch == Arch.X86_64
+        assert result.exec_arguments == "--flag"
+        assert result.env_variables.len() == 1u64
+        assert result.env_variables[0] == "DESKTOPINTEGRATION=1"
+
+        assert std.sys.Fs.exists(dest_app)?
+        assert std.sys.Fs.exists(source)?
+        assert it_marker(dest_app) == 1u8
+        let st = std.sys.Fs.stat(dest_app)?
+        assert (st.mode & 0o777u16) == 0o755u16
+        assert std.sys.Fs.exists(dest_icon)?
+        assert std.sys.Fs.read_text(dest_icon)?.contains("<svg")
+        assert std.sys.Fs.exists(dest_desktop)?
+
+        let desktop_text = std.sys.Fs.read_text(dest_desktop)?
+        let desktop_entry = parse_desktop_entry(desktop_text)
+        assert desktop_entry.name == "My App 2.0!"
+        assert desktop_entry.comment == "Cached My App 2.0! comment"
+        assert desktop_entry.try_exec == dest_app
+        assert desktop_entry.icon == dest_icon
+        assert !desktop_entry.terminal
+        assert desktop_entry.x_keys.get_str("X-AppImage-Version")? == "1.2.3"
+        assert desktop_entry.x_keys.get_str("X-AppImage-Name")? == "My App 2.0!"
+        assert desktop_entry.x_keys.get_str("X-Custom-Key")? == "keep me"
+        let parts = extract_exec_parts(desktop_entry.exec)
+        assert parts.env_vars.len() == 1u64
+        assert parts.env_vars[0] == "DESKTOPINTEGRATION=1"
+        assert parts.executable == dest_app
+        assert parts.arguments.len() == 1u64
+        assert parts.arguments[0] == "--flag"
+
+        let config = get_app_config(paths.apps_config_path, dest_app)
+        assert config.default_exec_arguments == "--flag"
+
+        let log_text = std.sys.Fs.read_text(log_path)?
+        let lines = log_text.lines()
+        assert lines.len() == 3u64
+        assert lines[0] == "update-desktop-database"
+        assert lines[1] == paths.applications_dir
+        assert lines[2] == "-q"
+
+        let installed = list_installed(paths.applications_dir, paths.appimages_dir, true)
+        assert installed.len() == 1u64
+        assert installed[0].name == "My App 2.0!"
+        assert installed[0].file_path == dest_app
+        assert installed[0].desktop_file_path == .Some(dest_desktop)
+        assert installed[0].icon_path == .Some(dest_icon)
+        assert installed[0].status == .Installed
+        assert installed[0].exec_arguments == "--flag"
+        assert installed[0].env_variables.len() == 1u64
+        assert installed[0].env_variables[0] == "DESKTOPINTEGRATION=1"
+    }
+}
+
+test "terminal naming omits extension when exec_as_name_for_terminal_apps is enabled" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-install-terminal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = it_paths(root)
+        let tools = InstallTools { update_desktop_database: std.path.join(root, "missing-tool") }
+
+        let source1 = std.path.join(root, "My CLI!.AppImage")
+        it_write_appimage(source1, 2u8)?
+        let entry1 = it_prepared(root, "term1", source1, "My CLI!", "0.5", true, "/opt/cli %F", "png")
+        let settings = it_settings(paths)
+        settings.move_appimage_on_integration = true
+        settings.exec_as_name_for_terminal_apps = true
+        let result1 = install_app_with(move entry1, settings, InstallOptions {}, paths, tools)?
+        assert result1.file_path == std.path.join(paths.appimages_dir, "my_cli")
+        assert result1.desktop_file_path == .Some(std.path.join(paths.applications_dir, "my_cli.desktop"))
+        assert result1.icon_path == .Some(std.path.join(std.path.join(paths.appimages_dir, ".icons"), "my_cli.png"))
+        assert result1.terminal
+        assert !std.sys.Fs.exists(source1)?
+        assert std.sys.Fs.exists(result1.file_path)?
+
+        let source2 = std.path.join(root, "Other CLI!.AppImage")
+        it_write_appimage(source2, 3u8)?
+        let entry2 = it_prepared(root, "term2", source2, "Other CLI!", "0.6", true, "/opt/other", "svg")
+        settings.exec_as_name_for_terminal_apps = false
+        let result2 = install_app_with(move entry2, settings, InstallOptions {}, paths, tools)?
+        assert result2.file_path == std.path.join(paths.appimages_dir, "other_cli.AppImage")
+        assert result2.terminal
+        assert !std.sys.Fs.exists(source2)?
+    }
+}
+
+test "keep duplicate creates separate artifacts and suffixed display name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-install-keep")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = it_paths(root)
+        let tools = InstallTools { update_desktop_database: std.path.join(root, "missing-tool") }
+        let settings = it_settings(paths)
+
+        let source1 = std.path.join(root, "Demo-1.AppImage")
+        it_write_appimage(source1, 1u8)?
+        let entry1 = it_prepared(root, "keep1", source1, "Demo", "1.2.3", false, "/opt/demo --one %F", "svg")
+        let first = install_app_with(move entry1, settings, InstallOptions {}, paths, tools)?
+        assert first.name == "Demo"
+        assert first.file_path == std.path.join(paths.appimages_dir, "demo.AppImage")
+
+        let source2 = std.path.join(root, "Demo-2.AppImage")
+        it_write_appimage(source2, 2u8)?
+        let entry2 = it_prepared(root, "keep2", source2, "Demo", "2.0.0", false, "/opt/demo --two %U", "png")
+        let second = install_app_with(move entry2, settings, InstallOptions { update_logic: .Keep, updating_from: .None }, paths, tools)?
+        let second_app = std.path.join(paths.appimages_dir, "demo_2_0_0.AppImage")
+        let second_desktop = std.path.join(paths.applications_dir, "demo_2_0_0.desktop")
+        let second_icon = std.path.join(std.path.join(paths.appimages_dir, ".icons"), "demo_2_0_0.png")
+        assert second.name == "Demo (2.0.0)"
+        assert second.file_path == second_app
+        assert second.desktop_file_path == .Some(second_desktop.clone())
+        assert second.icon_path == .Some(second_icon.clone())
+        assert std.sys.Fs.exists(first.file_path)?
+        let first_desktop_text = std.sys.Fs.read_text(first.desktop_file_path ?? "")?
+        assert parse_desktop_entry(first_desktop_text).name == "Demo"
+        let second_entry = parse_desktop_entry(std.sys.Fs.read_text(second_desktop)?)
+        assert second_entry.name == "Demo (2.0.0)"
+        assert second_entry.x_keys.get_str("X-AppImage-Name")? == "Demo"
+        assert second_entry.x_keys.get_str("X-AppImage-Version")? == "2.0.0"
+        assert it_marker(first.file_path) == 1u8
+        assert it_marker(second_app) == 2u8
+        assert get_app_config(paths.apps_config_path, second_app).default_exec_arguments == "--two"
+        assert list_installed(paths.applications_dir, paths.appimages_dir, true).len() == 2u64
+
+        let source3 = std.path.join(root, "HashApp-1.AppImage")
+        it_write_appimage(source3, 4u8)?
+        let hash_entry1 = it_prepared(root, "hash1", source3, "HashApp", "", false, "/opt/hash", "svg")
+        let hash_first = install_app_with(move hash_entry1, settings, InstallOptions {}, paths, tools)?
+        assert hash_first.name == "HashApp"
+        let source4 = std.path.join(root, "HashApp-2.AppImage")
+        it_write_appimage(source4, 5u8)?
+        let hash_entry2 = it_prepared(root, "hash2", source4, "HashApp", "", false, "/opt/hash", "svg")
+        let hash_second = install_app_with(move hash_entry2, settings, InstallOptions { update_logic: .Keep, updating_from: .None }, paths, tools)?
+        let expected_md5 = hash_file(source4, .Md5)?
+        assert hash_second.name == "HashApp (${expected_md5[0..6]})"
+        assert hash_second.file_path == std.path.join(paths.appimages_dir, "hashapp_0.AppImage")
+    }
+}
+
+test "replace reuses paths, honors customized args/env and updates new defaults" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-install-replace")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = it_paths(root)
+        let tools = InstallTools { update_desktop_database: std.path.join(root, "missing-tool") }
+        let settings = it_settings(paths)
+
+        let source1 = std.path.join(root, "Demo-1.AppImage")
+        it_write_appimage(source1, 1u8)?
+        let entry1 = it_prepared(root, "rep1", source1, "Demo", "1.0.0", false, "env FOO=bar /opt/demo --old %F", "svg")
+        let installed1 = install_app_with(move entry1, settings, InstallOptions {}, paths, tools)?
+        let dest_app = std.path.join(paths.appimages_dir, "demo.AppImage")
+        let dest_desktop = std.path.join(paths.applications_dir, "demo.desktop")
+        assert installed1.file_path == dest_app
+        assert installed1.desktop_file_path == .Some(dest_desktop.clone())
+        let first_entry = parse_desktop_entry(std.sys.Fs.read_text(dest_desktop)?)
+        let first_parts = extract_exec_parts(first_entry.exec)
+        assert first_parts.env_vars.len() == 2u64
+        assert first_parts.env_vars[0] == "FOO=bar"
+        assert first_parts.env_vars[1] == "DESKTOPINTEGRATION=1"
+        assert first_parts.arguments.len() == 1u64
+        assert first_parts.arguments[0] == "--old"
+        assert get_app_config(paths.apps_config_path, dest_app).default_exec_arguments == "--old"
+
+        let source2 = std.path.join(root, "Demo-2.AppImage")
+        it_write_appimage(source2, 2u8)?
+        let entry2 = it_prepared(root, "rep2", source2, "Demo", "2.0.0", false, "env NEW=1 /opt/demo --new %U", "svg")
+        let old1_list = list_installed(paths.applications_dir, paths.appimages_dir, true)
+        let .Some(old1) = old1_list.get_cloned(0) else { assert false; return }
+        let installed2 = install_app_with(move entry2, settings, InstallOptions { update_logic: .Replace, updating_from: .Some(old1) }, paths, tools)?
+        assert installed2.file_path == dest_app
+        assert installed2.desktop_file_path == .Some(dest_desktop.clone())
+        assert installed2.name == "Demo"
+        assert installed2.version == .Some("2.0.0")
+        assert it_marker(dest_app) == 2u8
+        let second_entry = parse_desktop_entry(std.sys.Fs.read_text(dest_desktop)?)
+        assert second_entry.name == "Demo"
+        assert second_entry.x_keys.get_str("X-AppImage-Version")? == "2.0.0"
+        let second_parts = extract_exec_parts(second_entry.exec)
+        assert second_parts.arguments.len() == 1u64
+        assert second_parts.arguments[0] == "--new"
+        assert second_parts.env_vars.len() == 2u64
+        assert second_parts.env_vars[0] == "FOO=bar"
+        assert second_parts.env_vars[1] == "DESKTOPINTEGRATION=1"
+        assert get_app_config(paths.apps_config_path, dest_app).default_exec_arguments == "--new"
+
+        let current_text = std.sys.Fs.read_text(dest_desktop)?
+        let current_icon = std.path.join(std.path.join(paths.appimages_dir, ".icons"), "demo.svg")
+        let custom_args: Vec<str> = ["--custom", "two words"]
+        let custom_envs: Vec<str> = ["FOO=bar", "EXTRA=1"]
+        let customized = build_integrated_desktop(current_text, DesktopIntegration {
+            appimage_path: dest_app.clone()
+            icon: current_icon.clone()
+            exec_arguments: custom_args
+            env_variables: custom_envs
+            version: "2.0.0"
+            update_logic: .Replace
+        })
+        std.sys.write_text(dest_desktop, customized)?
+        let old2_list = list_installed(paths.applications_dir, paths.appimages_dir, true)
+        let .Some(old2) = old2_list.get_cloned(0) else { assert false; return }
+        assert old2.exec_arguments == "--custom \"two words\""
+
+        let source3 = std.path.join(root, "Demo-3.AppImage")
+        it_write_appimage(source3, 3u8)?
+        let entry3 = it_prepared(root, "rep3", source3, "Demo", "3.0.0", false, "/opt/demo --newer %F", "png")
+        let installed3 = install_app_with(move entry3, settings, InstallOptions { update_logic: .Replace, updating_from: .Some(old2) }, paths, tools)?
+        let new_icon = std.path.join(std.path.join(paths.appimages_dir, ".icons"), "demo.png")
+        assert installed3.file_path == dest_app
+        assert installed3.name == "Demo"
+        assert installed3.version == .Some("3.0.0")
+        assert installed3.icon_path == .Some(new_icon.clone())
+        assert it_marker(dest_app) == 3u8
+        let third_entry = parse_desktop_entry(std.sys.Fs.read_text(dest_desktop)?)
+        assert third_entry.name == "Demo"
+        assert third_entry.icon == new_icon
+        let third_parts = extract_exec_parts(third_entry.exec)
+        assert third_parts.arguments.len() == 2u64
+        assert third_parts.arguments[0] == "--custom"
+        assert third_parts.arguments[1] == "two words"
+        assert third_parts.env_vars.len() == 3u64
+        assert third_parts.env_vars[0] == "FOO=bar"
+        assert third_parts.env_vars[1] == "EXTRA=1"
+        assert third_parts.env_vars[2] == "DESKTOPINTEGRATION=1"
+        assert get_app_config(paths.apps_config_path, dest_app).default_exec_arguments == "--newer"
+        assert std.sys.Fs.exists(new_icon)?
+        assert !std.sys.Fs.exists(current_icon)?
+    }
+}
+
+test "install rollback removes fresh artifacts when config save fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-install-rollback-fresh")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let base_paths = it_paths(root)
+        let blocker = std.path.join(root, "blocked-config")
+        std.sys.write_text(blocker, "not a directory")?
+        let paths = InstallPaths {
+            appimages_dir: base_paths.appimages_dir.clone()
+            applications_dir: base_paths.applications_dir.clone()
+            apps_config_path: std.path.join(blocker, "apps.json")
+        }
+        let tools = InstallTools { update_desktop_database: std.path.join(root, "missing-tool") }
+        let source = std.path.join(root, "Rollback App.AppImage")
+        it_write_appimage(source, 7u8)?
+        let entry = it_prepared(root, "rollback", source, "Rollback App", "1.0", false, "/opt/rollback --x", "svg")
+        let settings = it_settings(paths)
+        settings.move_appimage_on_integration = true
+        let failed = try {
+            let _ = install_app_with(move entry, settings, InstallOptions {}, paths, tools)?
+            false
+        } catch {
+            InstallError { failure, .. } => failure == .Io
+        }
+        assert failed
+        let dest_app = std.path.join(paths.appimages_dir, "rollback_app.AppImage")
+        let dest_desktop = std.path.join(paths.applications_dir, "rollback_app.desktop")
+        let dest_icon = std.path.join(std.path.join(paths.appimages_dir, ".icons"), "rollback_app.svg")
+        assert !std.sys.Fs.exists(dest_app)?
+        assert !std.sys.Fs.exists(dest_desktop)?
+        assert !std.sys.Fs.exists(dest_icon)?
+        assert it_count_desktop_files(paths.applications_dir) == 0u64
+        assert !it_has_temp_file(paths.appimages_dir)
+        assert !it_has_temp_file(paths.applications_dir)
+        assert std.sys.Fs.exists(source)?
+        assert it_marker(source) == 7u8
+        assert std.sys.Fs.read_text(blocker)? == "not a directory"
+    }
+}
+
+test "install rollback restores old version when replace config save fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-install-rollback-replace")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = it_paths(root)
+        let tools = InstallTools { update_desktop_database: std.path.join(root, "missing-tool") }
+        let settings = it_settings(paths)
+
+        let source1 = std.path.join(root, "Demo-1.AppImage")
+        it_write_appimage(source1, 1u8)?
+        let entry1 = it_prepared(root, "rback1", source1, "Demo", "1.0.0", false, "/opt/demo --old", "svg")
+        let _first = install_app_with(move entry1, settings, InstallOptions {}, paths, tools)?
+        let dest_app = std.path.join(paths.appimages_dir, "demo.AppImage")
+        let dest_desktop = std.path.join(paths.applications_dir, "demo.desktop")
+        let old_icon = std.path.join(std.path.join(paths.appimages_dir, ".icons"), "demo.svg")
+        let old_desktop_text = std.sys.Fs.read_text(dest_desktop)?
+        assert std.sys.Fs.exists(old_icon)?
+        assert it_marker(dest_app) == 1u8
+
+        let blocker = std.path.join(root, "blocked-config")
+        std.sys.write_text(blocker, "not a directory")?
+        let broken_paths = InstallPaths {
+            appimages_dir: paths.appimages_dir.clone()
+            applications_dir: paths.applications_dir.clone()
+            apps_config_path: std.path.join(blocker, "apps.json")
+        }
+        let source2 = std.path.join(root, "Demo-2.AppImage")
+        it_write_appimage(source2, 2u8)?
+        let entry2 = it_prepared(root, "rback2", source2, "Demo", "2.0.0", false, "/opt/demo --new", "png")
+        let old_list = list_installed(paths.applications_dir, paths.appimages_dir, true)
+        let .Some(old) = old_list.get_cloned(0) else { assert false; return }
+        let failed = try {
+            let _ = install_app_with(move entry2, settings, InstallOptions { update_logic: .Replace, updating_from: .Some(old) }, broken_paths, tools)?
+            false
+        } catch {
+            InstallError { failure, .. } => failure == .Io
+        }
+        assert failed
+        let new_icon = std.path.join(std.path.join(paths.appimages_dir, ".icons"), "demo.png")
+        assert std.sys.Fs.exists(dest_app)?
+        assert it_marker(dest_app) == 1u8
+        assert std.sys.Fs.read_text(dest_desktop)? == old_desktop_text
+        assert std.sys.Fs.exists(old_icon)?
+        assert !std.sys.Fs.exists(new_icon)?
+        assert it_count_desktop_files(paths.applications_dir) == 1u64
+        assert !it_has_temp_file(paths.appimages_dir)
+        assert !it_has_temp_file(paths.applications_dir)
+        assert std.sys.Fs.exists(source2)?
+        assert it_marker(source2) == 2u8
+        let listed = list_installed(paths.applications_dir, paths.appimages_dir, true)
+        assert listed.len() == 1u64
+        assert listed[0].version == .Some("1.0.0")
+        assert listed[0].file_path == dest_app
+        assert listed[0].icon_path == .Some(old_icon)
+        assert get_app_config(paths.apps_config_path, dest_app).default_exec_arguments == "--old"
+    }
+}
+
+test "desktop database refresh is best effort and unsupported sources leave disk untouched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-install-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = it_paths(root)
+        let tools_dir = std.path.join(root, "tools")
+        std.sys.Fs.make_dir_all(tools_dir)?
+        let log_path = std.path.join(root, "db-fail.log")
+        let tool = std.path.join(tools_dir, "update-desktop-database")
+        it_write_db_stub(tool, log_path, "1")?
+        let tools = InstallTools { update_desktop_database: tool }
+        let settings = it_settings(paths)
+
+        let source = std.path.join(root, "Demo.AppImage")
+        it_write_appimage(source, 4u8)?
+        let entry = it_prepared(root, "db", source, "Demo", "1.0", false, "/opt/demo", "svg")
+        let result = install_app_with(move entry, settings, InstallOptions {}, paths, tools)?
+        assert result.status == .Installed
+        assert std.sys.Fs.read_text(log_path)?.contains("update-desktop-database")
+
+        let bad = std.path.join(root, "not-an-appimage.AppImage")
+        std.sys.write_text(bad, "plain text")?
+        let bad_entry = AppEntry {
+            name: "Bad"
+            file_path: bad.clone()
+            status: .NotInstalled
+            appimage_type: 0u8
+        }
+        let rejected = try {
+            let _ = install_app_with(move bad_entry, settings, InstallOptions {}, paths, tools)?
+            false
+        } catch {
+            InstallError { failure, .. } => failure == .UnsupportedFile
+        }
+        assert rejected
+        assert !std.sys.Fs.exists(std.path.join(paths.appimages_dir, "bad.AppImage"))?
+        assert it_count_desktop_files(paths.applications_dir) == 1u64
+    }
+}
+
+test "install without extracted desktop metadata writes a minimal desktop entry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-install-fallback")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = it_paths(root)
+        let tools = InstallTools { update_desktop_database: std.path.join(root, "missing-tool") }
+        let settings = it_settings(paths)
+        let source = std.path.join(root, "Fallback App.AppImage")
+        it_write_appimage(source, 6u8)?
+        let entry = AppEntry {
+            name: "Fallback App"
+            description: "Fallback description"
+            file_path: source.clone()
+            icon_path: .None
+            desktop_file_path: .None
+            version: .None
+            size: 64u64
+            arch: .X86_64
+            status: .NotInstalled
+            trusted: true
+            appimage_type: 2u8
+        }
+        let result = install_app_with(move entry, settings, InstallOptions {}, paths, tools)?
+        assert result.name == "Fallback App"
+        assert result.file_path == std.path.join(paths.appimages_dir, "fallback_app.AppImage")
+        let desktop = parse_desktop_entry(std.sys.Fs.read_text(result.desktop_file_path ?? "")?)
+        assert desktop.name == "Fallback App"
+        assert desktop.comment == "Fallback description"
+        assert desktop.icon == "applications-other"
+        assert !desktop.x_keys.contains("X-AppImage-Version")
+        assert !std.sys.Fs.exists(std.path.join(paths.appimages_dir, "fallback_app.svg"))?
+    }
+}
+
+test "install_app resolves default folder and XDG paths from the environment" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-install-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let data_home = std.path.join(root, "data")
+        let config_home = std.path.join(root, "config")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_DATA_HOME", data_home.clone()),
+            ("XDG_CONFIG_HOME", config_home.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            let source = std.path.join(root, "Home App.AppImage")
+            it_write_appimage(source, 8u8)?
+            let entry = it_prepared(root, "home", source, "Home App", "4.2", false, "/opt/home --flag %F", "svg")
+            let settings = Settings {
+                appimages_default_folder: "~/Apps"
+                move_appimage_on_integration: false
+            }
+            let result = install_app(move entry, settings, InstallOptions {})?
+            let expected_app = std.path.join(root, "Apps/home_app.AppImage")
+            let expected_desktop = std.path.join(std.path.join(data_home, "applications"), "home_app.desktop")
+            assert result.file_path == expected_app
+            assert result.desktop_file_path == .Some(expected_desktop)
+            let config_path = std.path.join(std.path.join(config_home, "gearpulse"), "apps.json")
+            assert get_app_config(config_path, expected_app).default_exec_arguments == "--flag"
+        }
+    }
+}
