@@ -64,19 +64,34 @@ test "AppImage magic detection covers type 1, type 2 and short headers" {
     assert appimage_type_from_bytes([]) == 0u8
 }
 
-test "AppImage type reads the executable header from disk" {
+test "AppImage type and arch read executable headers from disk" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-type")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("sample.AppImage")?
-        let data: Vec<u8> = []
-        for _ in 0..8u64 { data.push(0u8) }
-        data.push(0x41u8)
-        data.push(0x49u8)
-        data.push(2u8)
-        data.push(0u8)
-        std.sys.Fs.write(path, data)?
-        assert appimage_type(path)? == 2u8
+        let type1 = dir.join("type1.AppImage")?
+        let type2 = dir.join("type2.AppImage")?
+        let short = dir.join("short.bin")?
+        let plain = dir.join("plain.bin")?
+        write_appimage(type1, 1u8, [0x3eu8, 0x00u8])?
+        write_appimage(type2, 2u8, [0xb7u8, 0x00u8])?
+        let short_bytes: Vec<u8> = [0x41u8, 0x49u8, 2u8, 0u8]
+        std.sys.Fs.write(short, short_bytes)?
+        std.sys.Fs.write(plain, repeated_a(64u64))?
+        assert appimage_type(type1)? == 1u8
+        assert appimage_type(type2)? == 2u8
+        assert appimage_type(short)? == 0u8
+        assert appimage_type(plain)? == 0u8
+        assert appimage_arch(type1)? == Arch.X86_64
+        assert appimage_arch(type2)? == Arch.Arm64
+        assert appimage_arch(short)? == Arch.Unknown
+        let missing = dir.join("missing.AppImage")?
+        let missing_failed = try {
+            appimage_type(missing)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert missing_failed
     }
 }
 
@@ -89,11 +104,19 @@ test "AppImage MIME list" {
     assert !is_supported_mime("")
 }
 
-test "file output maps known architectures" {
-    assert arch_from_file_text("ELF 64-bit LSB pie executable, x86-64, version 1") == Arch.X86_64
-    assert arch_from_file_text("ELF 64-bit LSB pie executable, x86_64, version 1") == Arch.X86_64
-    assert arch_from_file_text("ELF 64-bit LSB executable, ARM aarch64, version 1") == Arch.Arm64
-    assert arch_from_file_text("ASCII text") == Arch.Unknown
+test "ELF headers map known architectures" {
+    let x86 = elf_header(1u8, [0x3eu8, 0x00u8])
+    let arm = elf_header(1u8, [0xb7u8, 0x00u8])
+    let arm_be = elf_header(2u8, [0x00u8, 0xb7u8])
+    let other = elf_header(1u8, [0x03u8, 0x00u8])
+    assert arch_from_elf_header(x86) == Arch.X86_64
+    assert arch_from_elf_header(arm) == Arch.Arm64
+    assert arch_from_elf_header(arm_be) == Arch.Arm64
+    assert arch_from_elf_header(other) == Arch.Unknown
+    assert arch_from_elf_header([0u8, 0u8]) == Arch.Unknown
+    let not_elf = elf_header(1u8, [0x3eu8, 0x00u8])
+    not_elf[0] = 0u8
+    assert arch_from_elf_header(not_elf) == Arch.Unknown
 }
 
 test "entry info line joins version and size" {
@@ -608,4 +631,296 @@ test "replacement update arguments keep customized values only" {
     assert empty_previous.len() == 2u64
     assert empty_previous[0] == "--new"
     assert empty_previous[1] == "new value"
+}
+
+priv fn elf_header(data_encoding: u8, machine: [u8; 2]) -> [u8; 20] {
+    let header: [u8; 20] = [0u8; 20]
+    header[0] = 0x7fu8
+    header[1] = 0x45u8
+    header[2] = 0x4cu8
+    header[3] = 0x46u8
+    header[5] = data_encoding
+    header[18] = machine[0]
+    header[19] = machine[1]
+    header
+}
+
+test "hash_bytes matches known MD5, SHA-1 and SHA-256 vectors" {
+    let empty: Vec<u8> = []
+    assert hash_bytes(empty, .Md5) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert hash_bytes(empty, .Sha1) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert hash_bytes(empty, .Sha256) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc: Vec<u8> = [0x61u8, 0x62u8, 0x63u8]
+    assert hash_bytes(abc, .Md5) == "900150983cd24fb0d6963f7d28e17f72"
+    assert hash_bytes(abc, .Sha1) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert hash_bytes(abc, .Sha256) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let b55 = repeated_a(55u64)
+    assert hash_bytes(b55, .Md5) == "ef1772b6dff9a122358552954ad0df65"
+    assert hash_bytes(b55, .Sha1) == "c1c8bbdc22796e28c0e15163d20899b65621d65a"
+    assert hash_bytes(b55, .Sha256) == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+    let b56 = repeated_a(56u64)
+    assert hash_bytes(b56, .Md5) == "3b0c8ac703f828b04c6c197006d17218"
+    assert hash_bytes(b56, .Sha1) == "c2db330f6083854c99d4b5bfb6e8f29f201be699"
+    assert hash_bytes(b56, .Sha256) == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+    let b63 = repeated_a(63u64)
+    assert hash_bytes(b63, .Md5) == "b06521f39153d618550606be297466d5"
+    assert hash_bytes(b63, .Sha1) == "03f09f5b158a7a8cdad920bddc29b81c18a551f5"
+    assert hash_bytes(b63, .Sha256) == "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
+    let b64 = repeated_a(64u64)
+    assert hash_bytes(b64, .Md5) == "014842d480b571495a4a0363793f7367"
+    assert hash_bytes(b64, .Sha1) == "0098ba824b5c16427bd7a1122a5a442a25ec644d"
+    assert hash_bytes(b64, .Sha256) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+    let b65 = repeated_a(65u64)
+    assert hash_bytes(b65, .Md5) == "c743a45e0d2e6a95cb859adae0248435"
+    assert hash_bytes(b65, .Sha1) == "11655326c708d70319be2610e8a57d9a5b959d3b"
+    assert hash_bytes(b65, .Sha256) == "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"
+}
+
+test "hash_file streams large files in bounded chunks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-hash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("large.bin")?
+        std.sys.Fs.write(path, repeated_a(100000u64))?
+        assert HASH_CHUNK_SIZE <= 65536u64
+        assert hash_file(path, .Md5)? == "1af6d6f2f682f76f80e606aeaaee1680"
+        assert hash_file(path, .Sha1)? == "c4d4b30851182fc4eb8675494d42fd7f17e29c93"
+        assert hash_file(path, .Sha256)? == "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee"
+    }
+}
+
+test "inspect_appimage reports size, type, arch and optional hashes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-inspect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("meta.AppImage")?
+        write_appimage(path, 2u8, [0x3eu8, 0x00u8])?
+        let payload = appimage_payload(2u8, [0x3eu8, 0x00u8])
+        let meta = inspect_appimage(path, true)?
+        assert meta.file_path == path
+        assert meta.size == 64u64
+        assert meta.appimage_type == 2u8
+        assert meta.arch == Arch.X86_64
+        assert meta.md5 == hash_bytes(payload, .Md5)
+        assert meta.sha1 == hash_bytes(payload, .Sha1)
+        assert meta.sha256 == hash_bytes(payload, .Sha256)
+        let bare = inspect_appimage(path, false)?
+        assert bare.md5 == ""
+        assert bare.sha1 == ""
+        assert bare.sha256 == ""
+    }
+}
+
+test "create_list_element_from_file reports metadata and is_installed compares bytes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-element")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let default_folder = dir.join("AppImages")?
+        std.sys.Fs.make_dir_all(default_folder)?
+        let source = dir.join("My App.AppImage")?
+        write_appimage(source, 2u8, [0x3eu8, 0x00u8])?
+        let entry = create_list_element_from_file(source)?
+        assert entry.name == "My App"
+        assert entry.file_path == source
+        assert entry.version is .None
+        assert entry.size == 64u64
+        assert entry.arch == Arch.X86_64
+        assert entry.status == .NotInstalled
+        assert entry.trusted
+        assert entry.appimage_type == 2u8
+        assert !is_installed(source, default_folder)
+        let installed = std.path.join(default_folder, "renamed.AppImage")
+        write_appimage(installed, 2u8, [0x3eu8, 0x00u8])?
+        assert is_installed(source, default_folder)
+        assert installed_copy_path(source, default_folder) == .Some(installed.clone())
+        assert installed_copy_path(installed, default_folder) == .Some(installed)
+        let other = dir.join("Other.AppImage")?
+        write_appimage(other, 2u8, [0xb7u8, 0x00u8])?
+        assert !is_installed(other, default_folder)
+        let text = dir.join("note.txt")?
+        std.sys.write_text(text, "hello")?
+        assert !can_install_file(text)
+        let rejected = try {
+            create_list_element_from_file(text)?
+            false
+        } catch {
+            UnsupportedFile { .. } => true, std.sys.IoError { .. } => false
+        }
+        assert rejected
+    }
+}
+
+test "list_installed reads integrated entries and skips bad desktop files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-installed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let apps = dir.join("applications")?
+        let default_folder = dir.join("AppImages")?
+        std.sys.Fs.make_dir_all(apps)?
+        std.sys.Fs.make_dir_all(default_folder)?
+        let icon = dir.join("demo.png")?
+        let icon_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8]
+        std.sys.Fs.write(icon, icon_bytes)?
+        let demo_exec = std.path.join(default_folder, "Demo.AppImage")
+        write_appimage(demo_exec, 2u8, [0x3eu8, 0x00u8])?
+        let demo_desktop = std.path.join(apps, "demo.desktop")
+        let demo_text = std.text.concat(
+            "[Desktop Entry]\nType=Application\nName=Demo\nComment=Great app\nTerminal=true\n",
+            "Exec=env DESKTOPINTEGRATION=1 \"${demo_exec}\" --flag \"two words\" %F\nTryExec=${demo_exec}\nIcon=${icon}\nX-AppImage-Version=1.2.3\n",
+        )
+        std.sys.write_text(demo_desktop, demo_text)?
+
+        let missing = dir.join("missing.AppImage")?
+        write_desktop_entry(std.path.join(apps, "missing.desktop"), "Missing", missing, "", "")?
+        std.sys.write_text(std.path.join(apps, "broken.desktop"), "[Desktop Entry]\nName=Broken\nExec=/bin/true\n")?
+        let invalid = std.path.join(apps, "invalid.desktop")
+        let bad_bytes: Vec<u8> = [0xffu8, 0xfeu8]
+        std.sys.Fs.write(invalid, bad_bytes)?
+        let plain = dir.join("plain.txt")?
+        std.sys.write_text(plain, "not an appimage")?
+        write_desktop_entry(std.path.join(apps, "plain.desktop"), "Plain", plain, "", "")?
+        std.sys.write_text(std.path.join(apps, "readme.txt"), "ignore me")?
+
+        let entries = list_installed(apps, default_folder, true)
+        assert entries.len() == 1u64
+        let entry = entries[0]
+        assert entry.name == "Demo"
+        assert entry.description == "Great app"
+        assert entry.file_path == demo_exec
+        assert entry.desktop_file_path == .Some(demo_desktop)
+        assert entry.icon_path == .Some(icon)
+        assert entry.version == .Some("1.2.3")
+        assert entry.size == 64u64
+        assert entry.arch == Arch.Unknown
+        assert entry.status == .Installed
+        assert entry.trusted
+        assert !entry.external_folder
+        assert entry.terminal
+        assert entry.exec_arguments == "--flag \"two words\""
+        assert entry.env_variables.len() == 1u64
+        assert entry.env_variables[0] == "DESKTOPINTEGRATION=1"
+        assert entry.appimage_type == 2u8
+    }
+}
+
+test "list_installed honors external folder toggle and sorts names" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-list")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let apps = dir.join("applications")?
+        let default_folder = dir.join("AppImages")?
+        let outside = dir.join("Outside")?
+        std.sys.Fs.make_dir_all(apps)?
+        std.sys.Fs.make_dir_all(default_folder)?
+        std.sys.Fs.make_dir_all(outside)?
+
+        let alpha_exec = std.path.join(default_folder, "Alpha.AppImage")
+        write_appimage(alpha_exec, 2u8, [0x3eu8, 0x00u8])?
+        write_desktop_entry(std.path.join(apps, "01-alpha.desktop"), "alpha", alpha_exec, "", "")?
+        let beta_exec = std.path.join(default_folder, "Beta.AppImage")
+        write_appimage(beta_exec, 2u8, [0x3eu8, 0x00u8])?
+        write_desktop_entry(std.path.join(apps, "02-beta.desktop"), "Beta", beta_exec, "", "X-AppImage-Version=2.0\n")?
+        let same_a = std.path.join(default_folder, "SameA.AppImage")
+        let same_b = std.path.join(default_folder, "SameB.AppImage")
+        write_appimage(same_a, 2u8, [0x3eu8, 0x00u8])?
+        write_appimage(same_b, 2u8, [0x3eu8, 0x00u8])?
+        write_desktop_entry(std.path.join(apps, "03-same.desktop"), "Same", same_b, "", "")?
+        write_desktop_entry(std.path.join(apps, "04-same.desktop"), "Same", same_a, "", "")?
+        let zeta_exec = std.path.join(default_folder, "Zeta.AppImage")
+        write_appimage(zeta_exec, 2u8, [0x3eu8, 0x00u8])?
+        write_desktop_entry(std.path.join(apps, "05-zeta.desktop"), "zeta", zeta_exec, "", "")?
+        let ext_exec = std.path.join(outside, "External.AppImage")
+        write_appimage(ext_exec, 2u8, [0x3eu8, 0x00u8])?
+        write_desktop_entry(std.path.join(apps, "06-external.desktop"), "External", ext_exec, "", "")?
+
+        let all = list_installed(apps, default_folder, true)
+        assert all.len() == 6u64
+        assert all[0].name == "alpha"
+        assert all[0].version is .None
+        assert all[1].name == "Beta"
+        assert all[1].version == .Some("2.0")
+        assert all[2].name == "External"
+        assert all[2].external_folder
+        assert all[3].name == "Same"
+        assert all[3].file_path == same_a
+        assert all[4].name == "Same"
+        assert all[4].file_path == same_b
+        assert all[5].name == "zeta"
+        assert !all[0].external_folder
+
+        let only_default = list_installed(apps, default_folder, false)
+        assert only_default.len() == 5u64
+        let i = 0u64
+        while i < only_default.len() {
+            assert only_default[i].name != "External"
+            assert !only_default[i].external_folder
+            i += 1u64
+        }
+    }
+}
+
+test "list_installed_for_settings uses XDG applications dir and settings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-settings-list")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let xdg = std.path.join(root, "xdg")
+        let apps = std.path.join(xdg, "applications")
+        let default_folder = std.path.join(root, "Apps")
+        std.sys.Fs.make_dir_all(apps)?
+        std.sys.Fs.make_dir_all(default_folder)?
+        let app_exec = std.path.join(default_folder, "Demo.AppImage")
+        write_appimage(app_exec, 2u8, [0x3eu8, 0x00u8])?
+        write_desktop_entry(std.path.join(apps, "demo.desktop"), "Demo", app_exec, "", "")?
+        let env = std.sys.EnvMap.from([("HOME", root), ("XDG_DATA_HOME", xdg)]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            let settings = Settings { appimages_default_folder: "~/Apps" }
+            let entries = list_installed_for_settings(settings)
+            assert entries.len() == 1u64
+            assert entries[0].name == "Demo"
+            assert applications_dir() == apps
+        }
+    }
+}
+
+priv fn repeated_a(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < count {
+        out.push(0x61u8)
+        i += 1u64
+    }
+    out
+}
+
+priv fn appimage_payload(kind: u8, machine: [u8; 2]) -> Vec<u8> {
+    let raw: [u8; 64] = [0u8; 64]
+    raw[0] = 0x7fu8
+    raw[1] = 0x45u8
+    raw[2] = 0x4cu8
+    raw[3] = 0x46u8
+    raw[4] = 2u8
+    raw[5] = 1u8
+    raw[8] = 0x41u8
+    raw[9] = 0x49u8
+    raw[10] = kind
+    raw[18] = machine[0]
+    raw[19] = machine[1]
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 64u64 {
+        out.push(raw[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn write_appimage(path: str, kind: u8, machine: [u8; 2]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, appimage_payload(kind, machine))?
+}
+
+priv fn write_desktop_entry(path: str, name: str, try_exec: str, exec_line: str, extra: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exec_value = if exec_line.is_empty() { try_exec } else { exec_line }
+    let text = "[Desktop Entry]\nType=Application\nName=${name}\nExec=${exec_value}\nTryExec=${try_exec}\n${extra}"
+    std.sys.write_text(path, text)?
 }

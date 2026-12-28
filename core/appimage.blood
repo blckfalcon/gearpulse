@@ -1,31 +1,303 @@
 namespace gearpulse.core
 
-priv fn is_supported_mime(mime: str) -> bool {
+@derive(Copy, Eq, Show)
+pub enum HashKind {
+    Md5
+    Sha1
+    Sha256
+}
+
+@derive(Eq, Show, std.Default)
+pub struct AppImageMetadata {
+    pub file_path: str = ""
+    pub size: u64 = 0
+    pub appimage_type: u8 = 0
+    pub arch: Arch = .Unknown
+    pub md5: str = ""
+    pub sha1: str = ""
+    pub sha256: str = ""
+}
+
+pub fn is_supported_mime(mime: str) -> bool {
     mime == "application/x-iso9660-appimage"
         || mime == "application/vnd.appimage"
         || mime == "application/x-appimage"
         || mime == "application/vnd.efi.iso"
 }
 
-priv fn appimage_type_from_bytes(bytes: [u8]) -> u8 {
+pub fn appimage_type_from_bytes(bytes: [u8]) -> u8 {
     if bytes.len() < 11u64 { return 0u8 }
     if bytes[8] == 0x41u8 && bytes[9] == 0x49u8 && bytes[10] == 1u8 { return 1u8 }
     if bytes[8] == 0x41u8 && bytes[9] == 0x49u8 && bytes[10] == 2u8 { return 2u8 }
     0u8
 }
 
-priv fn appimage_type(path: str) -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let header = std.sys.Fs.read_regular_bounded(path, 16u64)?
+priv fn read_prefix(path: str, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(fd)
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let _read = std.sys.Fs.read_at(fd, 0u64, len, mut buf)?
+    buf
+}
+
+priv fn regular_file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return .None }
+    if st.kind == .File { .Some(st.len) } else { .None }
+}
+
+pub fn appimage_type(path: str) -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = read_prefix(path, 16u64)?
     appimage_type_from_bytes(header.view_of())
 }
 
-priv fn arch_from_file_text(text: str) -> Arch {
-    let lower = std.text.lower(text)
-    if lower.contains("aarch64") || lower.contains(" arm ") {
-        Arch.Arm64
-    } else if lower.contains("x86-64") || lower.contains("x86_64") {
-        Arch.X86_64
+pub fn arch_from_elf_header(header: [u8]) -> Arch {
+    if header.len() < 20u64 { return .Unknown }
+    if header[0] != 0x7fu8 || header[1] != 0x45u8 || header[2] != 0x4cu8 || header[3] != 0x46u8 {
+        return .Unknown
+    }
+    let machine = if header[5] == 2u8 {
+        ((header[18].to_u32() << 8u32) | header[19].to_u32()).to_u64()
     } else {
-        Arch.Unknown
+        std.bytes.load_u16_le(header, 18u64).to_u64()
+    }
+    if machine == 0x3eu64 { return .X86_64 }
+    if machine == 0xb7u64 { return .Arm64 }
+    .Unknown
+}
+
+pub fn appimage_arch(path: str) -> Arch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = read_prefix(path, 20u64)?
+    arch_from_elf_header(header.view_of())
+}
+
+pub fn inspect_appimage(path: str, with_hashes: bool) -> AppImageMetadata needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    let metadata = AppImageMetadata {
+        file_path: path.clone()
+        size: st.len
+        appimage_type: appimage_type(path)?
+        arch: appimage_arch(path)?
+    }
+    if with_hashes {
+        metadata.md5 = hash_file(path, .Md5)?
+        metadata.sha1 = hash_file(path, .Sha1)?
+        metadata.sha256 = hash_file(path, .Sha256)?
+    }
+    metadata
+}
+
+priv const HASH_CHUNK_SIZE: u64 = 65536u64
+
+const MD5_K: [u32; 64] = [
+    0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32,
+    0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+    0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32,
+    0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+    0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32,
+    0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+    0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32,
+    0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+    0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32,
+    0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+    0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32,
+    0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+    0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32,
+    0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+    0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32,
+    0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+]
+
+const MD5_S: [u32; 64] = [
+    7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+    7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+    5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+    5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+    4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+    4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+    6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+    6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+]
+
+priv struct Md5State {
+    state: [u32; 4]
+    buffer: [u8; 64]
+    fill: u64
+    total: u64
+}
+
+priv fn md5_state_new() -> Md5State {
+    Md5State {
+        state: [0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32]
+        buffer: [0u8; 64]
+        fill: 0u64
+        total: 0u64
+    }
+}
+
+@overflow(wrap)
+priv fn md5_compress_blocks(mut state: [u32; 4], data: [u8]) {
+    let offset = 0u64
+    while offset + 64u64 <= data.len() {
+        let m: [u32; 16] = [
+            std.bytes.load_u32_le(data, offset + 0u64),
+            std.bytes.load_u32_le(data, offset + 4u64),
+            std.bytes.load_u32_le(data, offset + 8u64),
+            std.bytes.load_u32_le(data, offset + 12u64),
+            std.bytes.load_u32_le(data, offset + 16u64),
+            std.bytes.load_u32_le(data, offset + 20u64),
+            std.bytes.load_u32_le(data, offset + 24u64),
+            std.bytes.load_u32_le(data, offset + 28u64),
+            std.bytes.load_u32_le(data, offset + 32u64),
+            std.bytes.load_u32_le(data, offset + 36u64),
+            std.bytes.load_u32_le(data, offset + 40u64),
+            std.bytes.load_u32_le(data, offset + 44u64),
+            std.bytes.load_u32_le(data, offset + 48u64),
+            std.bytes.load_u32_le(data, offset + 52u64),
+            std.bytes.load_u32_le(data, offset + 56u64),
+            std.bytes.load_u32_le(data, offset + 60u64),
+        ]
+        let a = state[0]
+        let b = state[1]
+        let c = state[2]
+        let d = state[3]
+        let i = 0u64
+        while i < 64u64 {
+            let f = 0u32
+            let g = 0u64
+            if i < 16u64 {
+                f = (b & c) | ((~b) & d)
+                g = i
+            } else if i < 32u64 {
+                f = (d & b) | ((~d) & c)
+                g = (5u64 * i + 1u64) % 16u64
+            } else if i < 48u64 {
+                f = b ^ c ^ d
+                g = (3u64 * i + 5u64) % 16u64
+            } else {
+                f = c ^ (b | (~d))
+                g = (7u64 * i) % 16u64
+            }
+            let next = b + ((a + f + MD5_K[i] + m[g]).rotate_left(MD5_S[i]))
+            a = d
+            d = c
+            c = b
+            b = next
+            i += 1u64
+        }
+        state[0] = state[0] + a
+        state[1] = state[1] + b
+        state[2] = state[2] + c
+        state[3] = state[3] + d
+        offset += 64u64
+    }
+}
+
+priv fn md5_update(mut h: Md5State, data: [u8]) {
+    h.total = h.total.wrapping_add(data.len())
+    let offset = 0u64
+    if h.fill > 0u64 && data.len() > 0u64 {
+        let take = std.num.min(64u64 - h.fill, data.len())
+        let i = 0u64
+        while i < take {
+            h.buffer[h.fill + i] = data[i]
+            i += 1u64
+        }
+        h.fill += take
+        offset = take
+        if h.fill == 64u64 {
+            md5_compress_blocks(mut h.state, h.buffer)
+            h.fill = 0u64
+        }
+    }
+    if offset < data.len() {
+        let remaining = data.len() - offset
+        let full = remaining - remaining % 64u64
+        if full > 0u64 {
+            md5_compress_blocks(mut h.state, data[offset..offset + full])
+            offset += full
+        }
+        let rest = data.len() - offset
+        let i = 0u64
+        while i < rest {
+            h.buffer[i] = data[offset + i]
+            i += 1u64
+        }
+        h.fill = rest
+    }
+}
+
+priv fn md5_finish(mut h: Md5State) -> [u8; 16] {
+    let bit_len = h.total.wrapping_mul(8u64)
+    h.buffer[h.fill] = 0x80u8
+    h.fill += 1u64
+    if h.fill > 56u64 {
+        while h.fill < 64u64 {
+            h.buffer[h.fill] = 0u8
+            h.fill += 1u64
+        }
+        md5_compress_blocks(mut h.state, h.buffer)
+        h.fill = 0u64
+    }
+    while h.fill < 56u64 {
+        h.buffer[h.fill] = 0u8
+        h.fill += 1u64
+    }
+    std.bytes.store_u64_le_slice(mut h.buffer, 56u64, bit_len)
+    md5_compress_blocks(mut h.state, h.buffer)
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut out, 0u64, h.state[0])
+    std.bytes.store_u32_le_slice(mut out, 4u64, h.state[1])
+    std.bytes.store_u32_le_slice(mut out, 8u64, h.state[2])
+    std.bytes.store_u32_le_slice(mut out, 12u64, h.state[3])
+    out
+}
+
+priv fn digest_hex(bytes: [u8]) -> str {
+    let vals: Vec<u8> = []
+    for b in bytes {
+        vals.push(b)
+    }
+    std.text.to_hex(vals)
+}
+
+pub fn hash_bytes(data: [u8], kind: HashKind) -> str {
+    match kind {
+        .Md5 => {
+            let h = md5_state_new()
+            md5_update(mut h, data)
+            let digest = md5_finish(mut h)
+            digest_hex(digest)
+        }
+        .Sha1 => digest_hex(std.crypto.sha1(data))
+        .Sha256 => digest_hex(std.crypto.sha256(data))
+    }
+}
+
+pub fn hash_file(path: str, kind: HashKind) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(fd)
+    let md5 = md5_state_new()
+    let sha1 = std.crypto.Sha1.new()
+    let sha256 = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(HASH_CHUNK_SIZE)
+    let offset = 0u64
+    while true {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, offset, HASH_CHUNK_SIZE, mut chunk)?
+        if n == 0u64 { break }
+        let bytes = chunk.view_of()
+        match kind {
+            .Md5 => md5_update(mut md5, bytes)
+            .Sha1 => sha1.update(bytes)
+            .Sha256 => sha256.update(bytes)
+        }
+        offset += n
+    }
+    match kind {
+        .Md5 => digest_hex(md5_finish(mut md5))
+        .Sha1 => digest_hex(sha1.finish())
+        .Sha256 => digest_hex(sha256.finish())
     }
 }
