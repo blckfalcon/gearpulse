@@ -27,6 +27,10 @@ pub fn main() -> u8 {
         let folder = core.expand_tilde(settings.appimages_default_folder)
         let state = app.State { settings, appimages_dir: folder }
         app.refresh_installed(mut state)
+        let files = app.positional_file_args(std.os.args())
+        if files.len() > 0u64 {
+            let _ = app.open_local_files(mut state, files, true)
+        }
         let status = app.run(move state)
         core.cleanup_run_temp() ?? ()
         status

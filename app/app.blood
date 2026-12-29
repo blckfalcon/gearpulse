@@ -14,12 +14,24 @@ pub enum Screen {
 pub enum Modal {
     About
     RemoveConfirm { index: u64 }
+    Conflict
     Error
 }
 
 pub struct Toast {
     pub id: u64
     pub text: str
+}
+
+pub struct PreviewState {
+    pub active: bool = false
+    pub entry: gearpulse.core.AppEntry = gearpulse.core.AppEntry { name: "", file_path: "" }
+    pub duplicate_path: Option<str> = .None
+    pub hashes: gearpulse.core.AppImageMetadata = gearpulse.core.AppImageMetadata {}
+    pub hashes_loaded: bool = false
+    pub metadata_loaded: bool = false
+    pub loading_hashes: bool = false
+    pub loading_metadata: bool = false
 }
 
 @derive(Eq, Show)
@@ -61,6 +73,14 @@ pub enum Msg {
     CancelUpdate { index: u64 }
     FinishUpdate { index: u64 }
     UpdateFailed { index: u64, message: str }
+    UnlockPreview
+    LoadPreviewHashes
+    LoadPreviewMetadata
+    MoveToAppMenu
+    KeepBoth
+    ReplaceExisting
+    LaunchPreview
+    OpenPreviewFolder
     Back
     Quit
     ClearNotice { id: u64 }
@@ -100,6 +120,11 @@ pub struct State {
     pub url_opener: str = "xdg-open"
     pub error_title: str = ""
     pub error_message: str = ""
+    pub preview: PreviewState = PreviewState {}
+    pub conflict_target: Option<gearpulse.core.AppEntry> = .None
+    pub from_file: bool = false
+    pub minimal_ui: bool = false
+    pub pending_local_files: Vec<str> = []
 }
 
 priv fn search_field_id() -> ui.Id {
@@ -140,9 +165,13 @@ pub fn window_size_points(width: u32, height: u32) -> (f32, f32) {
 pub fn screen_title(s: State) -> str {
     match s.screen {
         .Installed => "Installed"
-        .Details => match s.selected_app {
-            .Some(index) if index < s.apps.len() => s.apps[index].name.clone()
-            _ => "Details"
+        .Details => if s.preview.active {
+            if s.preview.entry.name.is_empty() { "Details" } else { s.preview.entry.name.clone() }
+        } else {
+            match s.selected_app {
+                .Some(index) if index < s.apps.len() => s.apps[index].name.clone()
+                _ => "Details"
+            }
         }
         .MultiInstall => "Install AppImages"
         .MultiUpdate => "Updates"
@@ -157,18 +186,33 @@ pub fn navigate(mut s: State, screen: Screen) {
     s.screen = screen
 }
 
+priv fn clear_preview(mut s: State) {
+    s.preview = PreviewState {}
+    s.conflict_target = .None
+}
+
+priv fn close_preview_mode(mut s: State) {
+    clear_preview(mut s)
+    s.from_file = false
+    s.minimal_ui = false
+}
+
 pub fn go_home(mut s: State) {
     s.screen = .Installed
     s.history.clear()
+    s.pending_local_files.clear()
+    close_preview_mode(mut s)
 }
 
 pub fn go_back(mut s: State) {
+    let leaving_preview = s.preview.active || s.from_file || s.minimal_ui
     if s.history.len() > 0u64 {
         let prev = s.history.pop() catch { NotFound { .. } => .Installed }
         s.screen = prev
     } else if s.screen != .Installed {
         s.screen = .Installed
     }
+    if leaving_preview { close_preview_mode(mut s) }
 }
 
 pub fn notify(mut s: State, mut cmds: ui.Cmds<Msg>, text: str) {
@@ -209,6 +253,63 @@ pub fn refresh_installed(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     s.appimages_dir = gearpulse.core.expand_tilde(s.settings.appimages_default_folder)
     s.host_arch = gearpulse.core.host_arch()
     s.apps = gearpulse.core.list_installed_for_settings(s.settings)
+}
+
+pub fn positional_file_args(args: [str]) -> Vec<str> {
+    let files: Vec<str> = []
+    let after_separator = false
+    for arg in args {
+        if !after_separator && arg == "--" {
+            after_separator = true
+            continue
+        }
+        if !after_separator && arg.starts_with("-") { continue }
+        if arg.is_empty() { continue }
+        files.push(arg.clone())
+    }
+    files
+}
+
+pub fn open_local_file(mut s: State, path: str, from_file: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let folder = gearpulse.core.expand_tilde(s.settings.appimages_default_folder)
+    let preview = gearpulse.core.preview_local_file(path, folder) catch {
+        gearpulse.core.UnsupportedFile { .. } => {
+            show_error(mut s, "Cannot open file", "Not a supported AppImage: ${path}")
+            return false
+        }
+        std.sys.IoError { kind, .. } => {
+            show_error(mut s, "Cannot open file", "Cannot read file ${path}: ${std.sys.IoKind.message(kind)}")
+            return false
+        }
+    }
+    close_preview_mode(mut s)
+    s.pending_local_files.clear()
+    clear_details_drafts(mut s)
+    s.preview = PreviewState {
+        active: true
+        entry: preview.entry
+        duplicate_path: preview.duplicate_path
+        loading_hashes: true
+    }
+    s.selected_app = .None
+    s.from_file = from_file
+    s.minimal_ui = from_file && s.settings.preview_minimal_ui
+    s.screen = .Details
+    s.history.clear()
+    true
+}
+
+pub fn open_local_files(mut s: State, paths: Vec<str>, from_file: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if paths.len() == 1u64 { return open_local_file(mut s, paths[0u64], from_file) }
+    if paths.len() > 1u64 {
+        close_preview_mode(mut s)
+        s.pending_local_files = paths.clone()
+        s.selected_app = .None
+        s.screen = .MultiInstall
+        s.history.clear()
+        return true
+    }
+    false
 }
 
 pub fn filtered_count(s: State) -> u64 {
@@ -359,6 +460,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if s.modal is .Some(.About) { draw_about(mut v, p) }
         match s.modal {
             .Some(.RemoveConfirm { index }) => draw_remove_confirm(mut v, s, index, p)
+            .Some(.Conflict) => draw_conflict_dialog(mut v, s, p)
             .Some(.Error) => draw_error_dialog(mut v, s, p)
             _ => {}
         }
@@ -370,11 +472,26 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if s.modal.is_some() {
         match move msg {
-            .CloseModal => { s.modal = .None }
+            .CloseModal => {
+                if s.modal is .Some(.Conflict) { s.conflict_target = .None }
+                s.modal = .None
+            }
             .ConfirmRemove { index } => {
                 if s.modal is .Some(.RemoveConfirm { .. }) {
                     s.modal = .None
                     confirm_remove(mut s, mut cmds, index)
+                }
+            }
+            .KeepBoth => {
+                if s.modal is .Some(.Conflict) {
+                    s.modal = .None
+                    install_preview_with_choice(mut s, mut cmds, .Keep)
+                }
+            }
+            .ReplaceExisting => {
+                if s.modal is .Some(.Conflict) {
+                    s.modal = .None
+                    install_preview_with_choice(mut s, mut cmds, .Replace)
                 }
             }
             .ClearNotice { id } => clear_toast(mut s, mut cmds, id)
@@ -424,6 +541,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         .CloseModal => { s.modal = .None }
         .SelectApp { index } => {
+            close_preview_mode(mut s)
             load_details_drafts(mut s, index)
             s.selected_app = .Some(index)
             navigate(mut s, .Details)
@@ -456,6 +574,14 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 confirm_remove(mut s, mut cmds, index)
             }
         }
+        .UnlockPreview => unlock_preview(mut s)
+        .LoadPreviewHashes => load_preview_hashes(mut s)
+        .LoadPreviewMetadata => load_preview_metadata_action(mut s)
+        .MoveToAppMenu => move_to_app_menu(mut s, mut cmds)
+        .KeepBoth => {}
+        .ReplaceExisting => {}
+        .LaunchPreview => launch_preview(mut s)
+        .OpenPreviewFolder => open_preview_folder(mut s)
         .Back => {
             s.menu_open = false
             go_back(mut s)
@@ -474,6 +600,180 @@ priv fn show_error(mut s: State, title: str, message: str) {
     s.error_title = title.clone()
     s.error_message = message.clone()
     s.modal = .Some(.Error)
+}
+
+priv fn preview_ready(s: State) -> bool {
+    s.preview.active
+        && s.preview.entry.trusted
+        && !s.preview.loading_hashes
+        && !s.preview.loading_metadata
+        && s.preview.entry.status == .NotInstalled
+}
+
+priv fn unlock_preview(mut s: State) {
+    if !s.preview.active { return }
+    if s.preview.entry.trusted { return }
+    s.preview.entry.trusted = true
+    if !s.preview.metadata_loaded && !s.preview.loading_metadata {
+        s.preview.loading_metadata = true
+    }
+}
+
+priv fn load_preview_hashes(mut s: State) needs { std.sys.Fs } {
+    if !s.preview.active || !s.preview.loading_hashes { return }
+    s.preview.loading_hashes = false
+    let path = s.preview.entry.file_path.clone()
+    let meta = gearpulse.core.inspect_appimage(path, true) catch {
+        std.sys.IoError { kind, .. } => {
+            s.preview.hashes_loaded = true
+            show_error(mut s, "Cannot read AppImage", "Cannot read ${path}: ${std.sys.IoKind.message(kind)}")
+            return
+        }
+    }
+    s.preview.entry.size = meta.size
+    s.preview.entry.appimage_type = meta.appimage_type
+    s.preview.entry.arch = meta.arch
+    s.preview.hashes = meta
+    s.preview.hashes_loaded = true
+}
+
+priv fn load_preview_metadata_action(mut s: State) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !s.preview.active || !s.preview.entry.trusted || !s.preview.loading_metadata { return }
+    s.preview.loading_metadata = false
+    let entry = s.preview.entry.clone()
+    let updated = gearpulse.core.load_preview_metadata(entry, s.settings) catch {
+        gearpulse.core.ExtractError { message, .. } => {
+            if s.preview.active { s.preview.metadata_loaded = true }
+            show_error(mut s, "Cannot load app metadata", message)
+            return
+        }
+    }
+    if !s.preview.active { return }
+    s.preview.entry = updated
+    s.preview.metadata_loaded = true
+}
+
+priv fn find_preview_conflict(s: State) -> Option<gearpulse.core.AppEntry> {
+    let entry = s.preview.entry
+    for app in s.apps {
+        if app.name == entry.name { return .Some(app.clone()) }
+    }
+    match s.preview.duplicate_path {
+        .Some(duplicate) if duplicate != entry.file_path => {
+            for app in s.apps {
+                if app.file_path == duplicate { return .Some(app.clone()) }
+            }
+            .Some(gearpulse.core.AppEntry {
+                name: entry.name.clone()
+                file_path: duplicate.clone()
+                status: .Installed
+                trusted: true
+                appimage_type: entry.appimage_type
+            })
+        }
+        _ => .None
+    }
+}
+
+priv fn move_to_app_menu(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !preview_ready(s) { return }
+    match find_preview_conflict(s) {
+        .Some(existing) => {
+            s.conflict_target = .Some(existing)
+            s.modal = .Some(.Conflict)
+        }
+        .None => install_preview_with_choice(mut s, mut cmds, .Keep)
+    }
+}
+
+priv fn install_preview_with_choice(mut s: State, mut cmds: ui.Cmds<Msg>, logic: gearpulse.core.UpdateLogic) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !s.preview.active || s.preview.entry.status == .Installing { return }
+    let entry = s.preview.entry.clone()
+    s.preview.entry.status = .Installing
+    let updating_from: Option<gearpulse.core.AppEntry> = if logic == .Replace {
+        match s.conflict_target {
+            .Some(old) => .Some(old.clone())
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let options = gearpulse.core.InstallOptions {
+        update_logic: logic
+        updating_from
+    }
+    let installed = gearpulse.core.install_app(entry, s.settings, options) catch {
+        gearpulse.core.InstallError { message, .. } => {
+            if s.preview.active { s.preview.entry.status = .NotInstalled }
+            s.conflict_target = .None
+            show_error(mut s, "Cannot install app", message)
+            return
+        }
+    }
+    let name = installed.name.clone()
+    let target_path = installed.file_path.clone()
+    s.conflict_target = .None
+    refresh_installed(mut s)
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < s.apps.len() {
+        if s.apps[i].file_path == target_path {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let installed_index = match found {
+        .Some(index) => index
+        .None => {
+            s.apps.push(installed.clone())
+            s.apps.len() - 1u64
+        }
+    }
+    s.preview = PreviewState {}
+    s.selected_app = .Some(installed_index)
+    s.screen = .Details
+    s.history.clear()
+    load_details_drafts(mut s, installed_index)
+    notify(mut s, mut cmds, "Moved ${name} to the app menu")
+}
+
+priv fn launch_preview(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !s.preview.active { return }
+    let entry = s.preview.entry.clone()
+    if !entry.trusted {
+        show_error(mut s, "Cannot launch app", "This app is not trusted.")
+        return
+    }
+    if entry.terminal {
+        show_error(mut s, "Cannot launch app", gearpulse.core.TERMINAL_APP_MESSAGE)
+        return
+    }
+    if s.preview.loading_hashes || s.preview.loading_metadata { return }
+    if entry.status == .Installing { return }
+    let _outcome = gearpulse.core.run_app(entry) catch {
+        gearpulse.core.LaunchError { message, .. } => {
+            show_error(mut s, "Cannot launch app", message)
+            return
+        }
+    }
+}
+
+priv fn open_preview_folder(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    if !s.preview.active { return }
+    let app_path = s.preview.entry.file_path.clone()
+    let folder = std.path.parent(app_path) catch {
+        std.NotFound { .. } => {
+            show_error(mut s, "Cannot open folder", "App path has no parent folder: ${app_path}")
+            return
+        }
+    }
+    let _opened = gearpulse.core.open_path(folder) catch {
+        gearpulse.core.OpenError { message, .. } => {
+            show_error(mut s, "Cannot open folder", message)
+            return
+        }
+    }
 }
 
 priv fn launch_app(mut s: State, index: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -790,19 +1090,21 @@ priv fn draw_header(mut v: ui.View<Msg>, s: State, p: Palette) {
         v.row("title_row", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.text("title", title, title_st)
         }
-        let bar_st = v.style(ui.Style {
-            pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
-        })
-        v.row("bar", ui.Box { h: .Fill, style: bar_st, align: .Center, gap: 4.0 }) { mut v =>
-            if s.screen is .Installed {
-                draw_open_button(mut v, p)
-            } else {
-                draw_back_button(mut v, p)
-            }
-            v.spacer("bar_spacer", .Fill, .Fixed { pt: 0.0 })
-            if s.screen is .Installed {
-                draw_search_button(mut v, p)
-                draw_menu_button(mut v, s.menu_open, p)
+        if !(s.from_file || s.minimal_ui) {
+            let bar_st = v.style(ui.Style {
+                pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
+            })
+            v.row("bar", ui.Box { h: .Fill, style: bar_st, align: .Center, gap: 4.0 }) { mut v =>
+                if s.screen is .Installed {
+                    draw_open_button(mut v, p)
+                } else {
+                    draw_back_button(mut v, p)
+                }
+                v.spacer("bar_spacer", .Fill, .Fixed { pt: 0.0 })
+                if s.screen is .Installed {
+                    draw_search_button(mut v, p)
+                    draw_menu_button(mut v, s.menu_open, p)
+                }
             }
         }
     }
@@ -1153,6 +1455,10 @@ priv fn details_banner_kind(s: State, entry: gearpulse.core.AppEntry) -> u8 {
 }
 
 priv fn draw_details(mut v: ui.View<Msg>, s: State, p: Palette) {
+    if s.preview.active {
+        draw_preview(mut v, s, p)
+        return
+    }
     let index = 0u64
     let found = false
     match s.selected_app {
@@ -1186,12 +1492,79 @@ priv fn draw_details(mut v: ui.View<Msg>, s: State, p: Palette) {
         }
         v.scroll("details_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
             v.col("details_content", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 16.0 }) { mut v =>
-                draw_details_header(mut v, entry, s, p)
+                draw_details_header(mut v, entry, s, p, !s.minimal_ui)
                 draw_details_actions(mut v, entry, s, index, content_w, p)
-                draw_details_rows(mut v, s, entry, index, content_w, p)
-                draw_env_section(mut v, s, entry, index, p)
+                if !s.minimal_ui {
+                    draw_details_rows(mut v, s, entry, index, content_w, p)
+                    draw_env_section(mut v, s, entry, index, p)
+                }
             }
         }
+    }
+}
+
+priv fn draw_preview(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let entry = s.preview.entry
+    let vw = v.width()
+    let content_w = std.num.min<f32>(CONTENT_MAX_WIDTH, std.f32.max(vw - 40.0, 0.0))
+    let side = std.f32.max((vw - content_w) * 0.5, 20.0)
+    let arch_banner = entry.trusted && gearpulse.core.arch_mismatch(entry.arch, s.host_arch)
+    let scroll_st = v.style(ui.Style {
+        pad: ui.Insets { left: side, top: 14.0, right: side, bottom: 24.0 }
+    })
+    v.col("details", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+        if !entry.trusted {
+            draw_unlock_banner(mut v, side, p)
+        } else if arch_banner {
+            draw_details_banner(mut v, 1u8, side, p)
+        }
+        v.scroll("details_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
+            v.col("details_content", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 16.0 }) { mut v =>
+                draw_details_header(mut v, entry, s, p, !s.minimal_ui)
+                draw_preview_actions(mut v, entry, s, content_w, p)
+                if s.preview.loading_hashes || s.preview.loading_metadata {
+                    draw_preview_spinner(mut v, s, p)
+                }
+                if !s.minimal_ui {
+                    draw_preview_rows(mut v, s, content_w, p)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_unlock_banner(mut v: ui.View<Msg>, side: f32, p: Palette) {
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets { left: side, top: 12.0, right: side, bottom: 0.0 }
+    })
+    let banner_st = v.style(ui.Style {
+        bg: .Some(p.pill_bg)
+        border_w: 1.0
+        border: .Some(p.accent)
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    })
+    v.col("details_banner_wrap", ui.Box { w: .Fill, h: .Hug, style: wrap_st }) { mut v =>
+        v.row("details_banner", ui.Box { w: .Fill, h: .Hug, style: banner_st, align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("banner_title", "Please, verify the source of this app before opening it", .Fill, .Hug, title_st)
+            draw_primary_button(mut v, "unlock_button", "Unlock", .UnlockPreview, p)
+        }
+    }
+}
+
+priv fn draw_preview_spinner(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let label_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    let label = if s.preview.loading_metadata { "Loading app details..." } else { "Reading file..." }
+    v.row("preview_spinner_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        ui.kit.spinner(mut v, "preview_spinner", 22.0, p.accent)
+        v.text("preview_spinner_label", label, label_st)
     }
 }
 
@@ -1229,7 +1602,7 @@ priv fn draw_details_banner(mut v: ui.View<Msg>, kind: u8, side: f32, p: Palette
     }
 }
 
-priv fn draw_details_header(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry, s: State, p: Palette) {
+priv fn draw_details_header(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry, s: State, p: Palette, show_pills: bool) {
     let tile_st = v.style(ui.Style {
         bg: .Some(p.app_tile_bg)
         radius: 24.0
@@ -1266,14 +1639,16 @@ priv fn draw_details_header(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry,
     if !entry.description.trim().is_empty() {
         v.text_box("details_description", entry.description, .Fill, .Hug, desc_st)
     }
-    v.row("info_pills", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-        match entry.version {
-            .Some(version) if !version.is_empty() => draw_info_pill(mut v, "pill_version", version, p)
-            _ => {}
-        }
-        draw_info_pill(mut v, "pill_size", gearpulse.core.human_bytes(entry.size), p)
-        if entry.appimage_type == 1u8 || entry.appimage_type == 2u8 {
-            draw_info_pill(mut v, "pill_type", "AppImage Type ${entry.appimage_type.to_u64()}", p)
+    if show_pills {
+        v.row("info_pills", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            match entry.version {
+                .Some(version) if !version.is_empty() => draw_info_pill(mut v, "pill_version", version, p)
+                _ => {}
+            }
+            draw_info_pill(mut v, "pill_size", gearpulse.core.human_bytes(entry.size), p)
+            if entry.appimage_type == 1u8 || entry.appimage_type == 2u8 {
+                draw_info_pill(mut v, "pill_type", "AppImage Type ${entry.appimage_type.to_u64()}", p)
+            }
         }
     }
 }
@@ -1300,34 +1675,75 @@ priv fn draw_details_actions(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry
     let terminal_label = "This app runs in the terminal"
     let terminal_w = v.measure_text(terminal_label, ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 24.0
     let desired_w = if entry.terminal && !updating { std.f32.max(DETAILS_ACTION_WIDTH, terminal_w) } else { DETAILS_ACTION_WIDTH }
-    let side_w = std.num.min<f32>(desired_w, std.f32.max((content_w - gap) * 0.5, 0.0))
+    let side_w = if s.minimal_ui {
+        std.num.min<f32>(desired_w, content_w)
+    } else {
+        std.num.min<f32>(desired_w, std.f32.max((content_w - gap) * 0.5, 0.0))
+    }
     v.col("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-        v.row("primary_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: gap }) { mut v =>
-            if updating {
-                draw_normal_action_button(mut v, "launch_button", "Cancel update", side_w, Msg.CancelUpdate { index }, p)
-            } else if installed && entry.trusted && !entry.terminal {
-                draw_normal_action_button(mut v, "launch_button", "Launch", side_w, Msg.LaunchApp { index }, p)
-            } else if entry.terminal {
-                draw_disabled_action_button(mut v, "launch_button", terminal_label, side_w, false, p)
-            } else {
-                draw_disabled_action_button(mut v, "launch_button", "Launch", side_w, false, p)
+        if s.minimal_ui {
+            v.col("primary_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: gap }) { mut v =>
+                draw_details_primary_buttons(mut v, entry, s, index, side_w, updating, installed, terminal_label, p)
             }
-            if installed {
-                draw_destructive_action_button(mut v, "remove_button", "Remove", side_w, Msg.RequestRemove { index }, p)
-            } else {
-                let remove_label = match entry.status {
-                    .Uninstalling => "Uninstalling..."
-                    .Installing => "Installing..."
-                    .Error => "Error"
-                    _ => "Remove"
-                }
-                draw_disabled_action_button(mut v, "remove_button", remove_label, side_w, true, p)
+        } else {
+            v.row("primary_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: gap }) { mut v =>
+                draw_details_primary_buttons(mut v, entry, s, index, side_w, updating, installed, terminal_label, p)
             }
         }
         if updating {
             draw_disabled_action_button(mut v, "update_button", "${s.update_percent.to_u64()} %", side_w, false, p)
         } else if installed && has_update(s, entry) {
             draw_primary_action_button(mut v, "update_button", "Update", side_w, Msg.StartUpdate { index }, p)
+        }
+    }
+}
+
+priv fn draw_details_primary_buttons(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry, s: State, index: u64, side_w: f32, updating: bool, installed: bool, terminal_label: str, p: Palette) {
+    if updating {
+        draw_normal_action_button(mut v, "launch_button", "Cancel update", side_w, Msg.CancelUpdate { index }, p)
+    } else if installed && entry.trusted && !entry.terminal {
+        draw_normal_action_button(mut v, "launch_button", "Launch", side_w, Msg.LaunchApp { index }, p)
+    } else if entry.terminal {
+        draw_disabled_action_button(mut v, "launch_button", terminal_label, side_w, false, p)
+    } else {
+        draw_disabled_action_button(mut v, "launch_button", "Launch", side_w, false, p)
+    }
+    if installed {
+        draw_destructive_action_button(mut v, "remove_button", "Remove", side_w, Msg.RequestRemove { index }, p)
+    } else {
+        let remove_label = match entry.status {
+            .Uninstalling => "Uninstalling..."
+            .Installing => "Installing..."
+            .Error => "Error"
+            _ => "Remove"
+        }
+        draw_disabled_action_button(mut v, "remove_button", remove_label, side_w, true, p)
+    }
+}
+
+priv fn draw_preview_actions(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry, s: State, content_w: f32, p: Palette) {
+    let gap = 10.0
+    let terminal_label = "This app runs in the terminal"
+    let terminal_w = v.measure_text(terminal_label, ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 24.0
+    let desired_w = if entry.terminal { std.f32.max(DETAILS_ACTION_WIDTH, terminal_w) } else { DETAILS_ACTION_WIDTH }
+    let side_w = std.num.min<f32>(desired_w, content_w)
+    let ready = preview_ready(s)
+    v.col("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        v.col("primary_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: gap }) { mut v =>
+            if entry.terminal {
+                draw_disabled_action_button(mut v, "launch_button", terminal_label, side_w, false, p)
+            } else if ready {
+                draw_normal_action_button(mut v, "launch_button", "Launch", side_w, .LaunchPreview, p)
+            } else {
+                draw_disabled_action_button(mut v, "launch_button", "Launch", side_w, false, p)
+            }
+            if entry.status == .Installing {
+                draw_disabled_action_button(mut v, "install_button", "Installing...", side_w, false, p)
+            } else if ready {
+                draw_primary_action_button(mut v, "install_button", "Move to the app menu", side_w, .MoveToAppMenu, p)
+            } else {
+                draw_disabled_action_button(mut v, "install_button", "Move to the app menu", side_w, false, p)
+            }
         }
     }
 }
@@ -1419,11 +1835,54 @@ priv fn draw_details_rows(mut v: ui.View<Msg>, s: State, entry: gearpulse.core.A
     v.col("details_rows", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
         draw_reload_row(mut v, index, p)
         v.rect("rows_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
-        draw_path_row(mut v, entry, index, content_w, p)
+        draw_path_row(mut v, entry, content_w, p, .OpenFolder { index })
         v.rect("args_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
         draw_arguments_row(mut v, s, index, p)
         v.rect("website_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
         draw_website_row(mut v, s, index, p)
+    }
+}
+
+priv fn draw_preview_rows(mut v: ui.View<Msg>, s: State, content_w: f32, p: Palette) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        border_w: 1.0
+        border: .Some(p.card_border)
+        radius: 12.0
+        clip_children: true
+    })
+    let divider_st = v.style(ui.Style { bg: .Some(p.divider) })
+    let entry = s.preview.entry
+    v.col("details_rows", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+        draw_path_row(mut v, entry, content_w, p, .OpenPreviewFolder)
+        if s.preview.hashes_loaded {
+            v.rect("hashes_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+            draw_hash_row(mut v, "hash_row_md5", "MD5", s.preview.hashes.md5.clone(), p)
+            v.rect("hash_divider_sha1", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+            draw_hash_row(mut v, "hash_row_sha1", "SHA-1", s.preview.hashes.sha1.clone(), p)
+            v.rect("hash_divider_sha256", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+            draw_hash_row(mut v, "hash_row_sha256", "SHA-256", s.preview.hashes.sha256.clone(), p)
+        }
+    }
+}
+
+priv fn draw_hash_row(mut v: ui.View<Msg>, key: str, label: str, value: str, p: Palette) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 }
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let value_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let shown = if value.is_empty() { "Unavailable" } else { value }
+    v.row(key, ui.Box { w: .Fill, h: .Hug, style: row_st, align: .Center, gap: 10.0 }) { mut v =>
+        v.text("label", label, label_st)
+        v.text_box("value", shown, .Fill, .Hug, value_st)
     }
 }
 
@@ -1748,7 +2207,7 @@ priv fn draw_reload_row(mut v: ui.View<Msg>, index: u64, p: Palette) {
     v.describe_click_label("Reload metadata")
 }
 
-priv fn draw_path_row(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry, index: u64, content_w: f32, p: Palette) {
+priv fn draw_path_row(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry, content_w: f32, p: Palette, move action: Msg) {
     let row_st = v.style(ui.Style {
         bg: .Some(p.card_bg)
         pad: ui.Insets { left: 14.0, top: 10.0, right: 10.0, bottom: 10.0 }
@@ -1783,7 +2242,7 @@ priv fn draw_path_row(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry, index
         v.row("open_folder_button", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: button_st, align: .Center, justify: .Center }) { mut v =>
             icon_external(mut v, "icon", 16.0, p.muted)
         }
-        v.on_click(.OpenFolder { index })
+        v.on_click(move action)
         v.describe_click_label("Open Folder")
     }
 }
@@ -1832,6 +2291,53 @@ priv fn draw_remove_confirm(mut v: ui.View<Msg>, s: State, index: u64, p: Palett
                 v.row("remove_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                     draw_normal_action_button(mut v, "cancel_remove", "Cancel", 120.0, Msg.CloseModal, p)
                     draw_destructive_action_button(mut v, "confirm_remove", "Remove", 120.0, Msg.ConfirmRemove { index }, p)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_conflict_dialog(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.scrim)
+    })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let name = if s.preview.active { s.preview.entry.name.clone() } else { "" }
+    let title = if name.is_empty() { "Conflict" } else { "Conflict with \"${name}\"" }
+    v.stack("conflict_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+        v.on_click(.CloseModal)
+        v.decorative()
+        v.col("conflict_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                bg: .Some(p.overlay_bg)
+                border_w: 1.0
+                border: .Some(p.card_border)
+                radius: 14.0
+                pad: ui.Insets.all(24.0)
+                shadow_blur: 24.0
+                shadow_dy: 8.0
+                shadow_alpha: 0.24
+            })
+            let title_st = v.style(ui.Style {
+                color: .Some(p.text)
+                font: ui.Font.sized(17.0, ui.FACE_BOLD)
+            })
+            let body_st = v.style(ui.Style {
+                color: .Some(p.muted)
+                font: ui.Font.sized(13.5, ui.FACE_REGULAR)
+            })
+            v.col("conflict_panel", ui.Box { w: .Fixed(440.0), h: .Hug, gap: 10.0, style: panel_st, align: .Center }) { mut v =>
+                v.describe_dialog()
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
+                v.text_box("conflict_title", title, .Fill, .Hug, title_st)
+                v.text_box("conflict_body", "There is already an app with the same name, how do you want to proceed?", .Fill, .Hug, body_st)
+                v.row("conflict_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    draw_normal_action_button(mut v, "cancel_conflict", "Cancel", 112.0, Msg.CloseModal, p)
+                    draw_normal_action_button(mut v, "keep_both", "Keep both", 112.0, .KeepBoth, p)
+                    draw_primary_action_button(mut v, "replace_existing", "Replace", 112.0, .ReplaceExisting, p)
                 }
             }
         }
@@ -2137,6 +2643,17 @@ pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
                         draw(s, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()
+                    if s.preview.active {
+                        if s.preview.loading_hashes {
+                            let cmds = ui.Cmds.new<Msg>()
+                            on(mut s, .LoadPreviewHashes, mut cmds)
+                            r.invalidate_all()
+                        } else if s.preview.loading_metadata {
+                            let cmds = ui.Cmds.new<Msg>()
+                            on(mut s, .LoadPreviewMetadata, mut cmds)
+                            r.invalidate_all()
+                        }
+                    }
                 }
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
