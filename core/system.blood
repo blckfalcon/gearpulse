@@ -81,6 +81,25 @@ pub fn open_path_with(path: str, opener: str) -> () needs { std.sys.Fs, std.sys.
     }
 }
 
+pub fn open_url(url: str) -> () needs { std.sys.Process } fails { OpenError } {
+    open_url_with(url, "xdg-open")?
+}
+
+pub fn open_url_with(raw_url: str, opener: str) -> () needs { std.sys.Process } fails { OpenError } {
+    let url = normalize_website(raw_url) catch {
+        EditError { message, .. } => fail OpenError { failure: .Failed, message }
+    }
+    if url.is_empty() {
+        fail OpenError { failure: .Failed, message: "Cannot open an empty URL" }
+    }
+    let cmd = std.sys.command(opener)
+    std.sys.arg(mut cmd, url)
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail OpenError { failure: .Io, message: "Cannot launch ${opener}" }
+        std.sys.Nonzero { .. } => fail OpenError { failure: .Failed, message: "Cannot open URL: ${url}" }
+    }
+}
+
 pub fn trash_path(path: str, gio_tool: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let exists = std.sys.Fs.exists(path)?
     if !exists { return }

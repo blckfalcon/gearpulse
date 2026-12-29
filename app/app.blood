@@ -22,6 +22,12 @@ pub struct Toast {
     pub text: str
 }
 
+@derive(Eq, Show)
+pub struct EnvDraftRow {
+    pub key: str = ""
+    pub value: str = ""
+}
+
 @derive(Eq)
 pub enum Msg {
     ToggleSearch
@@ -40,6 +46,16 @@ pub enum Msg {
     ConfirmRemove { index: u64 }
     ReloadMetadata { index: u64 }
     OpenFolder { index: u64 }
+    SetArgs { index: u64, text: str }
+    SaveArgs { index: u64 }
+    SetWebsite { index: u64, text: str }
+    SaveWebsite { index: u64 }
+    OpenWebsite { index: u64 }
+    AddEnvRow { index: u64 }
+    SetEnvKey { index: u64, row: u64, text: str }
+    SetEnvValue { index: u64, row: u64, text: str }
+    RemoveEnvRow { index: u64, row: u64 }
+    SaveEnv { index: u64 }
     StartUpdate { index: u64 }
     UpdateProgress { index: u64, percent: u8 }
     CancelUpdate { index: u64 }
@@ -75,6 +91,13 @@ pub struct State {
     pub toast_seq: u64 = 0
     pub host_arch: gearpulse.core.Arch = .Unknown
     pub update_percent: u8 = 0
+    pub args_draft: str = ""
+    pub args_error: str = ""
+    pub website_draft: str = ""
+    pub website_error: str = ""
+    pub env_rows: Vec<EnvDraftRow> = []
+    pub env_error: str = ""
+    pub url_opener: str = "xdg-open"
     pub error_title: str = ""
     pub error_message: str = ""
 }
@@ -196,6 +219,94 @@ pub fn filtered_count(s: State) -> u64 {
     count
 }
 
+pub fn env_rows_from_variables(variables: [str]) -> Vec<EnvDraftRow> {
+    let rows: Vec<EnvDraftRow> = []
+    for raw in variables {
+        let eq = raw.find("=") catch { NotFound { .. } => raw.len() }
+        if eq < raw.len() {
+            rows.push(EnvDraftRow {
+                key: raw[0..eq].clone()
+                value: raw[eq + 1u64..raw.len()].clone()
+            })
+        } else {
+            rows.push(EnvDraftRow { key: raw.clone(), value: "" })
+        }
+    }
+    rows
+}
+
+pub fn env_variables_from_rows(rows: [EnvDraftRow]) -> Vec<str> {
+    let variables: Vec<str> = []
+    for row in rows {
+        if row.key.is_empty() && row.value.is_empty() { continue }
+        variables.push("${row.key}=${row.value}")
+    }
+    variables
+}
+
+pub fn env_validation_error(rows: [EnvDraftRow]) -> str {
+    let variables = env_variables_from_rows(rows)
+    try {
+        gearpulse.core.validate_env_variables(variables)?
+        ""
+    } catch {
+        gearpulse.core.EditError { message, .. } => message
+    }
+}
+
+pub fn env_row_error(rows: [EnvDraftRow], row_index: u64) -> str {
+    if row_index >= rows.len() { return "" }
+    let row = rows[row_index]
+    if row.key.is_empty() && row.value.is_empty() { return "" }
+    let single: Vec<str> = ["${row.key}=${row.value}"]
+    let error = try {
+        gearpulse.core.validate_env_variables(single)?
+        ""
+    } catch {
+        gearpulse.core.EditError { message, .. } => message
+    }
+    if !error.is_empty() { return error }
+    if !row.key.is_empty() {
+        let count = 0u64
+        for other in rows {
+            if other.key == row.key { count += 1u64 }
+        }
+        if count > 1u64 { return "Duplicate environment variable name: ${row.key}" }
+    }
+    ""
+}
+
+pub fn env_rows_dirty(entry: gearpulse.core.AppEntry, rows: [EnvDraftRow]) -> bool {
+    env_variables_from_rows(rows) != entry.env_variables
+}
+
+pub fn arguments_validation_error(raw: str) -> str {
+    try {
+        let _ = gearpulse.core.parse_exec_arguments(raw)?
+        ""
+    } catch {
+        gearpulse.core.EditError { message, .. } => message
+    }
+}
+
+pub fn website_validation_error(raw: str) -> str {
+    try {
+        let _ = gearpulse.core.normalize_website(raw)?
+        ""
+    } catch {
+        gearpulse.core.EditError { message, .. } => message
+    }
+}
+
+pub fn website_open_ready(raw: str) -> bool {
+    try {
+        let url = gearpulse.core.normalize_website(raw)?
+        !url.is_empty()
+    } catch {
+        gearpulse.core.EditError { .. } => false
+    }
+}
+
 priv const DISABLED_OPACITY: f32 = 0.45
 priv const ROW_UPDATE_BADGE_POINTS: f32 = 12.0
 priv const ROW_CHEVRON_POINTS: f32 = 14.0
@@ -313,6 +424,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         .CloseModal => { s.modal = .None }
         .SelectApp { index } => {
+            load_details_drafts(mut s, index)
             s.selected_app = .Some(index)
             navigate(mut s, .Details)
         }
@@ -324,6 +436,16 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         .ReloadMetadata { index } => reload_metadata_action(mut s, mut cmds, index)
         .OpenFolder { index } => open_folder_action(mut s, index)
+        .SetArgs { index, text } => set_args_draft(mut s, index, text)
+        .SaveArgs { index } => save_args_action(mut s, mut cmds, index)
+        .SetWebsite { index, text } => set_website_draft(mut s, index, text)
+        .SaveWebsite { index } => save_website_action(mut s, mut cmds, index)
+        .OpenWebsite { index } => open_website_action(mut s, index)
+        .AddEnvRow { index } => add_env_row(mut s, index)
+        .SetEnvKey { index, row, text } => set_env_key(mut s, index, row, text)
+        .SetEnvValue { index, row, text } => set_env_value(mut s, index, row, text)
+        .RemoveEnvRow { index, row } => remove_env_row(mut s, index, row)
+        .SaveEnv { index } => save_env_action(mut s, mut cmds, index)
         .StartUpdate { index } => start_update(mut s, index)
         .UpdateProgress { index, percent } => update_progress(mut s, index, percent)
         .CancelUpdate { index } => cancel_update(mut s, mut cmds, index)
@@ -395,8 +517,29 @@ priv fn confirm_remove(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs {
     let _ = s.updates.remove(app_path)
     s.selected_app = .None
     s.update_percent = 0u8
+    clear_details_drafts(mut s)
     go_home(mut s)
     notify(mut s, mut cmds, "Removed ${name}")
+}
+
+priv fn clear_details_drafts(mut s: State) {
+    s.args_draft = ""
+    s.args_error = ""
+    s.website_draft = ""
+    s.website_error = ""
+    s.env_rows.clear()
+    s.env_error = ""
+}
+
+priv fn load_details_drafts(mut s: State, index: u64) needs { std.sys.Fs, std.sys.Env } {
+    clear_details_drafts(mut s)
+    if index >= s.apps.len() { return }
+    let entry = s.apps[index]
+    s.args_draft = entry.exec_arguments.clone()
+    s.env_rows = env_rows_from_variables(entry.env_variables)
+    s.env_error = env_validation_error(s.env_rows)
+    let config = gearpulse.core.get_app_config(gearpulse.core.apps_config_path(), entry.file_path)
+    s.website_draft = config.website.clone()
 }
 
 priv fn reload_metadata_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -413,7 +556,132 @@ priv fn reload_metadata_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64)
     if index >= s.apps.len() { return }
     let name = updated.name.clone()
     s.apps[index] = updated
+    load_details_drafts(mut s, index)
     notify(mut s, mut cmds, "Metadata reloaded for ${name}")
+}
+
+priv fn set_args_draft(mut s: State, index: u64, text: str) {
+    if index >= s.apps.len() { return }
+    s.args_draft = text.clone()
+    s.args_error = arguments_validation_error(text)
+}
+
+priv fn save_args_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { std.sys.Fs } {
+    if index >= s.apps.len() { return }
+    let entry = s.apps[index].clone()
+    let updated = try {
+        gearpulse.core.update_exec_arguments(entry, s.args_draft)?
+    } catch {
+        gearpulse.core.EditError { message, .. } => {
+            s.args_error = message.clone()
+            return
+        }
+    }
+    s.args_draft = updated.exec_arguments.clone()
+    s.apps[index] = updated
+    s.args_error = ""
+    notify(mut s, mut cmds, "Command-line arguments saved")
+}
+
+priv fn set_website_draft(mut s: State, index: u64, text: str) {
+    if index >= s.apps.len() { return }
+    s.website_draft = text.clone()
+    s.website_error = website_validation_error(text)
+}
+
+priv fn save_website_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { std.sys.Fs, std.sys.Env } {
+    if index >= s.apps.len() { return }
+    let normalized = try {
+        gearpulse.core.normalize_website(s.website_draft)?
+    } catch {
+        gearpulse.core.EditError { message, .. } => {
+            s.website_error = message.clone()
+            return
+        }
+    }
+    let entry = s.apps[index].clone()
+    let saved = try {
+        gearpulse.core.update_website(entry, normalized)?
+    } catch {
+        gearpulse.core.EditError { message, .. } => {
+            s.website_error = message.clone()
+            return
+        }
+    }
+    let _ = saved
+    s.website_draft = normalized
+    s.website_error = ""
+    notify(mut s, mut cmds, "Website saved")
+}
+
+priv fn open_website_action(mut s: State, index: u64) needs { std.sys.Process } {
+    if index >= s.apps.len() { return }
+    let normalized = try {
+        gearpulse.core.normalize_website(s.website_draft)?
+    } catch {
+        gearpulse.core.EditError { message, .. } => {
+            s.website_error = message.clone()
+            return
+        }
+    }
+    if normalized.is_empty() { return }
+    let _ = gearpulse.core.open_url_with(normalized, s.url_opener) catch {
+        gearpulse.core.OpenError { message, .. } => {
+            show_error(mut s, "Cannot open website", message)
+            return
+        }
+    }
+}
+
+priv fn refresh_env_error(mut s: State) {
+    s.env_error = env_validation_error(s.env_rows)
+}
+
+priv fn add_env_row(mut s: State, index: u64) {
+    if index >= s.apps.len() { return }
+    s.env_rows.push(EnvDraftRow {})
+    refresh_env_error(mut s)
+}
+
+priv fn set_env_key(mut s: State, index: u64, row: u64, text: str) {
+    if index >= s.apps.len() || row >= s.env_rows.len() { return }
+    s.env_rows[row].key = text.clone()
+    refresh_env_error(mut s)
+}
+
+priv fn set_env_value(mut s: State, index: u64, row: u64, text: str) {
+    if index >= s.apps.len() || row >= s.env_rows.len() { return }
+    s.env_rows[row].value = text.clone()
+    refresh_env_error(mut s)
+}
+
+priv fn remove_env_row(mut s: State, index: u64, row: u64) {
+    if index >= s.apps.len() || row >= s.env_rows.len() { return }
+    let _ = s.env_rows.remove(row) catch { NotFound { .. } => EnvDraftRow {} }
+    refresh_env_error(mut s)
+}
+
+priv fn save_env_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { std.sys.Fs } {
+    if index >= s.apps.len() { return }
+    let error = env_validation_error(s.env_rows)
+    if !error.is_empty() {
+        s.env_error = error
+        return
+    }
+    let variables = env_variables_from_rows(s.env_rows)
+    let entry = s.apps[index].clone()
+    let updated = try {
+        gearpulse.core.update_env_variables(entry, variables)?
+    } catch {
+        gearpulse.core.EditError { message, .. } => {
+            s.env_error = message.clone()
+            return
+        }
+    }
+    s.apps[index] = updated
+    s.env_rows = env_rows_from_variables(s.apps[index].env_variables)
+    s.env_error = ""
+    notify(mut s, mut cmds, "Environment variables saved")
 }
 
 priv fn open_folder_action(mut s: State, index: u64) needs { std.sys.Fs, std.sys.Process } {
@@ -920,7 +1188,8 @@ priv fn draw_details(mut v: ui.View<Msg>, s: State, p: Palette) {
             v.col("details_content", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 16.0 }) { mut v =>
                 draw_details_header(mut v, entry, s, p)
                 draw_details_actions(mut v, entry, s, index, content_w, p)
-                draw_details_rows(mut v, entry, index, content_w, p)
+                draw_details_rows(mut v, s, entry, index, content_w, p)
+                draw_env_section(mut v, s, entry, index, p)
             }
         }
     }
@@ -1138,7 +1407,7 @@ priv fn draw_disabled_action_button(mut v: ui.View<Msg>, key: str, label: str, w
     }
 }
 
-priv fn draw_details_rows(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry, index: u64, content_w: f32, p: Palette) {
+priv fn draw_details_rows(mut v: ui.View<Msg>, s: State, entry: gearpulse.core.AppEntry, index: u64, content_w: f32, p: Palette) {
     let card_st = v.style(ui.Style {
         bg: .Some(p.card_bg)
         border_w: 1.0
@@ -1151,7 +1420,304 @@ priv fn draw_details_rows(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry, i
         draw_reload_row(mut v, index, p)
         v.rect("rows_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
         draw_path_row(mut v, entry, index, content_w, p)
+        v.rect("args_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+        draw_arguments_row(mut v, s, index, p)
+        v.rect("website_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+        draw_website_row(mut v, s, index, p)
     }
+}
+
+priv fn edit_field_style<Msg>(mut v: ui.View<Msg>, id: ui.Id, p: Palette, error: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 5.0)
+        radius: 8.0
+        focus_for: id
+        bg: .Some(p.card_bg)
+        border_w: 1.0
+        border: .Some(if error { p.danger } else { p.card_border })
+        hover_border: .Some(if error { p.danger } else { p.faint })
+        pressed_border: .Some(p.accent)
+        color: .Some(p.text)
+    })
+}
+
+priv fn draw_arguments_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 }
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    })
+    let error_st = v.style(ui.Style {
+        color: .Some(p.danger)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    v.col("arguments_row", ui.Box { w: .Fill, h: .Hug, style: row_st, gap: 6.0 }) { mut v =>
+        v.row("arguments_header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.row("arguments_icon_slot", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                icon_terminal(mut v, "icon", 18.0, p.muted)
+            }
+            v.text("arguments_title", "Command-line arguments", title_st)
+            v.spacer("arguments_header_spacer", .Fill, .Fixed { pt: 0.0 })
+            draw_compact_save_button(mut v, "save_arguments_button", .SaveArgs { index }, p)
+        }
+        let field_id = v.scope_id().child("arguments_field")
+        let has_error = !s.args_error.is_empty()
+        let field_st = edit_field_style(mut v, field_id, p, has_error)
+        v.field("arguments_field", "Command-line arguments", s.args_draft.clone(), ui.FieldSpec {
+            h: .Fixed(34.0)
+            font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR))
+            style: field_st
+        }, |move text| .SetArgs { index, text })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SaveArgs { index })
+        if has_error {
+            v.text_box("arguments_error", s.args_error.clone(), .Fill, .Hug, error_st)
+        }
+    }
+}
+
+priv fn draw_website_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 }
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    })
+    let error_st = v.style(ui.Style {
+        color: .Some(p.danger)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let title = if s.website_draft.is_empty() { "Add a website" } else { "Website" }
+    let open_ready = website_open_ready(s.website_draft)
+    v.col("website_row", ui.Box { w: .Fill, h: .Hug, style: row_st, gap: 6.0 }) { mut v =>
+        v.row("website_header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.row("website_icon_slot", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                icon_globe(mut v, "icon", 18.0, p.muted)
+            }
+            v.text("website_title", title, title_st)
+        }
+        v.row("website_field_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let field_id = v.scope_id().child("website_field")
+            let has_error = !s.website_error.is_empty()
+            let field_st = edit_field_style(mut v, field_id, p, has_error)
+            v.field("website_field", "Website", s.website_draft.clone(), ui.FieldSpec {
+                h: .Fixed(34.0)
+                font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR))
+                style: field_st
+            }, |move text| .SetWebsite { index, text })
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SaveWebsite { index })
+            draw_website_open_button(mut v, index, open_ready, p)
+            draw_compact_save_button(mut v, "save_website_button", .SaveWebsite { index }, p)
+        }
+        if !s.website_error.is_empty() {
+            v.text_box("website_error", s.website_error.clone(), .Fill, .Hug, error_st)
+        }
+    }
+}
+
+priv fn draw_website_open_button(mut v: ui.View<Msg>, index: u64, enabled: bool, p: Palette) {
+    let id = v.scope_id().child("open_website_button")
+    let st = v.style(ui.Style {
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
+        radius: 8.0
+        pad: ui.Insets.zero()
+        opacity: if enabled { 1.0 } else { DISABLED_OPACITY }
+        focus_for: id
+    })
+    v.row("open_website_button", ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), style: st, align: .Center, justify: .Center }) { mut v =>
+        if !enabled { v.describe(ui.DISABLED, "") }
+        icon_external(mut v, "icon", 16.0, p.muted)
+    }
+    if enabled {
+        v.on_click(.OpenWebsite { index })
+    }
+    v.describe_click_label("Open website")
+}
+
+priv fn draw_compact_save_button(mut v: ui.View<Msg>, key: str, move msg: Msg, p: Palette) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(p.button_bg)
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
+        border_w: 1.0
+        border: .Some(p.button_border)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 0.0)
+        color: .Some(p.text)
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+        focus_for: id
+    })
+    v.button_box(key, "Save", .Hug, .Fixed(34.0), st, move msg)
+}
+
+priv fn draw_env_section(mut v: ui.View<Msg>, s: State, entry: gearpulse.core.AppEntry, index: u64, p: Palette) {
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let error_st = v.style(ui.Style {
+        color: .Some(p.danger)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let empty_st = v.style(ui.Style {
+        color: .Some(p.faint)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        border_w: 1.0
+        border: .Some(p.card_border)
+        radius: 12.0
+        clip_children: true
+    })
+    let divider_st = v.style(ui.Style { bg: .Some(p.divider) })
+    let can_save = s.env_error.is_empty() && env_rows_dirty(entry, s.env_rows)
+    v.col("env_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.row("env_header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.col("env_header_texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("env_title", "Environment variables", title_st)
+                v.text_box("env_subtitle", "Add or customize environment for this application", .Fill, .Hug, sub_st)
+            }
+            v.row("env_header_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                draw_env_add_button(mut v, index, p)
+                draw_env_save_button(mut v, index, can_save, p)
+            }
+        }
+        v.col("env_card", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+            if s.env_rows.is_empty() {
+                let empty_wrap_st = v.style(ui.Style { pad: ui.Insets.all(12.0) })
+                v.row("env_empty_wrap", ui.Box { w: .Fill, h: .Hug, style: empty_wrap_st }) { mut v =>
+                    v.text_box("env_empty", "No environment variables", .Fill, .Hug, empty_st)
+                }
+            } else {
+                for i in 0..s.env_rows.len() {
+                    if i > 0u64 {
+                        v.rect("env_divider_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+                    }
+                    draw_env_row(mut v, s, index, i, p)
+                }
+            }
+        }
+        if !s.env_error.is_empty() {
+            v.text_box("env_error", s.env_error.clone(), .Fill, .Hug, error_st)
+        }
+    }
+}
+
+priv fn draw_env_row(mut v: ui.View<Msg>, s: State, index: u64, row_index: u64, p: Palette) {
+    let row = s.env_rows[row_index]
+    let has_error = !env_row_error(s.env_rows, row_index).is_empty()
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 8.0 }
+    })
+    let field_font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let equals_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    v.row_ix(row_index, ui.Box { w: .Fill, h: .Hug, style: row_st, align: .Center, gap: 8.0 }) { mut v =>
+        let key_id = v.scope_id().child("env_key")
+        let key_st = edit_field_style(mut v, key_id, p, has_error)
+        v.field("env_key", "Environment variable name", row.key.clone(), ui.FieldSpec {
+            h: .Fixed(32.0)
+            font: .Some(field_font)
+            style: key_st
+        }, |move text| .SetEnvKey { index, row: row_index, text })
+        v.text("env_equals", "=", equals_st)
+        let value_id = v.scope_id().child("env_value")
+        let value_st = edit_field_style(mut v, value_id, p, has_error)
+        v.field("env_value", "Environment variable value", row.value.clone(), ui.FieldSpec {
+            h: .Fixed(32.0)
+            font: .Some(field_font)
+            style: value_st
+        }, |move text| .SetEnvValue { index, row: row_index, text })
+        draw_env_delete_button(mut v, index, row_index, p)
+    }
+}
+
+priv fn draw_env_add_button(mut v: ui.View<Msg>, index: u64, p: Palette) {
+    let id = v.scope_id().child("add_env_var")
+    let st = v.style(ui.Style {
+        bg: .Some(p.button_bg)
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
+        border_w: 1.0
+        border: .Some(p.button_border)
+        radius: 8.0
+        pad: ui.Insets.zero()
+        focus_for: id
+    })
+    v.row("add_env_var", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: st, align: .Center, justify: .Center }) { mut v =>
+        icon_plus(mut v, "icon", 15.0, p.text)
+    }
+    v.on_click(.AddEnvRow { index })
+    v.describe_click_label("Add environment variable")
+}
+
+priv fn draw_env_save_button(mut v: ui.View<Msg>, index: u64, enabled: bool, p: Palette) {
+    let id = v.scope_id().child("save_env_button")
+    if enabled {
+        let st = v.style(ui.Style {
+            bg: .Some(p.accent)
+            hover_bg: .Some(p.accent_hover)
+            pressed_bg: .Some(p.accent_hover)
+            radius: 8.0
+            pad: ui.Insets.xy(14.0, 0.0)
+            color: .Some(p.accent_text)
+            font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+            text_trim: .Cap
+            focus_for: id
+        })
+        v.button_box("save_env_button", "Save", .Hug, .Fixed(32.0), st, .SaveEnv { index })
+    } else {
+        let st = v.style(ui.Style {
+            bg: .Some(p.button_bg)
+            border_w: 1.0
+            border: .Some(p.button_border)
+            radius: 8.0
+            pad: ui.Insets.xy(14.0, 0.0)
+            opacity: DISABLED_OPACITY
+            text_trim: .Cap
+        })
+        let label_st = v.style(ui.Style {
+            color: .Some(p.text)
+            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+            text_trim: .Cap
+        })
+        v.row("save_env_button", ui.Box { w: .Hug, h: .Fixed(32.0), style: st, align: .Center, justify: .Center }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            v.text_box("label", "Save", .Hug, .Hug, label_st)
+        }
+    }
+}
+
+priv fn draw_env_delete_button(mut v: ui.View<Msg>, index: u64, row_index: u64, p: Palette) {
+    let id = v.scope_id().child("delete_env_var")
+    let st = v.style(ui.Style {
+        bg: .Some(p.danger_bg)
+        hover_bg: .Some(p.danger_hover)
+        pressed_bg: .Some(p.danger_hover)
+        radius: 8.0
+        pad: ui.Insets.zero()
+        focus_for: id
+    })
+    v.row("delete_env_var", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: st, align: .Center, justify: .Center }) { mut v =>
+        icon_trash(mut v, "icon", 15.0, p.danger)
+    }
+    v.on_click(.RemoveEnvRow { index, row: row_index })
+    v.describe_click_label("Remove environment variable")
 }
 
 priv fn draw_reload_row(mut v: ui.View<Msg>, index: u64, p: Palette) {

@@ -112,6 +112,40 @@ pub fn icon_external<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Colo
     v.decorative()
 }
 
+pub fn icon_terminal<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 1.6)
+        c.line(ui.canvas.Pt.new(size * 0.2, size * 0.28), ui.canvas.Pt.new(size * 0.46, size * 0.5), st)
+        c.line(ui.canvas.Pt.new(size * 0.46, size * 0.5), ui.canvas.Pt.new(size * 0.2, size * 0.72), st)
+        c.line(ui.canvas.Pt.new(size * 0.56, size * 0.74), ui.canvas.Pt.new(size * 0.82, size * 0.74), st)
+    })
+    v.decorative()
+}
+
+pub fn icon_globe<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 1.5)
+        let center = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+        let r = size * 0.34
+        c.arc(center, r, 0.0, 6.2831853, st)
+        c.line(ui.canvas.Pt.new(size * 0.16, size * 0.5), ui.canvas.Pt.new(size * 0.84, size * 0.5), st)
+        c.arc(ui.canvas.Pt.new(size * 0.5, size * 0.5), r * 0.45, 0.0, 6.2831853, st)
+    })
+    v.decorative()
+}
+
+pub fn icon_trash<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 1.5)
+        c.line(ui.canvas.Pt.new(size * 0.2, size * 0.3), ui.canvas.Pt.new(size * 0.8, size * 0.3), st)
+        c.line(ui.canvas.Pt.new(size * 0.4, size * 0.2), ui.canvas.Pt.new(size * 0.6, size * 0.2), st)
+        c.line(ui.canvas.Pt.new(size * 0.28, size * 0.3), ui.canvas.Pt.new(size * 0.34, size * 0.82), st)
+        c.line(ui.canvas.Pt.new(size * 0.72, size * 0.3), ui.canvas.Pt.new(size * 0.66, size * 0.82), st)
+        c.line(ui.canvas.Pt.new(size * 0.34, size * 0.82), ui.canvas.Pt.new(size * 0.66, size * 0.82), st)
+    })
+    v.decorative()
+}
+
 pub fn icon_lightbulb<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
         let st = stroke(ink, 2.4)

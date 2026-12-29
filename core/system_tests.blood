@@ -150,6 +150,42 @@ exit 0
     }
 }
 
+test "open_url_with validates and passes the URL as one argv" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-open-url")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let log_path = std.path.join(root, "url.log")
+        let stub = std.path.join(root, "stub-xdg-open")
+        let template = r#"#!/bin/sh
+echo 'url' >> '__LOG__'
+for a in "$@"; do
+  echo "arg=$a" >> '__LOG__'
+done
+exit 0
+"#
+        st_write_exec(stub, template.replace("__LOG__", log_path))?
+        open_url_with("  https://example.com/app?x=1  ", stub)?
+        let lines = std.sys.Fs.read_text(log_path)?.lines()
+        assert lines.len() == 2u64
+        assert lines[0] == "url"
+        assert lines[1] == "arg=https://example.com/app?x=1"
+
+        let invalid = try { open_url_with("ftp://example.com", stub)?; false } catch { OpenError { failure, .. } => failure == .Failed }
+        assert invalid
+        let empty = try { open_url_with("", stub)?; false } catch { OpenError { failure, .. } => failure == .Failed }
+        assert empty
+        assert std.sys.Fs.read_text(log_path)?.lines().len() == 2u64
+
+        let fail_stub = std.path.join(root, "fail-xdg-open")
+        st_write_exec(fail_stub, "#!/bin/sh\nexit 1\n")?
+        let failed = try { open_url_with("https://example.com", fail_stub)?; false } catch { OpenError { failure, .. } => failure == .Failed }
+        assert failed
+        let io_failed = try { open_url_with("https://example.com", std.path.join(root, "no-tool"))?; false } catch { OpenError { failure, .. } => failure == .Io }
+        assert io_failed
+    }
+}
+
 test "help and version responses need no filesystem side effects" {
     let help_args: Vec<str> = ["gearpulse", "--help"]
     let help = gearpulse.early_response(help_args)

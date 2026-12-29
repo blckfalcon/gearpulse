@@ -890,6 +890,42 @@ priv fn details_open_folder_id() -> ui.Id {
     details_content_id().child("details_rows").child("path_row").child("open_folder_button")
 }
 
+priv fn details_arguments_field_id() -> ui.Id {
+    details_content_id().child("details_rows").child("arguments_row").child("arguments_field")
+}
+
+priv fn details_save_arguments_id() -> ui.Id {
+    details_content_id().child("details_rows").child("arguments_row").child("arguments_header").child("save_arguments_button")
+}
+
+priv fn details_website_field_id() -> ui.Id {
+    details_content_id().child("details_rows").child("website_row").child("website_field_row").child("website_field")
+}
+
+priv fn details_open_website_id() -> ui.Id {
+    details_content_id().child("details_rows").child("website_row").child("website_field_row").child("open_website_button")
+}
+
+priv fn details_save_website_id() -> ui.Id {
+    details_content_id().child("details_rows").child("website_row").child("website_field_row").child("save_website_button")
+}
+
+priv fn details_env_section_id() -> ui.Id {
+    details_content_id().child("env_section")
+}
+
+priv fn details_env_add_id() -> ui.Id {
+    details_env_section_id().child("env_header").child("env_header_actions").child("add_env_var")
+}
+
+priv fn details_env_save_id() -> ui.Id {
+    details_env_section_id().child("env_header").child("env_header_actions").child("save_env_button")
+}
+
+priv fn details_env_row_id(index: u64) -> ui.Id {
+    details_env_section_id().child("env_card").index(index)
+}
+
 priv fn remove_modal_cancel_id() -> ui.Id {
     ui.key("root").child("remove_layer").child("remove_center").child("remove_panel").child("remove_actions").child("cancel_remove")
 }
@@ -1304,5 +1340,302 @@ test "details update button drives progress cancel finish and failure states" {
         let err_texts = painted_texts(w2)
         assert has_text(err_texts, "Update error")
         assert has_text(err_texts, "network down")
+    }
+}
+
+test "arguments editor saves explicitly on button or Enter and keeps invalid input off disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-args")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let app_path = std.path.join(root, "Apps/Demo App.AppImage")
+        let desktop_path = std.path.join(root, "demo.desktop")
+        let original = "[Desktop Entry]\nType=Application\nName=Demo\nExec=env FOO=bar \"${app_path}\" --old %F\nTryExec=${app_path}\nIcon=demo\n"
+        std.sys.write_text(desktop_path, original)?
+        let app = gearpulse.core.AppEntry {
+            name: "Demo"
+            file_path: app_path.clone()
+            desktop_file_path: .Some(desktop_path.clone())
+            status: .Installed
+            trusted: true
+            exec_arguments: "--old"
+            env_variables: ["FOO=bar"]
+        }
+        let s = State {
+            apps: [app]
+            screen: .Details
+            selected_app: .Some(0u64)
+            args_draft: "--old"
+        }
+        let w = render(s, 700.0, 700.0)
+        assert has_text(painted_texts(w), "Command-line arguments")
+        assert w.rect_of(details_arguments_field_id()) is .Some(_)
+        assert w.rect_of(details_save_arguments_id()) is .Some(_)
+
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .SetArgs { index: 0u64, text: "--new \"two words\" %F" }, mut cmds)
+        assert s.args_error.is_empty()
+        assert s.args_draft == "--new \"two words\" %F"
+        assert std.sys.Fs.read_text(desktop_path)? == original
+        assert s.apps[0u64].exec_arguments == "--old"
+
+        let w_save = render(s, 700.0, 700.0)
+        w_save.input_with(mut s, .Activate { id: details_save_arguments_id() }, draw, scene_on)
+        assert s.args_error.is_empty()
+        assert s.args_draft == "--new \"two words\""
+        assert s.apps[0u64].exec_arguments == "--new \"two words\""
+        let saved_text = std.sys.Fs.read_text(desktop_path)?
+        let saved_desktop = gearpulse.core.parse_desktop_entry(saved_text)
+        assert saved_desktop.exec == "env FOO=bar \"${app_path}\" --new \"two words\""
+        let parts = gearpulse.core.extract_exec_parts(saved_desktop.exec)
+        assert parts.env_vars.len() == 1u64 && parts.env_vars[0u64] == "FOO=bar"
+        assert parts.arguments.len() == 2u64
+        assert parts.arguments[0u64] == "--new" && parts.arguments[1u64] == "two words"
+        assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Command-line arguments saved"
+
+        on(mut s, .SetArgs { index: 0u64, text: "--flag \"unterminated" }, mut cmds)
+        assert s.args_error.contains("unmatched quote")
+        let w_bad = render(s, 700.0, 700.0)
+        assert has_text(painted_texts(w_bad), "unmatched quote")
+        w_bad.input_with(mut s, .Activate { id: details_save_arguments_id() }, draw, scene_on)
+        assert s.args_error.contains("unmatched quote")
+        assert std.sys.Fs.read_text(desktop_path)? == saved_text
+
+        on(mut s, .SetArgs { index: 0u64, text: "  --other 'two words' %U  " }, mut cmds)
+        assert s.args_error.is_empty()
+        let w_enter = render(s, 700.0, 700.0)
+        w_enter.input_with(mut s, .Focus { id: details_arguments_field_id() }, draw, scene_on)
+        send_key(mut w_enter, mut s, .Enter, ui.Mods {})
+        assert s.args_error.is_empty()
+        assert s.args_draft == "--other \"two words\""
+        assert s.apps[0u64].exec_arguments == "--other \"two words\""
+        let entered = gearpulse.core.parse_desktop_entry(std.sys.Fs.read_text(desktop_path)?)
+        assert entered.exec == "env FOO=bar \"${app_path}\" --other \"two words\""
+        assert s.toasts.len() == 2u64 && s.toasts[1u64].text == "Command-line arguments saved"
+    }
+}
+
+test "website editor validates saves on button or Enter and opens the current URL" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-website")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let tools = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(tools)?
+        let log_path = std.path.join(root, "open.log")
+        let stub = std.path.join(tools, "xdg-open")
+        let template = r#"#!/bin/sh
+echo 'open' >> '__LOG__'
+for a in "$@"; do
+  echo "arg=$a" >> '__LOG__'
+done
+exit 0
+"#
+        write_script(stub, template.replace("__LOG__", log_path))?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg.clone()),
+            ("XDG_DATA_HOME", xdg.clone()),
+            ("PATH", tools.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let app_path = std.path.join(root, "Apps/Demo.AppImage")
+            let app = gearpulse.core.AppEntry {
+                name: "Demo"
+                file_path: app_path.clone()
+                status: .Installed
+                trusted: true
+            }
+            let config_path = gearpulse.core.apps_config_path()
+            let _ = gearpulse.core.update_website_with(app, "https://old.example/demo", config_path)?
+            let s = State { apps: [app], host_arch: .X86_64, url_opener: stub.clone() }
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .SelectApp { index: 0u64 }, mut cmds)
+            assert s.screen is .Details
+            assert s.website_draft == "https://old.example/demo"
+            assert s.website_error.is_empty()
+
+            let w = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(w), "Website")
+            assert w.rect_of(details_website_field_id()) is .Some(_)
+
+            on(mut s, .SetWebsite { index: 0u64, text: "ftp://bad.example" }, mut cmds)
+            assert !s.website_error.is_empty()
+            assert gearpulse.core.get_app_config(config_path, app_path).website == "https://old.example/demo"
+            let w_bad = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(w_bad), "Website URL must start")
+            w_bad.input_with(mut s, .Activate { id: details_open_website_id() }, draw, scene_on)
+            assert !std.sys.Fs.exists(log_path)?
+            on(mut s, .SaveWebsite { index: 0u64 }, mut cmds)
+            assert !s.website_error.is_empty()
+            assert gearpulse.core.get_app_config(config_path, app_path).website == "https://old.example/demo"
+
+            let w_edit = render(s, 700.0, 700.0)
+            let invalid_len = s.website_draft.len()
+            w_edit.input_with(mut s, .Focus { id: details_website_field_id() }, draw, scene_on)
+            assert w_edit.edit_field_with(mut s, details_website_field_id(), ui.FieldChange {
+                operation: .Paste
+                text: "https://example.com/app"
+                selection: ui.FieldSelection { anchor: 0u64, caret: invalid_len }
+            }, draw, scene_on)
+            assert s.website_draft == "https://example.com/app"
+            assert s.website_error.is_empty()
+            assert gearpulse.core.get_app_config(config_path, app_path).website == "https://old.example/demo"
+
+            let w_save = render(s, 700.0, 700.0)
+            w_save.input_with(mut s, .Activate { id: details_save_website_id() }, draw, scene_on)
+            assert s.website_error.is_empty()
+            assert gearpulse.core.get_app_config(config_path, app_path).website == "https://example.com/app"
+            assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Website saved"
+
+            let w_open = render(s, 700.0, 700.0)
+            w_open.input_with(mut s, .Activate { id: details_open_website_id() }, draw, scene_on)
+            let opened = std.sys.Fs.read_text(log_path)?
+            assert opened.contains("arg=https://example.com/app")
+
+            on(mut s, .SetWebsite { index: 0u64, text: "  https://example.org/enter  " }, mut cmds)
+            assert s.website_error.is_empty()
+            let w_enter = render(s, 700.0, 700.0)
+            w_enter.input_with(mut s, .Focus { id: details_website_field_id() }, draw, scene_on)
+            send_key(mut w_enter, mut s, .Enter, ui.Mods {})
+            assert s.website_error.is_empty()
+            assert s.website_draft == "https://example.org/enter"
+            assert gearpulse.core.get_app_config(config_path, app_path).website == "https://example.org/enter"
+            assert s.toasts.len() == 2u64 && s.toasts[1u64].text == "Website saved"
+
+            std.sys.write_text(stub, "#!/bin/sh\nexit 1\n")?
+            let w_fail = render(s, 700.0, 700.0)
+            w_fail.input_with(mut s, .Activate { id: details_open_website_id() }, draw, scene_on)
+            assert s.modal is .Some(.Error)
+            assert s.error_title == "Cannot open website"
+        }
+    }
+}
+
+test "environment variables editor stages changes validates duplicates and saves atomically" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let app_path = std.path.join(root, "Apps/Demo.AppImage")
+        let desktop_path = std.path.join(root, "demo.desktop")
+        let original = "[Desktop Entry]\nType=Application\nName=Demo\nExec=env FOO=bar \"${app_path}\" --flag\nTryExec=${app_path}\nIcon=demo\n"
+        std.sys.write_text(desktop_path, original)?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg.clone()),
+            ("XDG_DATA_HOME", xdg.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let app = gearpulse.core.AppEntry {
+                name: "Demo"
+                file_path: app_path.clone()
+                desktop_file_path: .Some(desktop_path.clone())
+                status: .Installed
+                trusted: true
+                exec_arguments: "--flag"
+                env_variables: ["FOO=bar"]
+            }
+            let s = State { apps: [app], host_arch: .X86_64 }
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .SelectApp { index: 0u64 }, mut cmds)
+            assert s.env_rows.len() == 1u64
+            assert s.env_rows[0u64].key == "FOO" && s.env_rows[0u64].value == "bar"
+            assert s.env_error.is_empty()
+
+            let w0 = render(s, 700.0, 1100.0)
+            let texts = painted_texts(w0)
+            assert has_text(texts, "Environment variables")
+            assert has_text(texts, "Add or customize environment for this application")
+            assert w0.rect_of(details_env_add_id()) is .Some(_)
+            assert w0.rect_of(details_env_save_id()) is .Some(_)
+            assert w0.rect_of(details_env_row_id(0u64).child("env_key")) is .Some(_)
+            assert w0.rect_of(details_env_row_id(0u64).child("env_value")) is .Some(_)
+            assert w0.rect_of(details_env_row_id(0u64).child("delete_env_var")) is .Some(_)
+
+            w0.input_with(mut s, .Activate { id: details_env_add_id() }, draw, scene_on)
+            assert s.env_rows.len() == 2u64
+            assert s.env_rows[1u64].key.is_empty() && s.env_rows[1u64].value.is_empty()
+            let w1 = render(s, 700.0, 1100.0)
+            let key_id = details_env_row_id(1u64).child("env_key")
+            let value_id = details_env_row_id(1u64).child("env_value")
+            w1.input_with(mut s, .Focus { id: key_id }, draw, scene_on)
+            assert w1.edit_field_with(mut s, key_id, ui.FieldChange {
+                operation: .Paste
+                text: "BAR"
+                selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+            }, draw, scene_on)
+            assert s.env_rows[1u64].key == "BAR"
+            w1.input_with(mut s, .Focus { id: value_id }, draw, scene_on)
+            assert w1.edit_field_with(mut s, value_id, ui.FieldChange {
+                operation: .Paste
+                text: "1"
+                selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+            }, draw, scene_on)
+            assert s.env_rows[1u64].value == "1"
+            assert s.env_error.is_empty()
+            assert std.sys.Fs.read_text(desktop_path)? == original
+            assert s.apps[0u64].env_variables.len() == 1u64
+
+            let w2 = render(s, 700.0, 1100.0)
+            w2.input_with(mut s, .Activate { id: details_env_save_id() }, draw, scene_on)
+            assert s.env_error.is_empty()
+            assert s.apps[0u64].env_variables.len() == 2u64
+            assert s.apps[0u64].env_variables[0u64] == "FOO=bar"
+            assert s.apps[0u64].env_variables[1u64] == "BAR=1"
+            let saved_text = std.sys.Fs.read_text(desktop_path)?
+            let saved_desktop = gearpulse.core.parse_desktop_entry(saved_text)
+            let parts = gearpulse.core.extract_exec_parts(saved_desktop.exec)
+            assert parts.env_vars.len() == 2u64
+            assert parts.env_vars[0u64] == "FOO=bar" && parts.env_vars[1u64] == "BAR=1"
+            assert parts.arguments.len() == 1u64 && parts.arguments[0u64] == "--flag"
+            assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Environment variables saved"
+
+            let w3 = render(s, 700.0, 1100.0)
+            w3.input_with(mut s, .Activate { id: details_env_row_id(0u64).child("delete_env_var") }, draw, scene_on)
+            assert s.env_rows.len() == 1u64 && s.env_rows[0u64].key == "BAR"
+            assert std.sys.Fs.read_text(desktop_path)? == saved_text
+            assert s.apps[0u64].env_variables.len() == 2u64
+            let w4 = render(s, 700.0, 1100.0)
+            w4.input_with(mut s, .Activate { id: details_env_save_id() }, draw, scene_on)
+            assert s.apps[0u64].env_variables.len() == 1u64
+            assert s.apps[0u64].env_variables[0u64] == "BAR=1"
+            let after_delete = std.sys.Fs.read_text(desktop_path)?
+            assert !after_delete.contains("FOO=bar")
+
+            w4.input_with(mut s, .Activate { id: details_env_add_id() }, draw, scene_on)
+            assert s.env_rows.len() == 2u64
+            on(mut s, .SetEnvKey { index: 0u64, row: 1u64, text: "BAR" }, mut cmds)
+            on(mut s, .SetEnvValue { index: 0u64, row: 1u64, text: "2" }, mut cmds)
+            assert s.env_error.contains("Duplicate environment variable name: BAR")
+            let w_dup = render(s, 700.0, 1100.0)
+            assert has_text(painted_texts(w_dup), "Duplicate environment variable name: BAR")
+            on(mut s, .SaveEnv { index: 0u64 }, mut cmds)
+            assert std.sys.Fs.read_text(desktop_path)? == after_delete
+            assert s.apps[0u64].env_variables.len() == 1u64
+
+            on(mut s, .RemoveEnvRow { index: 0u64, row: 1u64 }, mut cmds)
+            assert s.env_error.is_empty()
+            assert s.env_rows.len() == 1u64
+            on(mut s, .SetEnvKey { index: 0u64, row: 0u64, text: "1BAD" }, mut cmds)
+            assert s.env_error.contains("Invalid environment variable name: 1BAD")
+            on(mut s, .SaveEnv { index: 0u64 }, mut cmds)
+            assert std.sys.Fs.read_text(desktop_path)? == after_delete
+            on(mut s, .SetEnvKey { index: 0u64, row: 0u64, text: "BAR" }, mut cmds)
+            assert s.env_error.is_empty()
+            on(mut s, .AddEnvRow { index: 0u64 }, mut cmds)
+            on(mut s, .SetEnvValue { index: 0u64, row: 0u64, text: "2" }, mut cmds)
+            assert s.env_rows.len() == 2u64
+            on(mut s, .SaveEnv { index: 0u64 }, mut cmds)
+            assert s.env_rows.len() == 1u64
+            assert s.apps[0u64].env_variables[0u64] == "BAR=2"
+            let final_desktop = gearpulse.core.parse_desktop_entry(std.sys.Fs.read_text(desktop_path)?)
+            let final_parts = gearpulse.core.extract_exec_parts(final_desktop.exec)
+            assert final_parts.env_vars.len() == 1u64 && final_parts.env_vars[0u64] == "BAR=2"
+        }
     }
 }
