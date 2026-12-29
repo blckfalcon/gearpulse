@@ -71,6 +71,9 @@ pub enum Msg {
     CloseMenu
     OpenPreferences
     OpenWelcome
+    WelcomeNext
+    WelcomePrev
+    CloseWelcome
     ShowAbout
     CloseModal
     SelectApp { index: u64 }
@@ -127,6 +130,7 @@ pub const TOAST_DURATION_MS: i64 = 3200i64
 pub const DEFAULT_WINDOW_SIZE: u32 = 700u32
 pub const MIN_WINDOW_SIZE: u32 = 420u32
 pub const MAX_WINDOW_SIZE: u32 = 8192u32
+pub const WELCOME_PAGE_COUNT: u64 = 4u64
 
 pub struct State {
     pub theme: ui.tokens.Theme = .Dark
@@ -137,6 +141,7 @@ pub struct State {
     pub updates: Set<str> = Set.new()
     pub screen: Screen = .Installed
     pub history: Vec<Screen> = []
+    pub welcome_page: u64 = 0u64
     pub selected_app: Option<u64> = .None
     pub menu_open: bool = false
     pub search_open: bool = false
@@ -199,6 +204,14 @@ pub fn window_size_points(width: u32, height: u32) -> (f32, f32) {
     (clamp_window_dimension(width).to_f32(), clamp_window_dimension(height).to_f32())
 }
 
+pub fn welcome_page_index(s: State) -> u64 {
+    std.num.min(s.welcome_page, WELCOME_PAGE_COUNT - 1u64)
+}
+
+pub fn should_show_welcome(settings: gearpulse.core.Settings, has_files: bool) -> bool {
+    settings.first_run && !has_files
+}
+
 pub fn screen_title(s: State) -> str {
     match s.screen {
         .Installed => "Installed"
@@ -242,6 +255,7 @@ priv fn close_preview_mode(mut s: State) {
 pub fn go_home(mut s: State) {
     s.screen = .Installed
     s.history.clear()
+    s.welcome_page = 0u64
     clear_multi_install(mut s)
     close_preview_mode(mut s)
 }
@@ -265,6 +279,7 @@ priv fn sync_preview_back_to_multi(mut s: State) {
 pub fn go_back(mut s: State) {
     let leaving_preview = s.preview.active || s.from_file || s.minimal_ui
     let was_multi = s.screen is .MultiInstall
+    let was_welcome = s.screen is .Welcome
     if leaving_preview { sync_preview_back_to_multi(mut s) }
     if s.history.len() > 0u64 {
         let prev = s.history.pop() catch { NotFound { .. } => .Installed }
@@ -276,6 +291,22 @@ pub fn go_back(mut s: State) {
     if was_multi && !(s.screen is .MultiInstall) {
         clear_multi_install(mut s)
     }
+    if was_welcome && !(s.screen is .Welcome) {
+        s.welcome_page = 0u64
+    }
+}
+
+priv fn finish_first_run(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    if !s.settings.first_run { return }
+    let previous = s.settings.clone()
+    s.settings.first_run = false
+    let _ = save_settings_live(mut s, previous)
+}
+
+priv fn back_action(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    s.menu_open = false
+    if s.screen is .Welcome { finish_first_run(mut s) }
+    go_back(mut s)
 }
 
 pub fn notify(mut s: State, mut cmds: ui.Cmds<Msg>, text: str) {
@@ -612,7 +643,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 s.settings.window_width = clamp_window_dimension(width)
                 s.settings.window_height = clamp_window_dimension(height)
             }
-            .Quit => cmds.quit()
+            .Quit => {
+                if s.screen is .Welcome { finish_first_run(mut s) }
+                cmds.quit()
+            }
             _ => {}
         }
         return
@@ -632,6 +666,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             s.search_query = ""
         }
         .FocusSearch => {
+            if s.screen is .Welcome { finish_first_run(mut s) }
             s.menu_open = false
             go_home(mut s)
             s.search_open = true
@@ -645,8 +680,20 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         .OpenWelcome => {
             s.menu_open = false
+            s.welcome_page = 0u64
             navigate(mut s, .Welcome)
         }
+        .WelcomeNext => {
+            if s.screen is .Welcome && welcome_page_index(s) + 1u64 < WELCOME_PAGE_COUNT {
+                s.welcome_page = welcome_page_index(s) + 1u64
+            }
+        }
+        .WelcomePrev => {
+            if s.screen is .Welcome && welcome_page_index(s) > 0u64 {
+                s.welcome_page = welcome_page_index(s) - 1u64
+            }
+        }
+        .CloseWelcome => back_action(mut s)
         .ShowAbout => {
             s.menu_open = false
             s.modal = .Some(.About)
@@ -708,11 +755,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .SelectCloneAppImage => set_move_appimage(mut s, false)
         .ToggleExecAsName => toggle_bool_setting(mut s, .ExecAsName)
         .ToggleDebugLogs => toggle_bool_setting(mut s, .DebugLogs)
-        .Back => {
-            s.menu_open = false
-            go_back(mut s)
+        .Back => back_action(mut s)
+        .Quit => {
+            if s.screen is .Welcome { finish_first_run(mut s) }
+            cmds.quit()
         }
-        .Quit => cmds.quit()
         .ClearNotice { id } => clear_toast(mut s, mut cmds, id)
         .RefreshInstalled => { refresh_installed(mut s) }
         .WindowChanged { width, height } => {
@@ -1417,7 +1464,7 @@ priv fn draw_main(mut v: ui.View<Msg>, s: State, p: Palette) {
             .MultiInstall => draw_multi_install(mut v, s, p)
             .MultiUpdate => draw_shell_page(mut v, "multi_update")
             .Preferences => draw_preferences(mut v, s, p)
-            .Welcome => draw_shell_page(mut v, "welcome")
+            .Welcome => draw_welcome(mut v, s, p)
         }
     }
 }
@@ -1704,6 +1751,241 @@ priv fn draw_pref_folder_row(mut v: ui.View<Msg>, s: State, content_w: f32, p: P
         }
         v.on_click(.PickAppImagesFolder)
         v.describe_click_label("Select AppImage default location folder")
+    }
+}
+
+priv fn welcome_heading_style<Msg>(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.aligned(22.0, ui.FACE_BOLD, .Center)
+    })
+}
+
+priv fn welcome_body_style<Msg>(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center)
+    })
+}
+
+priv fn welcome_muted_style<Msg>(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
+    })
+}
+
+priv fn draw_welcome_dot<Msg>(mut v: ui.View<Msg>, key: str, active: bool, p: Palette) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.accent } else { p.faint })
+        radius: 4.0
+        corners: .Capsule
+    })
+    v.rect(key, ui.Box {
+        w: .Fixed(if active { 20.0 } else { 8.0 })
+        h: .Fixed(8.0)
+        style: st
+    })
+}
+
+priv fn draw_welcome_dots(mut v: ui.View<Msg>, page: u64, p: Palette) {
+    v.row("welcome_dots", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        for i in 0..WELCOME_PAGE_COUNT {
+            draw_welcome_dot(mut v, "dot_${i}", i == page, p)
+        }
+    }
+}
+
+priv fn draw_welcome_nav_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, p: Palette) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(p.button_bg)
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
+        border_w: 1.0
+        border: .Some(p.button_border)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 0.0)
+        color: .Some(p.text)
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+        focus_for: id
+    })
+    v.button_box(key, label, .Fixed(120.0), .Fixed(36.0), st, move msg)
+}
+
+priv fn draw_welcome_nav_disabled<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: Palette) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.button_bg)
+        border_w: 1.0
+        border: .Some(p.button_border)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 0.0)
+        opacity: DISABLED_OPACITY
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+    })
+    v.row(key, ui.Box { w: .Fixed(120.0), h: .Fixed(36.0), style: st, align: .Center, justify: .Center }) { mut v =>
+        v.describe(ui.DISABLED, "")
+        v.text_box("label", label, .Fill, .Hug, label_st)
+    }
+}
+
+priv fn draw_welcome_page_welcome<Msg>(mut v: ui.View<Msg>, p: Palette) {
+    let tile_st = v.style(ui.Style {
+        bg: .Some(p.pill_bg)
+        radius: 32.0
+        corners: .Rounded
+    })
+    let title_st = welcome_heading_style(mut v, p)
+    let body_st = welcome_body_style(mut v, p)
+    let muted_st = welcome_muted_style(mut v, p)
+    v.col("welcome_page_welcome", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.row("bulb_tile", ui.Box {
+            w: .Fixed(64.0)
+            h: .Fixed(64.0)
+            style: tile_st
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            icon_lightbulb(mut v, "icon", 32.0, p.accent)
+        }
+        v.text_box("title", "Hi, welcome to Gear Pulse", .Fill, .Hug, title_st)
+        v.text_box("subtitle", "An app that helps you integrate AppImages into your system.", .Fill, .Hug, body_st)
+        v.text_box("hint", "Click Next to follow this tutorial.", .Fill, .Hug, muted_st)
+    }
+}
+
+priv fn draw_welcome_page_location(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let tile_st = v.style(ui.Style {
+        bg: .Some(p.pill_bg)
+        radius: 32.0
+        corners: .Rounded
+    })
+    let title_st = welcome_heading_style(mut v, p)
+    let body_st = welcome_body_style(mut v, p)
+    let muted_st = welcome_muted_style(mut v, p)
+    let location_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
+    })
+    v.col("welcome_page_location", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.row("folder_tile", ui.Box {
+            w: .Fixed(64.0)
+            h: .Fixed(64.0)
+            style: tile_st
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            icon_folder(mut v, "icon", 32.0, p.accent)
+        }
+        v.text_box("title", "Set the AppImage location", .Fill, .Hug, title_st)
+        v.text_box(
+            "body",
+            "Gear Pulse groups all your AppImages into a specific folder and keeps them organized.",
+            .Fill,
+            .Hug,
+            body_st
+        )
+        v.text_box(
+            "location_label",
+            "By default, AppImages are saved at: ${s.settings.appimages_default_folder}",
+            .Fill,
+            .Hug,
+            location_st
+        )
+        draw_primary_button(mut v, "welcome_change_location", "Change AppImage location", .OpenPreferences, p)
+        v.text_box("hint", "You can customize it later in the preferences.", .Fill, .Hug, muted_st)
+    }
+}
+
+priv fn draw_welcome_page_default<Msg>(mut v: ui.View<Msg>, p: Palette) {
+    let tile_st = v.style(ui.Style {
+        bg: .Some(p.pill_bg)
+        radius: 32.0
+        corners: .Rounded
+    })
+    let title_st = welcome_heading_style(mut v, p)
+    let body_st = welcome_body_style(mut v, p)
+    let muted_st = welcome_muted_style(mut v, p)
+    v.col("welcome_page_default", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.row("star_tile", ui.Box {
+            w: .Fixed(64.0)
+            h: .Fixed(64.0)
+            style: tile_st
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            icon_star(mut v, "icon", 32.0, p.accent)
+        }
+        v.text_box("title", "Set Gear Pulse as default", .Fill, .Hug, title_st)
+        v.text_box(
+            "body",
+            "Use the right-click menu to set Gear Pulse as the default app for \".appimage\" files.",
+            .Fill,
+            .Hug,
+            body_st
+        )
+        v.text_box("hint", "This step is optional", .Fill, .Hug, muted_st)
+    }
+}
+
+priv fn draw_welcome_page_finish(mut v: ui.View<Msg>, p: Palette) {
+    let tile_st = v.style(ui.Style {
+        bg: .Some(p.pill_bg)
+        radius: 32.0
+        corners: .Rounded
+    })
+    let title_st = welcome_heading_style(mut v, p)
+    v.col("welcome_page_finish", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        v.row("check_tile", ui.Box {
+            w: .Fixed(64.0)
+            h: .Fixed(64.0)
+            style: tile_st
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            icon_check(mut v, "icon", 32.0, p.accent)
+        }
+        v.text_box("title", "All done, let's go!", .Fill, .Hug, title_st)
+        draw_primary_button(mut v, "close_tutorial", "Close tutorial", .CloseWelcome, p)
+    }
+}
+
+priv fn draw_welcome(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let vw = v.width()
+    let content_w = std.num.min<f32>(CONTENT_MAX_WIDTH, std.f32.max(vw - 40.0, 0.0))
+    let side = std.f32.max((vw - content_w) * 0.5, 20.0)
+    let page = welcome_page_index(s)
+    let content_st = v.style(ui.Style {
+        pad: ui.Insets { left: side, top: 16.0, right: side, bottom: 16.0 }
+    })
+    v.col("welcome", ui.Box { h: .Fill, w: .Fill, style: content_st, gap: 12.0 }) { mut v =>
+        draw_welcome_dots(mut v, page, p)
+        v.col("welcome_page", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            match page {
+                0u64 => draw_welcome_page_welcome(mut v, p)
+                1u64 => draw_welcome_page_location(mut v, s, p)
+                2u64 => draw_welcome_page_default(mut v, p)
+                _ => draw_welcome_page_finish(mut v, p)
+            }
+        }
+        v.row("welcome_nav", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            if page > 0u64 {
+                draw_welcome_nav_button(mut v, "welcome_prev", "Previous", .WelcomePrev, p)
+            } else {
+                draw_welcome_nav_disabled(mut v, "welcome_prev", "Previous", p)
+            }
+            v.spacer("welcome_nav_spacer", .Fill, .Fixed { pt: 0.0 })
+            if page + 1u64 < WELCOME_PAGE_COUNT {
+                draw_welcome_nav_button(mut v, "welcome_next", "Next", .WelcomeNext, p)
+            } else {
+                draw_welcome_nav_disabled(mut v, "welcome_next", "Next", p)
+            }
+        }
     }
 }
 
@@ -3466,6 +3748,9 @@ pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     let settings_path = gearpulse.core.settings_path()
     let saved_settings = s.settings.clone()
     defer {
+        if s.screen is .Welcome && s.settings.first_run {
+            s.settings.first_run = false
+        }
         let _ = persist_settings(settings_path, saved_settings, s) ?? false
     }
     let (window_w, window_h) = window_size_points(s.settings.window_width, s.settings.window_height)

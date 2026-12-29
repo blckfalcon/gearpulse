@@ -166,6 +166,28 @@ pub fn icon_check<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) 
     v.decorative()
 }
 
+pub fn icon_star<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 1.8)
+        let pts: [ui.canvas.Pt; 10] = [
+            ui.canvas.Pt.new(size * 0.5, size * 0.08),
+            ui.canvas.Pt.new(size * 0.606, size * 0.354),
+            ui.canvas.Pt.new(size * 0.899, size * 0.37),
+            ui.canvas.Pt.new(size * 0.671, size * 0.556),
+            ui.canvas.Pt.new(size * 0.747, size * 0.84),
+            ui.canvas.Pt.new(size * 0.5, size * 0.68),
+            ui.canvas.Pt.new(size * 0.253, size * 0.84),
+            ui.canvas.Pt.new(size * 0.329, size * 0.556),
+            ui.canvas.Pt.new(size * 0.101, size * 0.37),
+            ui.canvas.Pt.new(size * 0.394, size * 0.354),
+        ]
+        for i in 0..10u64 {
+            c.line(pts[i], pts[(i + 1u64) % 10u64], st)
+        }
+    })
+    v.decorative()
+}
+
 pub fn icon_lightbulb<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
         let st = stroke(ink, 2.4)

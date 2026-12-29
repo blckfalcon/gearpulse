@@ -28,6 +28,9 @@ pub fn main() -> u8 {
         let state = app.State { settings, appimages_dir: folder }
         app.refresh_installed(mut state)
         let files = app.positional_file_args(std.os.args())
+        if app.should_show_welcome(state.settings, files.len() > 0u64) {
+            state.screen = .Welcome
+        }
         if files.len() > 0u64 {
             let _ = app.open_local_files(mut state, files, true)
         }

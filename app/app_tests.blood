@@ -494,7 +494,11 @@ test "menu routes tutorial and disabled log action stays inert" {
 
 test "shortcuts drive search, preferences, welcome, back and quit" {
     provide { std.sys.Host } {
-        let s = State { apps: sample_apps(), screen: .Preferences }
+        let s = State {
+            apps: sample_apps()
+            screen: .Preferences
+            settings: gearpulse.core.Settings { first_run: false }
+        }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
@@ -952,6 +956,22 @@ priv fn pref_group_row_id(group: str, key: str) -> ui.Id {
 
 priv fn pref_pick_folder_id() -> ui.Id {
     preferences_content_id().child("general_card").child("default_location").child("pick_folder_button")
+}
+
+priv fn welcome_nav_id(key: str) -> ui.Id {
+    ui.key("root").child("main").child("welcome").child("welcome_nav").child(key)
+}
+
+priv fn welcome_page_location_id() -> ui.Id {
+    ui.key("root").child("main").child("welcome").child("welcome_page").child("welcome_page_location")
+}
+
+priv fn welcome_change_location_id() -> ui.Id {
+    welcome_page_location_id().child("welcome_change_location")
+}
+
+priv fn welcome_close_id() -> ui.Id {
+    ui.key("root").child("main").child("welcome").child("welcome_page").child("welcome_page_finish").child("close_tutorial")
 }
 
 priv fn write_script(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -2693,6 +2713,182 @@ exit 0
             assert s.error_title == "Invalid AppImage folder"
             assert s.error_message.contains("does not exist")
             assert s.settings.appimages_default_folder == before
+        }
+    }
+}
+
+test "welcome tutorial navigates pages with bounded controls and closes to home" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-welcome")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg = std.path.join(root, "config")
+        let data = std.path.join(root, "data")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg.clone()),
+            ("XDG_DATA_HOME", data.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let settings_path = gearpulse.core.settings_path()
+            let s = State {
+                screen: .Welcome
+                settings: gearpulse.core.Settings { first_run: true }
+            }
+            let w = render(s, 700.0, 700.0)
+            let texts = painted_texts(w)
+            assert has_text(texts, "Welcome")
+            assert has_text(texts, "Hi, welcome to Gear Pulse")
+            assert has_text(texts, "Click Next to follow this tutorial.")
+            assert has_text(texts, "Previous")
+            assert has_text(texts, "Next")
+            assert w.rect_of(welcome_nav_id("welcome_prev")) is .Some(_)
+            assert w.rect_of(welcome_nav_id("welcome_next")) is .Some(_)
+            w.input_with(mut s, .Activate { id: welcome_nav_id("welcome_prev") }, draw, scene_on)
+            assert s.welcome_page == 0u64 && s.screen is .Welcome
+
+            w.input_with(mut s, .Activate { id: welcome_nav_id("welcome_next") }, draw, scene_on)
+            assert s.welcome_page == 1u64
+            let w2 = render(s, 700.0, 700.0)
+            let texts2 = painted_texts(w2)
+            assert has_text(texts2, "Set the AppImage location")
+            assert has_text(texts2, "~/AppImages")
+            assert has_text(texts2, "Change AppImage location")
+            assert has_text(texts2, "You can customize it later in the preferences.")
+            assert w2.rect_of(welcome_change_location_id()) is .Some(_)
+            assert s.settings.first_run
+
+            w2.input_with(mut s, .Activate { id: welcome_nav_id("welcome_next") }, draw, scene_on)
+            assert s.welcome_page == 2u64
+            let w3 = render(s, 700.0, 700.0)
+            let texts3 = painted_texts(w3)
+            assert has_text(texts3, "Set Gear Pulse as default")
+            assert has_text(texts3, "right-click menu")
+            assert has_text(texts3, "This step is optional")
+            assert !has_text(texts3, "Open demo folder")
+
+            w3.input_with(mut s, .Activate { id: welcome_nav_id("welcome_next") }, draw, scene_on)
+            assert s.welcome_page == 3u64
+            let w4 = render(s, 700.0, 700.0)
+            let texts4 = painted_texts(w4)
+            assert has_text(texts4, "All done, let's go!")
+            assert has_text(texts4, "Close tutorial")
+            assert w4.rect_of(welcome_close_id()) is .Some(_)
+            w4.input_with(mut s, .Activate { id: welcome_nav_id("welcome_next") }, draw, scene_on)
+            assert s.welcome_page == 3u64 && s.screen is .Welcome
+            w4.input_with(mut s, .Activate { id: welcome_nav_id("welcome_prev") }, draw, scene_on)
+            assert s.welcome_page == 2u64
+
+            let w5 = render(s, 700.0, 700.0)
+            w5.input_with(mut s, .Activate { id: welcome_nav_id("welcome_next") }, draw, scene_on)
+            assert s.welcome_page == 3u64
+            let w6 = render(s, 700.0, 700.0)
+            w6.input_with(mut s, .Activate { id: welcome_close_id() }, draw, scene_on)
+            assert s.screen is .Installed
+            assert !s.settings.first_run
+            assert !gearpulse.core.load_settings(settings_path).first_run
+
+            let cool = State {
+                screen: .Welcome
+                settings: gearpulse.core.Settings { first_run: false }
+            }
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut cool, .WelcomePrev, mut cmds)
+            assert cool.welcome_page == 0u64
+            cool.welcome_page = 3u64
+            on(mut cool, .WelcomeNext, mut cmds)
+            assert cool.welcome_page == 3u64
+        }
+    }
+}
+
+test "welcome location button links to preferences and back keeps the tutorial page" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-welcome-pref")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg = std.path.join(root, "config")
+        let data = std.path.join(root, "data")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg.clone()),
+            ("XDG_DATA_HOME", data.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let s = State {
+                screen: .Welcome
+                welcome_page: 1u64
+                settings: gearpulse.core.Settings {
+                    first_run: true
+                    appimages_default_folder: "/tmp/CustomApps"
+                }
+            }
+            let w = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(w), "/tmp/CustomApps")
+            w.input_with(mut s, .Activate { id: welcome_change_location_id() }, draw, scene_on)
+            assert s.screen is .Preferences
+            assert s.welcome_page == 1u64
+            assert s.settings.first_run
+            assert s.history.len() == 1u64 && s.history[0u64] is .Welcome
+            let w2 = render(s, 700.0, 700.0)
+            w2.input_with(mut s, .Activate { id: back_button_id() }, draw, scene_on)
+            assert s.screen is .Welcome
+            assert s.welcome_page == 1u64
+            assert has_text(painted_texts(render(s, 700.0, 700.0)), "/tmp/CustomApps")
+            assert s.settings.first_run
+        }
+    }
+}
+
+test "first-run trigger opens the tutorial and marks it done only on exit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-first-run")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg = std.path.join(root, "config")
+        let data = std.path.join(root, "data")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg.clone()),
+            ("XDG_DATA_HOME", data.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let settings_path = gearpulse.core.settings_path()
+            assert should_show_welcome(gearpulse.core.Settings {}, false)
+            assert !should_show_welcome(gearpulse.core.Settings { first_run: false }, false)
+            assert !should_show_welcome(gearpulse.core.Settings {}, true)
+
+            let s = State {
+                screen: .Welcome
+                settings: gearpulse.core.Settings { first_run: true }
+            }
+            let w = render(s, 700.0, 700.0)
+            w.input_with(mut s, .Activate { id: back_button_id() }, draw, scene_on)
+            assert s.screen is .Installed
+            assert !s.settings.first_run
+            assert !gearpulse.core.load_settings(settings_path).first_run
+
+            gearpulse.core.save_settings(settings_path, gearpulse.core.Settings { first_run: true })?
+            let idle = State {
+                screen: .Installed
+                settings: gearpulse.core.Settings { first_run: true }
+            }
+            let w2 = render(idle, 700.0, 700.0)
+            let ctrl = ui.Mods { ctrl: true }
+            send_key(mut w2, mut idle, .Char { ch: 'q' }, ctrl)
+            assert w2.quit
+            assert idle.settings.first_run
+            assert gearpulse.core.load_settings(settings_path).first_run
+
+            let quitting = State {
+                screen: .Welcome
+                settings: gearpulse.core.Settings { first_run: true }
+            }
+            let w3 = render(quitting, 700.0, 700.0)
+            send_key(mut w3, mut quitting, .Char { ch: 'q' }, ctrl)
+            assert w3.quit
+            assert !quitting.settings.first_run
+            assert !gearpulse.core.load_settings(settings_path).first_run
         }
     }
 }
