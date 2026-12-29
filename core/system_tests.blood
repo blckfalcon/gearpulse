@@ -186,6 +186,114 @@ exit 0
     }
 }
 
+test "folder picker tries zenity then kdialog and reports cancel and errors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-picker")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let picked = std.path.join(root, "Apps")
+        std.sys.Fs.make_dir_all(picked)?
+        let missing = std.path.join(root, "no-picker")
+        let log_path = std.path.join(root, "picker.log")
+        let zenity = std.path.join(root, "stub-zenity")
+        let picker_template = r#"#!/bin/sh
+echo 'picker' >> '__LOG__'
+for a in "$@"; do
+  echo "arg=$a" >> '__LOG__'
+done
+printf '%s\n' '__PATH__'
+"#
+        st_write_exec(zenity, picker_template.replace("__LOG__", log_path).replace("__PATH__", picked))?
+        let result = pick_folder_with(FolderPickerTools { zenity: zenity.clone(), kdialog: missing.clone() })
+        let ok = match result {
+            .Picked { path } => path == picked
+            _ => false
+        }
+        assert ok
+        let lines = std.sys.Fs.read_text(log_path)?.lines()
+        assert lines.len() == 3u64
+        assert lines[0] == "picker"
+        assert lines[1] == "arg=--file-selection"
+        assert lines[2] == "arg=--directory"
+
+        let cancel_log = std.path.join(root, "cancel.log")
+        let cancel_template = r#"#!/bin/sh
+echo 'cancel' >> '__LOG__'
+exit 1
+"#
+        let cancel = std.path.join(root, "stub-cancel")
+        st_write_exec(cancel, cancel_template.replace("__LOG__", cancel_log))?;
+        let cancelled = pick_folder_with(FolderPickerTools { zenity: cancel.clone(), kdialog: missing.clone() })
+        assert cancelled is .Cancelled
+        assert std.sys.Fs.read_text(cancel_log)?.lines().len() == 1u64
+
+        let empty = std.path.join(root, "stub-empty")
+        st_write_exec(empty, "#!/bin/sh\nexit 0\n")?;
+        let empty_result = pick_folder_with(FolderPickerTools { zenity: empty, kdialog: missing.clone() })
+        assert empty_result is .Cancelled
+
+        let broken = std.path.join(root, "stub-broken")
+        st_write_exec(broken, "#!/bin/sh\necho 'cannot open display' >&2\nexit 1\n")?;
+        let broken_result = pick_folder_with(FolderPickerTools { zenity: broken, kdialog: missing.clone() })
+        let broken_ok = match broken_result {
+            .Failed { message } => message.contains("cannot open display")
+            _ => false
+        }
+        assert broken_ok
+
+        let kdialog_log = std.path.join(root, "kdialog.log")
+        let kdialog = std.path.join(root, "stub-kdialog")
+        st_write_exec(kdialog, picker_template.replace("__LOG__", kdialog_log).replace("__PATH__", picked))?;
+        let fallback = pick_folder_with(FolderPickerTools { zenity: missing.clone(), kdialog: kdialog.clone() })
+        let fallback_ok = match fallback {
+            .Picked { path } => path == picked
+            _ => false
+        }
+        assert fallback_ok
+        let kdialog_lines = std.sys.Fs.read_text(kdialog_log)?.lines()
+        assert kdialog_lines.len() == 2u64
+        assert kdialog_lines[1] == "arg=--getexistingdirectory"
+
+        let none = pick_folder_with(FolderPickerTools { zenity: missing.clone(), kdialog: missing.clone() })
+        let none_ok = match none {
+            .Failed { message } => message.contains("No folder picker is available")
+            _ => false
+        }
+        assert none_ok
+    }
+}
+
+test "validate_folder accepts writable directories and rejects bad paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-folder-validate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let folder = std.path.join(root, "Apps")
+        std.sys.Fs.make_dir_all(folder)?
+        let resolved = validate_folder(folder)?
+        let expected = std.sys.Fs.resolve(folder)?
+        assert resolved == expected
+        assert std.sys.Fs.list(folder)?.is_empty()
+
+        let missing_message = validate_folder(std.path.join(root, "missing")) catch { FolderError { message } => message }
+        assert missing_message.contains("does not exist")
+
+        let file = std.path.join(root, "not-folder")
+        std.sys.write_text(file, "x")?
+        let file_message = validate_folder(file) catch { FolderError { message } => message }
+        assert file_message.contains("not a folder")
+
+        let empty_message = validate_folder("   ") catch { FolderError { message } => message }
+        assert empty_message.contains("empty")
+
+        let env = std.sys.EnvMap.from([("HOME", root.clone())]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let via_tilde = validate_folder("~/Apps")?
+            assert via_tilde == expected
+        }
+    }
+}
+
 test "help and version responses need no filesystem side effects" {
     let help_args: Vec<str> = ["gearpulse", "--help"]
     let help = gearpulse.early_response(help_args)

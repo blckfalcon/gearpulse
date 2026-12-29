@@ -100,6 +100,102 @@ pub fn open_url_with(raw_url: str, opener: str) -> () needs { std.sys.Process } 
     }
 }
 
+@derive(Eq, Show)
+pub struct FolderPickerTools {
+    pub zenity: str = "zenity"
+    pub kdialog: str = "kdialog"
+}
+
+@derive(Eq, Show)
+pub enum FolderPick {
+    Picked { path: str }
+    Cancelled
+    Failed { message: str }
+}
+
+@derive(Eq, Show)
+pub struct FolderError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+priv enum PickerAttempt {
+    Picked { path: str }
+    Cancelled
+    Unavailable
+    Failed { message: str }
+}
+
+priv fn run_folder_picker(program: str, zenity: bool) -> PickerAttempt needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    if zenity {
+        std.sys.arg(mut cmd, "--file-selection")
+        std.sys.arg(mut cmd, "--directory")
+    } else {
+        std.sys.arg(mut cmd, "--getexistingdirectory")
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Unavailable }
+            return .Failed { message: "Cannot launch folder picker: ${std.sys.IoKind.message(kind)}" }
+        }
+        std.sys.Nonzero { output } => {
+            let detail = output.stderr.trim()
+            if detail.is_empty() { return .Cancelled }
+            return .Failed { message: "Folder picker failed: ${detail}" }
+        }
+    }
+    let path = out.stdout.trim()
+    if path.is_empty() { return .Cancelled }
+    .Picked { path: path.clone() }
+}
+
+pub fn pick_folder() -> FolderPick needs { std.sys.Process } {
+    pick_folder_with(FolderPickerTools {})
+}
+
+pub fn pick_folder_with(tools: FolderPickerTools) -> FolderPick needs { std.sys.Process } {
+    match run_folder_picker(tools.zenity, true) {
+        .Picked { path } => .Picked { path }
+        .Cancelled => .Cancelled
+        .Failed { message } => .Failed { message }
+        .Unavailable => match run_folder_picker(tools.kdialog, false) {
+            .Picked { path } => .Picked { path }
+            .Cancelled => .Cancelled
+            .Failed { message } => .Failed { message }
+            .Unavailable => .Failed { message: "No folder picker is available. Install zenity or kdialog." }
+        }
+    }
+}
+
+pub fn validate_folder(raw_path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { FolderError } {
+    let trimmed = raw_path.trim()
+    if trimmed.is_empty() { fail FolderError { message: "The folder path cannot be empty." } }
+    let path = expand_tilde(trimmed)
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { kind, .. } => fail FolderError { message: "Cannot access folder ${path}: ${std.sys.IoKind.message(kind)}" }
+    }
+    if !exists { fail FolderError { message: "The folder does not exist: ${path}" } }
+    let resolved = std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { kind, .. } => fail FolderError { message: "Cannot access folder ${path}: ${std.sys.IoKind.message(kind)}" }
+    }
+    let stat = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { kind, .. } => fail FolderError { message: "Cannot access folder ${path}: ${std.sys.IoKind.message(kind)}" }
+    }
+    if stat.kind != .Dir {
+        fail FolderError { message: "The selected path is not a folder: ${path}" }
+    }
+    let base = std.path.join(resolved, ".gearpulse-write-probe")
+    let seed = std.sys.Fs.temp_seed(base)
+    let probe = "${base}-${seed.0}-${seed.1}"
+    let fd = std.sys.Fs.open(probe, .CreateNew) catch {
+        std.sys.IoError { kind, .. } => fail FolderError { message: "The folder is not writable: ${path} (${std.sys.IoKind.message(kind)})" }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.remove(probe) ?? ()
+    resolved
+}
+
 pub fn trash_path(path: str, gio_tool: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let exists = std.sys.Fs.exists(path)?
     if !exists { return }

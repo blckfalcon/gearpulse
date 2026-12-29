@@ -938,6 +938,22 @@ priv fn error_modal_close_id() -> ui.Id {
     ui.key("root").child("error_layer").child("error_center").child("error_panel").child("close_error")
 }
 
+priv fn preferences_content_id() -> ui.Id {
+    ui.key("root").child("main").child("preferences").child("preferences_scroll").child("preferences_content")
+}
+
+priv fn pref_general_row_id(key: str) -> ui.Id {
+    preferences_content_id().child("general_card").child(key)
+}
+
+priv fn pref_group_row_id(group: str, key: str) -> ui.Id {
+    preferences_content_id().child(group).child("card").child(key)
+}
+
+priv fn pref_pick_folder_id() -> ui.Id {
+    preferences_content_id().child("general_card").child("default_location").child("pick_folder_button")
+}
+
 priv fn write_script(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
     defer std.sys.Fs.close_quiet(fd)
@@ -2454,6 +2470,229 @@ test "multi-install checkbox-gated confirmation installs outstanding apps and re
                 if marker == 2u8 || marker == 3u8 { installed_markers += 1u64 }
             }
             assert installed_markers == 2u64
+        }
+    }
+}
+
+test "preferences screen renders groups, controls and narrow layout" {
+    provide { std.sys.Host } {
+        let s = State { screen: .Preferences }
+        let w = render(s, 700.0, 700.0)
+        let texts = painted_texts(w)
+        assert has_text(texts, "Preferences")
+        assert has_text(texts, "AppImage default location")
+        assert has_text(texts, "~/AppImages")
+        assert has_text(texts, "Show integrated AppImages outside the default folder")
+        assert has_text(texts, "List AppImages that have been integrated into the system menu")
+        assert has_text(texts, "Preview new apps in a minimal UI")
+        assert has_text(texts, "Use safe mechanisms to load metadata")
+        assert has_text(texts, "Disable only if you trust your sources")
+        assert has_text(texts, "File management")
+        assert has_text(texts, "Move AppImages into the destination folder")
+        assert has_text(texts, "Reduce disk usage")
+        assert has_text(texts, "Clone AppImages into the destination folder")
+        assert has_text(texts, "Keep the original file and create a copy in the destination folder")
+        assert has_text(texts, "Naming conventions")
+        assert has_text(texts, "Use executable name for integrated terminal apps")
+        assert has_text(texts, "Debugging")
+        assert has_text(texts, "Enable debug logs")
+        assert has_text(texts, "Requires a restart.")
+        assert w.rect_of(pref_pick_folder_id()) is .Some(_)
+        assert w.rect_of(pref_general_row_id("default_location")) is .Some(_)
+        assert w.rect_of(pref_general_row_id("show_outside_row")) is .Some(_)
+        assert w.rect_of(pref_general_row_id("preview_minimal_row")) is .Some(_)
+        assert w.rect_of(pref_general_row_id("safe_extract_row")) is .Some(_)
+        assert w.rect_of(pref_group_row_id("file_management", "move_row")) is .Some(_)
+        assert w.rect_of(pref_group_row_id("file_management", "clone_row")) is .Some(_)
+        assert w.rect_of(pref_group_row_id("naming_conventions", "exec_as_name_row")) is .Some(_)
+        assert w.rect_of(pref_group_row_id("debugging", "debug_logs_row")) is .Some(_)
+
+        let w2 = render(s, 420.0, 700.0)
+        let .Some(pick_rect) = w2.rect_of(pref_pick_folder_id()) else { assert false; return }
+        assert pick_rect.x >= 0.0 && pick_rect.x + pick_rect.w <= 420.01
+        let .Some(clone_rect) = w2.rect_of(pref_group_row_id("file_management", "clone_row")) else { assert false; return }
+        assert clone_rect.x >= 0.0 && clone_rect.x + clone_rect.w <= 420.01
+    }
+}
+
+test "preference toggles save live to settings json" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-pref-save")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg = std.path.join(root, "config")
+        let data = std.path.join(root, "data")
+        let appimages = std.path.join(root, "AppImages")
+        std.sys.Fs.make_dir_all(std.path.join(data, "applications"))?
+        std.sys.Fs.make_dir_all(appimages)?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg.clone()),
+            ("XDG_DATA_HOME", data.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let settings_path = gearpulse.core.settings_path()
+            let s = State { screen: .Preferences }
+            let w = render(s, 700.0, 1400.0)
+            w.input_with(mut s, .Activate { id: pref_general_row_id("show_outside_row") }, draw, scene_on)
+            assert !s.settings.manage_files_outside_default_folder
+            assert !gearpulse.core.load_settings(settings_path).manage_files_outside_default_folder
+
+            let w2 = render(s, 700.0, 1400.0)
+            w2.input_with(mut s, .Activate { id: pref_general_row_id("preview_minimal_row") }, draw, scene_on)
+            assert !s.settings.preview_minimal_ui
+            assert !gearpulse.core.load_settings(settings_path).preview_minimal_ui
+
+            let w3 = render(s, 700.0, 1400.0)
+            w3.input_with(mut s, .Activate { id: pref_general_row_id("safe_extract_row") }, draw, scene_on)
+            assert !s.settings.block_unsafe_extractor
+            assert !gearpulse.core.load_settings(settings_path).block_unsafe_extractor
+
+            let w4 = render(s, 700.0, 1400.0)
+            w4.input_with(mut s, .Activate { id: pref_group_row_id("file_management", "clone_row") }, draw, scene_on)
+            assert !s.settings.move_appimage_on_integration
+            assert !gearpulse.core.load_settings(settings_path).move_appimage_on_integration
+
+            let w5 = render(s, 700.0, 1400.0)
+            w5.input_with(mut s, .Activate { id: pref_group_row_id("file_management", "move_row") }, draw, scene_on)
+            assert s.settings.move_appimage_on_integration
+            assert gearpulse.core.load_settings(settings_path).move_appimage_on_integration
+
+            let w6 = render(s, 700.0, 1400.0)
+            w6.input_with(mut s, .Activate { id: pref_group_row_id("naming_conventions", "exec_as_name_row") }, draw, scene_on)
+            assert s.settings.exec_as_name_for_terminal_apps
+            assert gearpulse.core.load_settings(settings_path).exec_as_name_for_terminal_apps
+
+            let w7 = render(s, 700.0, 1400.0)
+            w7.input_with(mut s, .Activate { id: pref_group_row_id("debugging", "debug_logs_row") }, draw, scene_on)
+            assert s.settings.debug_logs
+            let loaded = gearpulse.core.load_settings(settings_path)
+            assert loaded.debug_logs
+            assert !loaded.manage_files_outside_default_folder
+            assert !loaded.preview_minimal_ui
+            assert !loaded.block_unsafe_extractor
+            assert loaded.move_appimage_on_integration
+            assert loaded.exec_as_name_for_terminal_apps
+            assert s.modal is .None
+        }
+    }
+}
+
+test "preference save failure reverts the setting and shows an error dialog" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-pref-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg = std.path.join(root, "config")
+        std.sys.Fs.make_dir_all(cfg)?
+        std.sys.write_text(std.path.join(cfg, "gearpulse"), "file blocking config dir")?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg.clone()),
+            ("XDG_DATA_HOME", std.path.join(root, "data")),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let s = State { screen: .Preferences }
+            let w = render(s, 700.0, 700.0)
+            w.input_with(mut s, .Activate { id: pref_general_row_id("show_outside_row") }, draw, scene_on)
+            assert s.settings.manage_files_outside_default_folder
+            assert s.modal is .Some(.Error)
+            assert s.error_title == "Cannot save settings"
+            assert s.error_message.contains("Cannot write")
+            let w2 = render(s, 700.0, 700.0)
+            let texts = painted_texts(w2)
+            assert has_text(texts, "Cannot save settings")
+            assert has_text(texts, "Close")
+        }
+    }
+}
+
+test "preferences folder picker updates settings refreshes and handles cancel and errors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-pref-folder")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg = std.path.join(root, "config")
+        let data = std.path.join(root, "data")
+        let folder = std.path.join(root, "PickedApps")
+        let missing_folder = std.path.join(root, "MissingApps")
+        std.sys.Fs.make_dir_all(std.path.join(data, "applications"))?
+        std.sys.Fs.make_dir_all(folder)?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg.clone()),
+            ("XDG_DATA_HOME", data.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let settings_path = gearpulse.core.settings_path()
+            let missing_tool = std.path.join(root, "no-kdialog")
+            let ok_template = r#"#!/bin/sh
+printf '%s\n' '__PATH__'
+exit 0
+"#
+            let ok_tool = std.path.join(root, "pick-ok")
+            write_script(ok_tool, ok_template.replace("__PATH__", folder))?
+            let cancel_tool = std.path.join(root, "pick-cancel")
+            write_script(cancel_tool, "#!/bin/sh\nexit 1\n")?
+            let fail_tool = std.path.join(root, "pick-fail")
+            write_script(fail_tool, "#!/bin/sh\necho 'portal unavailable' >&2\nexit 1\n")?
+            let invalid_tool = std.path.join(root, "pick-invalid")
+            write_script(invalid_tool, ok_template.replace("__PATH__", missing_folder))?
+
+            let s = State {
+                screen: .Preferences
+                folder_picker: gearpulse.core.FolderPickerTools {
+                    zenity: ok_tool.clone()
+                    kdialog: missing_tool.clone()
+                }
+            }
+            let w = render(s, 700.0, 700.0)
+            w.input_with(mut s, .Activate { id: pref_pick_folder_id() }, draw, scene_on)
+            let expected = std.sys.Fs.resolve(folder)?
+            assert s.modal is .None
+            assert s.settings.appimages_default_folder == expected
+            assert s.appimages_dir == expected
+            assert gearpulse.core.load_settings(settings_path).appimages_default_folder == expected
+            assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "AppImage folder updated"
+            let w_updated = render(s, 700.0, 700.0)
+            let updated_texts = painted_texts(w_updated)
+            assert has_text(updated_texts, ".gearpulse-pref-folder")
+            assert !has_text(updated_texts, "~/AppImages")
+
+            s.folder_picker = gearpulse.core.FolderPickerTools {
+                zenity: cancel_tool.clone()
+                kdialog: missing_tool.clone()
+            }
+            let before = s.settings.appimages_default_folder.clone()
+            let w2 = render(s, 700.0, 700.0)
+            w2.input_with(mut s, .Activate { id: pref_pick_folder_id() }, draw, scene_on)
+            assert s.modal is .None
+            assert s.settings.appimages_default_folder == before
+
+            s.folder_picker = gearpulse.core.FolderPickerTools {
+                zenity: fail_tool.clone()
+                kdialog: missing_tool.clone()
+            }
+            let w3 = render(s, 700.0, 700.0)
+            w3.input_with(mut s, .Activate { id: pref_pick_folder_id() }, draw, scene_on)
+            assert s.modal is .Some(.Error)
+            assert s.error_title == "Cannot choose folder"
+            assert s.error_message.contains("portal unavailable")
+            assert s.settings.appimages_default_folder == before
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .CloseModal, mut cmds)
+            assert s.modal is .None
+
+            s.folder_picker = gearpulse.core.FolderPickerTools {
+                zenity: invalid_tool.clone()
+                kdialog: missing_tool.clone()
+            }
+            let w4 = render(s, 700.0, 700.0)
+            w4.input_with(mut s, .Activate { id: pref_pick_folder_id() }, draw, scene_on)
+            assert s.modal is .Some(.Error)
+            assert s.error_title == "Invalid AppImage folder"
+            assert s.error_message.contains("does not exist")
+            assert s.settings.appimages_default_folder == before
         }
     }
 }

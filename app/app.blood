@@ -108,6 +108,14 @@ pub enum Msg {
     ToggleMultiInstallVerified
     ConfirmMoveAll
     InstallNextMultiInstall
+    PickAppImagesFolder
+    ToggleManageOutsideFolder
+    TogglePreviewMinimalUi
+    ToggleBlockUnsafeExtractor
+    SelectMoveAppImage
+    SelectCloneAppImage
+    ToggleExecAsName
+    ToggleDebugLogs
     Back
     Quit
     ClearNotice { id: u64 }
@@ -153,6 +161,7 @@ pub struct State {
     pub minimal_ui: bool = false
     pub pending_local_files: Vec<str> = []
     pub multi: MultiInstallState = MultiInstallState {}
+    pub folder_picker: gearpulse.core.FolderPickerTools = gearpulse.core.FolderPickerTools {}
 }
 
 priv fn search_field_id() -> ui.Id {
@@ -691,6 +700,14 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .InstallNextMultiInstall => install_next_multi(mut s, mut cmds)
         .ToggleMultiInstallVerified => {}
         .ConfirmMoveAll => {}
+        .PickAppImagesFolder => pick_app_images_folder(mut s, mut cmds)
+        .ToggleManageOutsideFolder => toggle_bool_setting(mut s, .ManageOutsideFolder)
+        .TogglePreviewMinimalUi => toggle_bool_setting(mut s, .PreviewMinimalUi)
+        .ToggleBlockUnsafeExtractor => toggle_bool_setting(mut s, .BlockUnsafeExtractor)
+        .SelectMoveAppImage => set_move_appimage(mut s, true)
+        .SelectCloneAppImage => set_move_appimage(mut s, false)
+        .ToggleExecAsName => toggle_bool_setting(mut s, .ExecAsName)
+        .ToggleDebugLogs => toggle_bool_setting(mut s, .DebugLogs)
         .Back => {
             s.menu_open = false
             go_back(mut s)
@@ -709,6 +726,67 @@ priv fn show_error(mut s: State, title: str, message: str) {
     s.error_title = title.clone()
     s.error_message = message.clone()
     s.modal = .Some(.Error)
+}
+
+@derive(Copy, Eq, Show)
+priv enum BoolSetting {
+    ManageOutsideFolder
+    PreviewMinimalUi
+    BlockUnsafeExtractor
+    ExecAsName
+    DebugLogs
+}
+
+priv fn save_settings_live(mut s: State, previous: gearpulse.core.Settings) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = gearpulse.core.settings_path()
+    gearpulse.core.save_settings(path, s.settings) catch {
+        std.sys.IoError { kind, .. } => {
+            s.settings = previous.clone()
+            show_error(mut s, "Cannot save settings", "Cannot write ${path}: ${std.sys.IoKind.message(kind)}")
+            return false
+        }
+    }
+    true
+}
+
+priv fn toggle_bool_setting(mut s: State, which: BoolSetting) needs { std.sys.Fs, std.sys.Env } {
+    let previous = s.settings.clone()
+    match which {
+        .ManageOutsideFolder => s.settings.manage_files_outside_default_folder = !s.settings.manage_files_outside_default_folder
+        .PreviewMinimalUi => s.settings.preview_minimal_ui = !s.settings.preview_minimal_ui
+        .BlockUnsafeExtractor => s.settings.block_unsafe_extractor = !s.settings.block_unsafe_extractor
+        .ExecAsName => s.settings.exec_as_name_for_terminal_apps = !s.settings.exec_as_name_for_terminal_apps
+        .DebugLogs => s.settings.debug_logs = !s.settings.debug_logs
+    }
+    if !save_settings_live(mut s, previous) { return }
+    if which is .ManageOutsideFolder { refresh_installed(mut s) }
+}
+
+priv fn set_move_appimage(mut s: State, move_appimage: bool) needs { std.sys.Fs, std.sys.Env } {
+    if s.settings.move_appimage_on_integration == move_appimage { return }
+    let previous = s.settings.clone()
+    s.settings.move_appimage_on_integration = move_appimage
+    let _ = save_settings_live(mut s, previous)
+}
+
+priv fn pick_app_images_folder(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match gearpulse.core.pick_folder_with(s.folder_picker) {
+        .Cancelled => {}
+        .Failed { message } => show_error(mut s, "Cannot choose folder", message),
+        .Picked { path } => {
+            let validated = gearpulse.core.validate_folder(path) catch {
+                gearpulse.core.FolderError { message } => {
+                    show_error(mut s, "Invalid AppImage folder", message)
+                    return
+                }
+            }
+            let previous = s.settings.clone()
+            s.settings.appimages_default_folder = validated.clone()
+            if !save_settings_live(mut s, previous) { return }
+            refresh_installed(mut s)
+            notify(mut s, mut cmds, "AppImage folder updated")
+        }
+    }
 }
 
 priv fn preview_ready(s: State) -> bool {
@@ -1338,7 +1416,7 @@ priv fn draw_main(mut v: ui.View<Msg>, s: State, p: Palette) {
             .Details => draw_details(mut v, s, p)
             .MultiInstall => draw_multi_install(mut v, s, p)
             .MultiUpdate => draw_shell_page(mut v, "multi_update")
-            .Preferences => draw_shell_page(mut v, "preferences")
+            .Preferences => draw_preferences(mut v, s, p)
             .Welcome => draw_shell_page(mut v, "welcome")
         }
     }
@@ -1463,6 +1541,279 @@ priv fn draw_installed(mut v: ui.View<Msg>, s: State, p: Palette) {
         } else {
             v.scroll("apps_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 draw_apps_card(mut v, s, p, content_w)
+            }
+        }
+    }
+}
+
+priv fn draw_pref_switch_control(mut v: ui.View<Msg>, checked: bool, p: Palette) {
+    let track_st = v.style(ui.Style {
+        bg: .Some(if checked { p.accent } else { p.pill_bg })
+        border_w: if checked { 0.0 } else { 1.0 }
+        border: if checked { .None } else { .Some(p.button_border) }
+        radius: 11.0
+        corners: .Capsule
+    })
+    let knob_row_st = v.style(ui.Style { pad: ui.Insets.all(3.0) })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(if checked { p.accent_text } else { p.muted })
+        radius: 9.0
+        corners: .Capsule
+    })
+    v.stack("switch_track", ui.Box { w: .Fixed(42.0), h: .Fixed(24.0), style: track_st }) { mut v =>
+        v.row("switch_knob_row", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: if checked { .End } else { .Start }
+            style: knob_row_st
+        }) { mut v =>
+            v.rect("switch_thumb", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: thumb_st })
+        }
+    }
+}
+
+priv fn draw_pref_radio_control(mut v: ui.View<Msg>, selected: bool, p: Palette) {
+    let outer_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        border_w: 2.0
+        border: .Some(if selected { p.accent } else { p.faint })
+        radius: 10.0
+        corners: .Capsule
+    })
+    let dot_st = v.style(ui.Style {
+        bg: .Some(p.accent)
+        radius: 5.0
+        corners: .Capsule
+    })
+    v.row("radio_outer", ui.Box {
+        w: .Fixed(20.0)
+        h: .Fixed(20.0)
+        style: outer_st
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        if selected {
+            v.rect("radio_dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot_st })
+        }
+    }
+}
+
+priv fn draw_pref_switch_row(mut v: ui.View<Msg>, key: str, title: str, subtitle: str, checked: bool, move msg: Msg, p: Palette) {
+    let row_id = v.scope_id().child(key)
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        hover_bg: .Some(p.row_hover)
+        pressed_bg: .Some(p.row_pressed)
+        pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0 }
+        focus_for: row_id
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    })
+    let subtitle_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, style: row_st, align: .Center, gap: 16.0 }) { mut v =>
+        v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("title", title, .Fill, .Hug, title_st)
+            if !subtitle.is_empty() {
+                v.text_box("subtitle", subtitle, .Fill, .Hug, subtitle_st)
+            }
+        }
+        draw_pref_switch_control(mut v, checked, p)
+    }
+    v.on_click(move msg)
+    v.describe_switch(checked)
+    v.describe_click_label(title)
+}
+
+priv fn draw_pref_radio_row(mut v: ui.View<Msg>, key: str, title: str, subtitle: str, selected: bool, move msg: Msg, p: Palette) {
+    let row_id = v.scope_id().child(key)
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        hover_bg: .Some(p.row_hover)
+        pressed_bg: .Some(p.row_pressed)
+        pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0 }
+        focus_for: row_id
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    })
+    let subtitle_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, style: row_st, align: .Center, gap: 14.0 }) { mut v =>
+        draw_pref_radio_control(mut v, selected, p)
+        v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("title", title, .Fill, .Hug, title_st)
+            if !subtitle.is_empty() {
+                v.text_box("subtitle", subtitle, .Fill, .Hug, subtitle_st)
+            }
+        }
+    }
+    v.on_click(move msg)
+    v.describe_radio(selected)
+    v.describe_click_label(title)
+}
+
+priv fn draw_pref_folder_row(mut v: ui.View<Msg>, s: State, content_w: f32, p: Palette) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        pad: ui.Insets { left: 16.0, top: 12.0, right: 12.0, bottom: 12.0 }
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    })
+    let subtitle_font = ui.Font.sized(12.5, ui.FACE_REGULAR)
+    let subtitle_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: subtitle_font
+    })
+    let button_id = v.scope_id().child("default_location").child("pick_folder_button")
+    let button_st = v.style(ui.Style {
+        bg: .Some(p.button_bg)
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
+        border_w: 1.0
+        border: .Some(p.button_border)
+        radius: 8.0
+        pad: ui.Insets.zero()
+        focus_for: button_id
+    })
+    let max_text_w = std.f32.max(content_w - 16.0 - 12.0 - 36.0 - 12.0, 0.0)
+    let shown = ellipsize_text(mut v, s.settings.appimages_default_folder, max_text_w, subtitle_font)
+    v.row("default_location", ui.Box { w: .Fill, h: .Hug, style: row_st, align: .Center, gap: 12.0 }) { mut v =>
+        v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("title", "AppImage default location", .Fill, .Hug, title_st)
+            v.text("subtitle", shown, subtitle_st)
+        }
+        v.row("pick_folder_button", ui.Box {
+            w: .Fixed(36.0)
+            h: .Fixed(36.0)
+            style: button_st
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            icon_folder(mut v, "icon", 18.0, p.text)
+        }
+        v.on_click(.PickAppImagesFolder)
+        v.describe_click_label("Select AppImage default location folder")
+    }
+}
+
+priv fn draw_preferences(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let vw = v.width()
+    let content_w = std.num.min<f32>(CONTENT_MAX_WIDTH, std.f32.max(vw - 40.0, 0.0))
+    let side = std.f32.max((vw - content_w) * 0.5, 20.0)
+    let content_st = v.style(ui.Style {
+        pad: ui.Insets { left: side, top: 18.0, right: side, bottom: 24.0 }
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        border_w: 1.0
+        border: .Some(p.card_border)
+        radius: 12.0
+        clip_children: true
+    })
+    let divider_st = v.style(ui.Style { bg: .Some(p.divider) })
+    let heading_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(15.0, ui.FACE_BOLD)
+    })
+    v.col("preferences", ui.Box { h: .Fill, w: .Fill, style: content_st }) { mut v =>
+        v.scroll("preferences_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("preferences_content", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
+                v.col("general_card", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+                    draw_pref_folder_row(mut v, s, content_w, p)
+                    v.rect("general_divider_1", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+                    draw_pref_switch_row(
+                        mut v,
+                        "show_outside_row",
+                        "Show integrated AppImages outside the default folder",
+                        "List AppImages that have been integrated into the system menu but are located outside the default folder",
+                        s.settings.manage_files_outside_default_folder,
+                        .ToggleManageOutsideFolder,
+                        p
+                    )
+                    v.rect("general_divider_2", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+                    draw_pref_switch_row(
+                        mut v,
+                        "preview_minimal_row",
+                        "Preview new apps in a minimal UI",
+                        "",
+                        s.settings.preview_minimal_ui,
+                        .TogglePreviewMinimalUi,
+                        p
+                    )
+                    v.rect("general_divider_3", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+                    draw_pref_switch_row(
+                        mut v,
+                        "safe_extract_row",
+                        "Use safe mechanisms to load metadata",
+                        "If enabled, the app will try to load an AppImage without using the built-in appimage-extract command. Disable only if you trust your sources: malicious apps could execute code when loading the metadata.",
+                        s.settings.block_unsafe_extractor,
+                        .ToggleBlockUnsafeExtractor,
+                        p
+                    )
+                }
+                v.col("file_management", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.text("heading", "File management", heading_st)
+                    v.col("card", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+                        draw_pref_radio_row(
+                            mut v,
+                            "move_row",
+                            "Move AppImages into the destination folder",
+                            "Reduce disk usage",
+                            s.settings.move_appimage_on_integration,
+                            .SelectMoveAppImage,
+                            p
+                        )
+                        v.rect("file_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+                        draw_pref_radio_row(
+                            mut v,
+                            "clone_row",
+                            "Clone AppImages into the destination folder",
+                            "Keep the original file and create a copy in the destination folder",
+                            !s.settings.move_appimage_on_integration,
+                            .SelectCloneAppImage,
+                            p
+                        )
+                    }
+                }
+                v.col("naming_conventions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.text("heading", "Naming conventions", heading_st)
+                    v.col("card", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+                        draw_pref_switch_row(
+                            mut v,
+                            "exec_as_name_row",
+                            "Use executable name for integrated terminal apps",
+                            "If enabled, apps that run in the terminal are renamed as their executable.\nYou would need to add the aforementioned folder to your $$PATH manually.\n\nFor example, \"golang_x86_64.appimage\" will be saved as \"go\"",
+                            s.settings.exec_as_name_for_terminal_apps,
+                            .ToggleExecAsName,
+                            p
+                        )
+                    }
+                }
+                v.col("debugging", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.text("heading", "Debugging", heading_st)
+                    v.col("card", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+                        draw_pref_switch_row(
+                            mut v,
+                            "debug_logs_row",
+                            "Enable debug logs",
+                            "Increases log verbosity, occupying more disk space and potentially impacting performance.\nRequires a restart.",
+                            s.settings.debug_logs,
+                            .ToggleDebugLogs,
+                            p
+                        )
+                    }
+                }
             }
         }
     }
