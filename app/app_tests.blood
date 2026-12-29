@@ -2173,3 +2173,343 @@ test "positional args and local file open routing" {
         }
     }
 }
+
+priv fn multi_install_id() -> ui.Id {
+    ui.key("root").child("main").child("multi_install")
+}
+
+priv fn multi_move_all_id() -> ui.Id {
+    multi_install_id().child("multi_action_row").child("move_all_button")
+}
+
+priv fn multi_progress_id() -> ui.Id {
+    multi_install_id().child("multi_progress_bar")
+}
+
+priv fn multi_row_id(index: u64) -> ui.Id {
+    multi_install_id().child("multi_scroll").child("multi_card").index(index)
+}
+
+priv fn multi_details_id(index: u64) -> ui.Id {
+    multi_row_id(index).child("details_button")
+}
+
+priv fn multi_confirm_panel_id() -> ui.Id {
+    ui.key("root").child("multi_confirm_layer").child("multi_confirm_center").child("multi_confirm_panel")
+}
+
+priv fn multi_verify_id() -> ui.Id {
+    multi_confirm_panel_id().child("verify_checkbox")
+}
+
+priv fn multi_confirm_action_id(key: str) -> ui.Id {
+    multi_confirm_panel_id().child("multi_confirm_actions").child(key)
+}
+
+test "multi-install loads files incrementally with progress and details route" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-load")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cache = std.path.join(root, "cache")
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let folder = std.path.join(root, "AppImages")
+        let downloads = std.path.join(root, "Downloads")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all(downloads)?
+        let existing_path = std.path.join(folder, "Demo.AppImage")
+        write_preview_appimage(existing_path, 1u8)?
+        let demo_source = std.path.join(downloads, "Demo.AppImage")
+        write_preview_appimage(demo_source, 1u8)?
+        let other_source = std.path.join(downloads, "Other.AppImage")
+        write_preview_appimage(other_source, 2u8)?
+        let bad = std.path.join(downloads, "notes.txt")
+        std.sys.write_text(bad, "not an appimage")?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache),
+            ("XDG_CONFIG_HOME", cfg),
+            ("XDG_DATA_HOME", xdg),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let s = State {
+                settings: gearpulse.core.Settings {
+                    appimages_default_folder: folder.clone()
+                    move_appimage_on_integration: false
+                }
+            }
+            let paths: Vec<str> = [demo_source.clone(), other_source.clone(), bad.clone()]
+            assert open_local_files(mut s, paths, true)
+            assert s.screen is .MultiInstall
+            assert s.multi.loading && s.multi.total == 3u64 && s.multi.loaded == 0u64
+            assert s.pending_local_files.len() == 3u64 && s.multi.items.is_empty()
+
+            let cmds = ui.Cmds.new<Msg>()
+            let w = render(s, 700.0, 700.0)
+            let initial_texts = painted_texts(w)
+            assert has_text(initial_texts, "Install AppImages")
+            assert has_text(initial_texts, "Loading 0 of 3...")
+            assert has_text(initial_texts, "Move all to the app menu")
+            assert w.rect_of(multi_progress_id()) is .Some(_)
+            w.input_with(mut s, .Activate { id: multi_move_all_id() }, draw, scene_on)
+            assert s.modal is .None && !s.multi.installing
+
+            on(mut s, .LoadNextMultiInstall, mut cmds)
+            assert s.multi.loaded == 1u64 && s.multi.items.len() == 1u64
+            assert s.multi.items[0u64].installed
+            assert s.multi.items[0u64].duplicate_path is .Some(_)
+            assert multi_not_installed_count(s) == 0u64
+            let w1 = render(s, 700.0, 700.0)
+            let t1 = painted_texts(w1)
+            assert has_text(t1, "Loading 1 of 3...")
+            assert has_text(t1, "Demo")
+            assert !has_text(t1, "Some apps are already installed")
+            assert w1.rect_of(multi_details_id(0u64)) is .Some(_)
+
+            on(mut s, .LoadNextMultiInstall, mut cmds)
+            assert s.multi.loaded == 2u64 && s.multi.items.len() == 2u64
+            assert !s.multi.items[1u64].installed
+            assert multi_not_installed_count(s) == 1u64
+            let w2 = render(s, 700.0, 700.0)
+            let t2 = painted_texts(w2)
+            assert has_text(t2, "Loading 2 of 3...")
+            assert has_text(t2, "Other")
+
+            on(mut s, .LoadNextMultiInstall, mut cmds)
+            assert !s.multi.loading && s.multi.loaded == 3u64 && s.multi.skipped == 1u64
+            assert s.multi.items.len() == 2u64 && s.pending_local_files.is_empty()
+            assert s.multi.items[0u64].installed && !s.multi.items[1u64].installed
+            assert multi_not_installed_count(s) == 1u64 && multi_installed_count(s) == 1u64
+            assert multi_ready_to_confirm(s)
+            let w3 = render(s, 700.0, 700.0)
+            let t3 = painted_texts(w3)
+            assert has_text(t3, "Some apps are already installed")
+            assert !has_text(t3, "Loading ")
+            assert w3.rect_of(multi_progress_id()) is .None
+            assert w3.rect_of(multi_move_all_id()) is .Some(_)
+
+            w3.input_with(mut s, .Activate { id: multi_details_id(1u64) }, draw, scene_on)
+            assert s.screen is .Details && s.preview.active
+            assert !s.preview.entry.trusted
+            assert s.preview.entry.file_path == other_source
+            assert s.history.len() == 1u64 && s.history[0u64] is .MultiInstall
+            assert s.multi.items.len() == 2u64
+            let wd = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(wd), "Unlock")
+            assert wd.rect_of(back_button_id()) is .Some(_)
+            s.preview.entry.description = "Unlocked details"
+            s.preview.metadata_loaded = true
+            s.preview.entry.trusted = true
+            wd.input_with(mut s, .Activate { id: back_button_id() }, draw, scene_on)
+            assert s.screen is .MultiInstall && !s.preview.active
+            assert s.multi.items.len() == 2u64 && !s.multi.loading
+            assert s.multi.items[1u64].metadata_loaded
+            assert s.multi.items[1u64].entry.description == "Unlocked details"
+            assert s.history.is_empty()
+        }
+    }
+}
+
+test "multi-install disables move all when every app is already installed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-all-installed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cache = std.path.join(root, "cache")
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let folder = std.path.join(root, "AppImages")
+        let downloads = std.path.join(root, "Downloads")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all(downloads)?
+        let existing_path = std.path.join(folder, "Demo.AppImage")
+        write_preview_appimage(existing_path, 4u8)?
+        let source_a = std.path.join(downloads, "Demo.AppImage")
+        write_preview_appimage(source_a, 4u8)?
+        let source_b = std.path.join(downloads, "Another.AppImage")
+        write_preview_appimage(source_b, 4u8)?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache),
+            ("XDG_CONFIG_HOME", cfg),
+            ("XDG_DATA_HOME", xdg),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let s = State {
+                settings: gearpulse.core.Settings {
+                    appimages_default_folder: folder.clone()
+                    move_appimage_on_integration: false
+                }
+            }
+            let paths: Vec<str> = [source_a.clone(), source_b.clone()]
+            assert open_local_files(mut s, paths, false)
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .LoadNextMultiInstall, mut cmds)
+            on(mut s, .LoadNextMultiInstall, mut cmds)
+            assert !s.multi.loading && s.multi.items.len() == 2u64
+            assert multi_not_installed_count(s) == 0u64
+            assert !multi_ready_to_confirm(s)
+            let w = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(w), "Some apps are already installed")
+            w.input_with(mut s, .Activate { id: multi_move_all_id() }, draw, scene_on)
+            assert s.modal is .None
+            assert !s.multi.installing
+        }
+    }
+}
+
+test "multi-install checkbox-gated confirmation installs outstanding apps and returns home" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-install")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cache = std.path.join(root, "cache")
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let folder = std.path.join(root, "AppImages")
+        let apps_dir = std.path.join(xdg, "applications")
+        let downloads = std.path.join(root, "Downloads")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all(apps_dir)?
+        std.sys.Fs.make_dir_all(downloads)?
+        let existing_path = std.path.join(folder, "Demo.AppImage")
+        write_preview_appimage(existing_path, 1u8)?
+        let source_demo = std.path.join(downloads, "Demo.AppImage")
+        write_preview_appimage(source_demo, 2u8)?
+        let source_other = std.path.join(downloads, "Other.AppImage")
+        write_preview_appimage(source_other, 3u8)?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache),
+            ("XDG_CONFIG_HOME", cfg),
+            ("XDG_DATA_HOME", xdg),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let s = State {
+                settings: gearpulse.core.Settings {
+                    appimages_default_folder: folder.clone()
+                    move_appimage_on_integration: false
+                }
+            }
+            let paths: Vec<str> = [source_demo.clone(), source_other.clone()]
+            assert open_local_files(mut s, paths, false)
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .LoadNextMultiInstall, mut cmds)
+            on(mut s, .LoadNextMultiInstall, mut cmds)
+            assert !s.multi.loading && s.multi.items.len() == 2u64
+            assert multi_not_installed_count(s) == 2u64
+            let w = render(s, 700.0, 700.0)
+            let list_texts = painted_texts(w)
+            assert has_text(list_texts, "Demo")
+            assert has_text(list_texts, "Other")
+            assert !has_text(list_texts, "Some apps are already installed")
+            w.input_with(mut s, .Activate { id: multi_move_all_id() }, draw, scene_on)
+            assert s.modal is .Some(.ConfirmMultiInstall)
+            assert !s.multi.verified
+            let wm = render(s, 700.0, 700.0)
+            let modal_texts = painted_texts(wm)
+            assert has_text(modal_texts, "Do you really want to move all the apps to the menu?")
+            assert has_text(modal_texts, "I have verified the source of the apps")
+            assert has_text(modal_texts, "Cancel")
+            assert has_text(modal_texts, "Proceed")
+            assert wm.rect_of(multi_verify_id()) is .Some(_)
+            assert wm.rect_of(multi_confirm_action_id("cancel_confirm")) is .Some(_)
+            assert wm.rect_of(multi_confirm_action_id("proceed_confirm")) is .Some(_)
+
+            wm.input_with(mut s, .Activate { id: multi_confirm_action_id("proceed_confirm") }, draw, scene_on)
+            assert s.modal is .Some(.ConfirmMultiInstall) && !s.multi.installing
+            wm.input_with(mut s, .Activate { id: multi_verify_id() }, draw, scene_on)
+            assert s.multi.verified && s.modal is .Some(.ConfirmMultiInstall)
+            let wm2 = render(s, 700.0, 700.0)
+            wm2.input_with(mut s, .Activate { id: multi_confirm_action_id("proceed_confirm") }, draw, scene_on)
+            assert s.modal is .None && s.multi.installing
+            assert s.multi.install_total == 2u64 && s.multi.install_done == 0u64
+            let wp = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(wp), "Installing 0 of 2...")
+            assert wp.rect_of(multi_progress_id()) is .Some(_)
+
+            on(mut s, .InstallNextMultiInstall, mut cmds)
+            assert s.multi.installing && s.multi.install_done == 1u64
+            assert s.multi.items[0u64].installed
+            let first_dest = s.multi.items[0u64].entry.file_path.clone()
+            assert first_dest != existing_path
+            assert read_preview_marker(existing_path) == 1u8
+            assert read_preview_marker(first_dest) == 2u8
+            let wmid = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(wmid), "Installing 1 of 2...")
+
+            on(mut s, .InstallNextMultiInstall, mut cmds)
+            assert !s.multi.installing && s.multi.items.is_empty()
+            assert s.screen is .Installed && s.history.is_empty()
+            assert s.pending_local_files.is_empty()
+            assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Moved 2 apps to the app menu"
+            assert s.apps.len() == 2u64
+            assert read_preview_marker(existing_path) == 1u8
+            let entries = std.sys.Fs.list(folder)?
+            let installed_markers = 0u64
+            for item in entries {
+                let candidate = std.path.join(folder, item.name)
+                let marker = read_preview_marker(candidate)
+                if marker == 2u8 || marker == 3u8 { installed_markers += 1u64 }
+            }
+            assert installed_markers == 2u64
+        }
+    }
+}
+
+test "multi-install failure keeps the list and reports the error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-error")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cache = std.path.join(root, "cache")
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let downloads = std.path.join(root, "Downloads")
+        std.sys.Fs.make_dir_all(downloads)?
+        let source_a = std.path.join(downloads, "Demo.AppImage")
+        write_preview_appimage(source_a, 5u8)?
+        let source_b = std.path.join(downloads, "Other.AppImage")
+        write_preview_appimage(source_b, 6u8)?
+        let blocked_folder = std.path.join(root, "not-a-folder")
+        std.sys.write_text(blocked_folder, "file in the way")?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache),
+            ("XDG_CONFIG_HOME", cfg),
+            ("XDG_DATA_HOME", xdg),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let s = State {
+                settings: gearpulse.core.Settings {
+                    appimages_default_folder: blocked_folder
+                    move_appimage_on_integration: false
+                }
+            }
+            let paths: Vec<str> = [source_a.clone(), source_b.clone()]
+            assert open_local_files(mut s, paths, false)
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .LoadNextMultiInstall, mut cmds)
+            on(mut s, .LoadNextMultiInstall, mut cmds)
+            assert !s.multi.loading && s.multi.items.len() == 2u64
+            on(mut s, .RequestMoveAll, mut cmds)
+            assert s.modal is .Some(.ConfirmMultiInstall)
+            on(mut s, .ToggleMultiInstallVerified, mut cmds)
+            on(mut s, .ConfirmMoveAll, mut cmds)
+            assert s.multi.installing
+            on(mut s, .InstallNextMultiInstall, mut cmds)
+            assert s.modal is .Some(.Error)
+            assert s.error_title == "Cannot install app"
+            assert s.error_message.contains("Cannot create AppImage folder")
+            assert !s.multi.installing
+            assert s.screen is .MultiInstall
+            assert s.multi.items.len() == 2u64 && !s.multi.items[0u64].installed
+            assert read_preview_marker(source_a) == 5u8
+            assert read_preview_marker(source_b) == 6u8
+            on(mut s, .CloseModal, mut cmds)
+            assert s.modal is .None
+            assert multi_ready_to_confirm(s)
+        }
+    }
+}

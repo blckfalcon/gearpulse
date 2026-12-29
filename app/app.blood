@@ -15,6 +15,7 @@ pub enum Modal {
     About
     RemoveConfirm { index: u64 }
     Conflict
+    ConfirmMultiInstall
     Error
 }
 
@@ -32,6 +33,26 @@ pub struct PreviewState {
     pub metadata_loaded: bool = false
     pub loading_hashes: bool = false
     pub loading_metadata: bool = false
+}
+
+pub struct MultiInstallItem {
+    pub entry: gearpulse.core.AppEntry = gearpulse.core.AppEntry { name: "", file_path: "" }
+    pub duplicate_path: Option<str> = .None
+    pub installed: bool = false
+    pub metadata_loaded: bool = false
+}
+
+pub struct MultiInstallState {
+    pub items: Vec<MultiInstallItem> = []
+    pub total: u64 = 0
+    pub loaded: u64 = 0
+    pub skipped: u64 = 0
+    pub loading: bool = false
+    pub installing: bool = false
+    pub verified: bool = false
+    pub install_index: u64 = 0
+    pub install_total: u64 = 0
+    pub install_done: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -81,6 +102,12 @@ pub enum Msg {
     ReplaceExisting
     LaunchPreview
     OpenPreviewFolder
+    LoadNextMultiInstall
+    OpenMultiDetails { index: u64 }
+    RequestMoveAll
+    ToggleMultiInstallVerified
+    ConfirmMoveAll
+    InstallNextMultiInstall
     Back
     Quit
     ClearNotice { id: u64 }
@@ -125,6 +152,7 @@ pub struct State {
     pub from_file: bool = false
     pub minimal_ui: bool = false
     pub pending_local_files: Vec<str> = []
+    pub multi: MultiInstallState = MultiInstallState {}
 }
 
 priv fn search_field_id() -> ui.Id {
@@ -191,6 +219,11 @@ priv fn clear_preview(mut s: State) {
     s.conflict_target = .None
 }
 
+priv fn clear_multi_install(mut s: State) {
+    s.multi = MultiInstallState {}
+    s.pending_local_files.clear()
+}
+
 priv fn close_preview_mode(mut s: State) {
     clear_preview(mut s)
     s.from_file = false
@@ -200,12 +233,30 @@ priv fn close_preview_mode(mut s: State) {
 pub fn go_home(mut s: State) {
     s.screen = .Installed
     s.history.clear()
-    s.pending_local_files.clear()
+    clear_multi_install(mut s)
     close_preview_mode(mut s)
+}
+
+priv fn sync_preview_back_to_multi(mut s: State) {
+    if !s.preview.active { return }
+    if s.history.len() == 0u64 || s.history[s.history.len() - 1u64] != .MultiInstall { return }
+    let path = s.preview.entry.file_path.clone()
+    for i in 0..s.multi.items.len() {
+        if s.multi.items[i].entry.file_path == path {
+            s.multi.items[i].entry = s.preview.entry.clone()
+            s.multi.items[i].duplicate_path = match s.preview.duplicate_path {
+                .Some(found) => .Some(found.clone()),
+                .None => .None,
+            }
+            s.multi.items[i].metadata_loaded = s.preview.metadata_loaded
+        }
+    }
 }
 
 pub fn go_back(mut s: State) {
     let leaving_preview = s.preview.active || s.from_file || s.minimal_ui
+    let was_multi = s.screen is .MultiInstall
+    if leaving_preview { sync_preview_back_to_multi(mut s) }
     if s.history.len() > 0u64 {
         let prev = s.history.pop() catch { NotFound { .. } => .Installed }
         s.screen = prev
@@ -213,6 +264,9 @@ pub fn go_back(mut s: State) {
         s.screen = .Installed
     }
     if leaving_preview { close_preview_mode(mut s) }
+    if was_multi && !(s.screen is .MultiInstall) {
+        clear_multi_install(mut s)
+    }
 }
 
 pub fn notify(mut s: State, mut cmds: ui.Cmds<Msg>, text: str) {
@@ -283,7 +337,7 @@ pub fn open_local_file(mut s: State, path: str, from_file: bool) -> bool needs {
         }
     }
     close_preview_mode(mut s)
-    s.pending_local_files.clear()
+    clear_multi_install(mut s)
     clear_details_drafts(mut s)
     s.preview = PreviewState {
         active: true
@@ -303,6 +357,11 @@ pub fn open_local_files(mut s: State, paths: Vec<str>, from_file: bool) -> bool 
     if paths.len() == 1u64 { return open_local_file(mut s, paths[0u64], from_file) }
     if paths.len() > 1u64 {
         close_preview_mode(mut s)
+        clear_details_drafts(mut s)
+        s.multi = MultiInstallState {
+            total: paths.len()
+            loading: true
+        }
         s.pending_local_files = paths.clone()
         s.selected_app = .None
         s.screen = .MultiInstall
@@ -310,6 +369,37 @@ pub fn open_local_files(mut s: State, paths: Vec<str>, from_file: bool) -> bool 
         return true
     }
     false
+}
+
+pub fn multi_not_installed_count(s: State) -> u64 {
+    let count = 0u64
+    for item in s.multi.items {
+        if !item.installed { count += 1u64 }
+    }
+    count
+}
+
+pub fn multi_installed_count(s: State) -> u64 {
+    s.multi.items.len() - multi_not_installed_count(s)
+}
+
+pub fn multi_ready_to_confirm(s: State) -> bool {
+    s.screen is .MultiInstall
+        && !s.multi.loading
+        && !s.multi.installing
+        && multi_not_installed_count(s) > 0u64
+}
+
+pub fn multi_load_fraction(s: State) -> f32 {
+    if s.multi.total == 0u64 { return 1.0 }
+    let loaded = if s.multi.loaded > s.multi.total { s.multi.total } else { s.multi.loaded }
+    loaded.to_f32() / s.multi.total.to_f32()
+}
+
+pub fn multi_install_fraction(s: State) -> f32 {
+    if s.multi.install_total == 0u64 { return 0.0 }
+    let done = if s.multi.install_done > s.multi.install_total { s.multi.install_total } else { s.multi.install_done }
+    done.to_f32() / s.multi.install_total.to_f32()
 }
 
 pub fn filtered_count(s: State) -> u64 {
@@ -461,6 +551,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         match s.modal {
             .Some(.RemoveConfirm { index }) => draw_remove_confirm(mut v, s, index, p)
             .Some(.Conflict) => draw_conflict_dialog(mut v, s, p)
+            .Some(.ConfirmMultiInstall) => draw_multi_confirm_dialog(mut v, s, p)
             .Some(.Error) => draw_error_dialog(mut v, s, p)
             _ => {}
         }
@@ -474,7 +565,19 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         match move msg {
             .CloseModal => {
                 if s.modal is .Some(.Conflict) { s.conflict_target = .None }
+                if s.modal is .Some(.ConfirmMultiInstall) { s.multi.verified = false }
                 s.modal = .None
+            }
+            .ToggleMultiInstallVerified => {
+                if s.modal is .Some(.ConfirmMultiInstall) {
+                    s.multi.verified = !s.multi.verified
+                }
+            }
+            .ConfirmMoveAll => {
+                if s.modal is .Some(.ConfirmMultiInstall) && s.multi.verified {
+                    s.modal = .None
+                    start_multi_install(mut s, mut cmds)
+                }
             }
             .ConfirmRemove { index } => {
                 if s.modal is .Some(.RemoveConfirm { .. }) {
@@ -582,6 +685,12 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .ReplaceExisting => {}
         .LaunchPreview => launch_preview(mut s)
         .OpenPreviewFolder => open_preview_folder(mut s)
+        .LoadNextMultiInstall => load_next_multi_install(mut s)
+        .OpenMultiDetails { index } => open_multi_details(mut s, index)
+        .RequestMoveAll => request_move_all(mut s)
+        .InstallNextMultiInstall => install_next_multi(mut s, mut cmds)
+        .ToggleMultiInstallVerified => {}
+        .ConfirmMoveAll => {}
         .Back => {
             s.menu_open = false
             go_back(mut s)
@@ -651,6 +760,166 @@ priv fn load_preview_metadata_action(mut s: State) needs { std.sys.Fs, std.sys.P
     if !s.preview.active { return }
     s.preview.entry = updated
     s.preview.metadata_loaded = true
+}
+
+priv fn app_path_installed(s: State, path: str) -> bool {
+    for app in s.apps {
+        if app.file_path == path { return true }
+    }
+    false
+}
+
+priv fn finish_multi_loading(mut s: State) {
+    s.multi.loading = false
+    if s.multi.items.is_empty() {
+        show_error(mut s, "Cannot open files", "No supported AppImages were selected.")
+    }
+}
+
+priv fn load_next_multi_install(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    if !s.multi.loading { return }
+    if s.pending_local_files.is_empty() {
+        finish_multi_loading(mut s)
+        return
+    }
+    let path = s.pending_local_files.remove(0u64) catch { NotFound { .. } => return }
+    let folder = gearpulse.core.expand_tilde(s.settings.appimages_default_folder)
+    let maybe_preview: Option<gearpulse.core.LocalFilePreview> = try {
+        .Some(gearpulse.core.preview_local_file(path, folder)?)
+    } catch {
+        gearpulse.core.UnsupportedFile { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+    match maybe_preview {
+        .Some(preview) => {
+            let installed_from_dup = preview.duplicate_path is .Some(_)
+            let entry = preview.entry
+            let installed = installed_from_dup || app_path_installed(s, entry.file_path)
+            let duplicate_path: Option<str> = match preview.duplicate_path {
+                .Some(found) => .Some(found)
+                .None => if installed { .Some(entry.file_path.clone()) } else { .None }
+            }
+            s.multi.items.push(MultiInstallItem {
+                entry
+                duplicate_path
+                installed
+            })
+        }
+        .None => { s.multi.skipped += 1u64 }
+    }
+    s.multi.loaded += 1u64
+    if s.pending_local_files.is_empty() {
+        finish_multi_loading(mut s)
+    }
+}
+
+priv fn open_multi_details(mut s: State, index: u64) {
+    if index >= s.multi.items.len() { return }
+    if s.multi.installing { return }
+    let entry = s.multi.items[index].entry.clone()
+    let duplicate_path: Option<str> = match s.multi.items[index].duplicate_path {
+        .Some(path) => .Some(path.clone())
+        .None => .None
+    }
+    let metadata_loaded = s.multi.items[index].metadata_loaded
+    s.preview = PreviewState {
+        active: true
+        entry
+        duplicate_path
+        loading_hashes: true
+        metadata_loaded
+    }
+    s.selected_app = .None
+    s.from_file = false
+    s.minimal_ui = false
+    clear_details_drafts(mut s)
+    navigate(mut s, .Details)
+}
+
+priv fn request_move_all(mut s: State) {
+    if !multi_ready_to_confirm(s) { return }
+    s.multi.verified = false
+    s.modal = .Some(.ConfirmMultiInstall)
+}
+
+priv fn start_multi_install(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.multi.installing { return }
+    let outstanding = multi_not_installed_count(s)
+    if outstanding == 0u64 { return }
+    s.multi.installing = true
+    s.multi.verified = false
+    s.multi.install_index = 0u64
+    s.multi.install_total = outstanding
+    s.multi.install_done = 0u64
+    cmds.after(std.time.millis(0), .InstallNextMultiInstall)
+}
+
+priv fn finish_multi_install_success(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env } {
+    let moved = s.multi.install_done
+    s.multi.installing = false
+    s.multi.verified = false
+    clear_multi_install(mut s)
+    s.selected_app = .None
+    s.update_percent = 0u8
+    s.from_file = false
+    s.minimal_ui = false
+    s.history.clear()
+    s.screen = .Installed
+    refresh_installed(mut s)
+    let message = if moved == 1u64 {
+        "Moved 1 app to the app menu"
+    } else {
+        "Moved ${moved} apps to the app menu"
+    }
+    notify(mut s, mut cmds, message)
+}
+
+priv fn install_next_multi(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !s.multi.installing { return }
+    let found: Option<u64> = .None
+    let i = s.multi.install_index
+    while i < s.multi.items.len() {
+        if !s.multi.items[i].installed {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let next_index = match found {
+        .Some(index) => index
+        .None => {
+            finish_multi_install_success(mut s, mut cmds)
+            return
+        }
+    }
+    let entry = s.multi.items[next_index].entry.clone()
+    entry.trusted = true
+    let options = gearpulse.core.InstallOptions {
+        update_logic: .Keep
+        updating_from: .None
+    }
+    let installed = gearpulse.core.install_app(move entry, s.settings, options) catch {
+        gearpulse.core.InstallError { message, .. } => {
+            s.multi.items[next_index].entry.status = .NotInstalled
+            s.multi.installing = false
+            s.multi.verified = false
+            refresh_installed(mut s)
+            show_error(mut s, "Cannot install app", message)
+            return
+        }
+    }
+    let installed_path = installed.file_path.clone()
+    s.multi.items[next_index].entry = installed
+    s.multi.items[next_index].installed = true
+    s.multi.items[next_index].duplicate_path = .Some(installed_path)
+    s.multi.install_index = next_index + 1u64
+    s.multi.install_done += 1u64
+    refresh_installed(mut s)
+    if s.multi.install_done >= s.multi.install_total {
+        finish_multi_install_success(mut s, mut cmds)
+    } else {
+        cmds.after(std.time.millis(0), .InstallNextMultiInstall)
+    }
 }
 
 priv fn find_preview_conflict(s: State) -> Option<gearpulse.core.AppEntry> {
@@ -1067,7 +1336,7 @@ priv fn draw_main(mut v: ui.View<Msg>, s: State, p: Palette) {
         match s.screen {
             .Installed => draw_installed(mut v, s, p)
             .Details => draw_details(mut v, s, p)
-            .MultiInstall => draw_shell_page(mut v, "multi_install")
+            .MultiInstall => draw_multi_install(mut v, s, p)
             .MultiUpdate => draw_shell_page(mut v, "multi_update")
             .Preferences => draw_shell_page(mut v, "preferences")
             .Welcome => draw_shell_page(mut v, "welcome")
@@ -1442,7 +1711,206 @@ priv fn draw_app_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppE
     v.describe_click_label("Open details for ${entry.name}")
 }
 
+priv fn multi_row_text_width(content_w: f32) -> f32 {
+    std.f32.max(content_w - 126.0, 0.0)
+}
 
+priv fn multi_has_installed_warning(s: State) -> bool {
+    !s.multi.loading && s.multi.items.len() > 0u64 && multi_installed_count(s) > 0u64
+}
+
+priv fn draw_multi_install(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let vw = v.width()
+    let content_w = std.num.min<f32>(CONTENT_MAX_WIDTH, std.f32.max(vw - 40.0, 0.0))
+    let side = std.f32.max((vw - content_w) * 0.5, 20.0)
+    let content_st = v.style(ui.Style {
+        pad: ui.Insets { left: side, top: 18.0, right: side, bottom: 18.0 }
+    })
+    let action_w = std.num.min<f32>(260.0, std.f32.max(content_w, 1.0))
+    v.col("multi_install", ui.Box { h: .Fill, style: content_st, gap: 12.0 }) { mut v =>
+        if s.multi.loading || s.multi.installing {
+            draw_multi_progress(mut v, s, content_w, p)
+        }
+        v.row("multi_action_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center }) { mut v =>
+            if s.multi.installing {
+                draw_disabled_action_button(mut v, "move_all_button", "Installing...", action_w, false, p)
+            } else if multi_ready_to_confirm(s) {
+                draw_primary_action_button(mut v, "move_all_button", "Move all to the app menu", action_w, .RequestMoveAll, p)
+            } else {
+                draw_disabled_action_button(mut v, "move_all_button", "Move all to the app menu", action_w, false, p)
+            }
+        }
+        if s.multi.items.is_empty() {
+            if !s.multi.loading {
+                draw_multi_empty(mut v, p)
+            }
+        } else {
+            v.scroll("multi_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_multi_card(mut v, s, p, content_w)
+            }
+        }
+        if multi_has_installed_warning(s) {
+            draw_multi_installed_warning(mut v, p)
+        }
+    }
+}
+
+priv fn draw_multi_progress(mut v: ui.View<Msg>, s: State, content_w: f32, p: Palette) {
+    let ratio = if s.multi.installing { multi_install_fraction(s) } else { multi_load_fraction(s) }
+    let bar_w = std.f32.max(content_w, 1.0)
+    ui.kit.progress_bar(mut v, "multi_progress_bar", ratio, bar_w, s.theme)
+    let label_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let status = if s.multi.installing {
+        "Installing ${s.multi.install_done} of ${s.multi.install_total}..."
+    } else {
+        "Loading ${s.multi.loaded} of ${s.multi.total}..."
+    }
+    v.text("multi_status", status, label_st)
+}
+
+priv fn draw_multi_empty(mut v: ui.View<Msg>, p: Palette) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        border_w: 1.0
+        border: .Some(p.card_border)
+        radius: 12.0
+        pad: ui.Insets.all(28.0)
+    })
+    let message_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
+    })
+    v.col("multi_empty", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+        v.text_box("multi_empty_text", "No supported AppImages", .Fill, .Hug, message_st)
+    }
+}
+
+priv fn draw_multi_card(mut v: ui.View<Msg>, s: State, p: Palette, content_w: f32) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        border_w: 1.0
+        border: .Some(p.card_border)
+        radius: 12.0
+        clip_children: true
+    })
+    let divider_st = v.style(ui.Style { bg: .Some(p.divider) })
+    let total = s.multi.items.len()
+    v.col("multi_card", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+        for i in 0..total {
+            draw_multi_row(mut v, i, s.multi.items[i].entry, s.multi.items[i].installed, s, p, content_w)
+            if i + 1u64 < total {
+                v.rect("row_divider_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+            }
+        }
+    }
+}
+
+priv fn draw_multi_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppEntry, installed: bool, s: State, p: Palette, content_w: f32) {
+    let max_text_w = multi_row_text_width(content_w)
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        hover_bg: .Some(if installed { p.card_bg } else { p.row_hover })
+        pressed_bg: .Some(if installed { p.card_bg } else { p.row_pressed })
+        pad: ui.Insets { left: 14.0, top: 0.0, right: 12.0, bottom: 0.0 }
+        opacity: if installed { 0.5 } else { 1.0 }
+    })
+    let tile_st = v.style(ui.Style {
+        bg: .Some(p.app_tile_bg)
+        radius: 10.0
+        clip_children: true
+    })
+    let letter_st = v.style(ui.Style {
+        color: .Some(p.accent)
+        font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
+    })
+    let name_font = ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+    let name_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: name_font
+    })
+    let desc_font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let desc_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: desc_font
+    })
+    let info_font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let info_st = v.style(ui.Style {
+        color: .Some(p.faint)
+        font: info_font
+    })
+    v.row_ix(index, ui.Box { w: .Fill, h: .Fixed(72.0), style: row_st, align: .Center, gap: ROW_GAP_POINTS }) { mut v =>
+        v.row("tile", ui.Box { w: .Fixed(ROW_ICON_POINTS), h: .Fixed(ROW_ICON_POINTS), style: tile_st, align: .Center, justify: .Center }) { mut v =>
+            let show_icon = false
+            if s.icons.get_view_str(entry.file_path) is .Some(texture) {
+                if !texture.image.is_none() {
+                    let (iw, ih) = fit_icon_size(texture.width, texture.height, ROW_ICON_POINTS)
+                    v.image("icon", ui.Size { w: iw, h: ih }, texture.image)
+                    v.decorative()
+                    show_icon = true
+                }
+            }
+            if !show_icon {
+                v.text("letter", app_initial(entry.name), letter_st)
+            }
+        }
+        v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            let name = ellipsize_text(mut v, entry.name, max_text_w, name_font)
+            v.text("name", name, name_st)
+            if !entry.description.is_empty() {
+                let description = ellipsize_text(mut v, entry.description, max_text_w, desc_font)
+                v.text("description", description, desc_st)
+            }
+            let info = ellipsize_text(mut v, gearpulse.core.AppEntry.info_line(entry), max_text_w, info_font)
+            v.text("info", info, info_st)
+        }
+        draw_multi_details_button(mut v, index, entry, s, p)
+    }
+}
+
+priv fn draw_multi_details_button(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppEntry, s: State, p: Palette) {
+    if s.multi.installing {
+        let st = v.style(ui.Style {
+            radius: 8.0
+            pad: ui.Insets.zero()
+            opacity: DISABLED_OPACITY
+        })
+        v.row("details_button", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: st, align: .Center, justify: .Center }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            icon_chevron_right(mut v, "icon", 16.0, p.faint)
+        }
+        return
+    }
+    let id = v.scope_id().child("details_button")
+    let st = v.style(ui.Style {
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
+        radius: 8.0
+        pad: ui.Insets.zero()
+        focus_for: id
+    })
+    v.row("details_button", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: st, align: .Center, justify: .Center }) { mut v =>
+        icon_chevron_right(mut v, "icon", 16.0, p.faint)
+    }
+    v.on_click(.OpenMultiDetails { index })
+    v.describe_click_label("Inspect ${entry.name}")
+}
+
+priv fn draw_multi_installed_warning(mut v: ui.View<Msg>, p: Palette) {
+    let row_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 2.0)
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+    })
+    v.row("installed_warning", ui.Box { w: .Fill, h: .Hug, style: row_st, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        icon_info(mut v, "icon", 15.0, p.muted)
+        v.text("label", "Some apps are already installed", label_st)
+    }
+}
 
 priv const DETAILS_ICON_POINTS: f32 = 128.0
 priv const DETAILS_ACTION_HEIGHT: f32 = 38.0
@@ -2344,6 +2812,83 @@ priv fn draw_conflict_dialog(mut v: ui.View<Msg>, s: State, p: Palette) {
     }
 }
 
+priv fn draw_verify_checkbox(mut v: ui.View<Msg>, checked: bool, p: Palette) {
+    let id = v.scope_id().child("verify_checkbox")
+    let row_st = v.style(ui.Style {
+        hover_bg: .Some(p.row_hover)
+        pressed_bg: .Some(p.row_pressed)
+        radius: 8.0
+        pad: ui.Insets.xy(8.0, 0.0)
+        focus_for: id
+    })
+    let box_st = v.style(ui.Style {
+        bg: .Some(if checked { p.accent } else { p.card_bg })
+        border_w: if checked { 0.0 } else { 1.5 }
+        border: if checked { .None } else { .Some(p.button_border) }
+        radius: 4.0
+        corners: .Rounded
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    v.row("verify_checkbox", ui.Box { w: .Fill, h: .Fixed(36.0), style: row_st, align: .Center, gap: 10.0 }) { mut v =>
+        v.row("box", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: box_st, align: .Center, justify: .Center }) { mut v =>
+            if checked {
+                icon_check(mut v, "mark", 14.0, p.accent_text)
+            }
+        }
+        v.text_box("label", "I have verified the source of the apps", .Fill, .Hug, label_st)
+    }
+    v.on_click(.ToggleMultiInstallVerified)
+    v.describe_switch(checked)
+}
+
+priv fn draw_multi_confirm_dialog(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.scrim)
+    })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let can_proceed = s.multi.verified && !s.multi.installing && !s.multi.loading
+    v.stack("multi_confirm_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+        v.on_click(.CloseModal)
+        v.decorative()
+        v.col("multi_confirm_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                bg: .Some(p.overlay_bg)
+                border_w: 1.0
+                border: .Some(p.card_border)
+                radius: 14.0
+                pad: ui.Insets.all(24.0)
+                shadow_blur: 24.0
+                shadow_dy: 8.0
+                shadow_alpha: 0.24
+            })
+            let title_st = v.style(ui.Style {
+                color: .Some(p.text)
+                font: ui.Font.sized(17.0, ui.FACE_BOLD)
+            })
+            v.col("multi_confirm_panel", ui.Box { w: .Fixed(440.0), h: .Hug, gap: 12.0, style: panel_st, align: .Center }) { mut v =>
+                v.describe_dialog()
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
+                v.text_box("multi_confirm_title", "Do you really want to move all the apps to the menu?", .Fill, .Hug, title_st)
+                draw_verify_checkbox(mut v, s.multi.verified, p)
+                v.row("multi_confirm_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    draw_normal_action_button(mut v, "cancel_confirm", "Cancel", 120.0, Msg.CloseModal, p)
+                    if can_proceed {
+                        draw_primary_action_button(mut v, "proceed_confirm", "Proceed", 120.0, .ConfirmMoveAll, p)
+                    } else {
+                        draw_disabled_action_button(mut v, "proceed_confirm", "Proceed", 120.0, false, p)
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_error_dialog(mut v: ui.View<Msg>, s: State, p: Palette) {
     let layer_st = v.style(ui.Style {
         overlay: true
@@ -2653,6 +3198,11 @@ pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
                             on(mut s, .LoadPreviewMetadata, mut cmds)
                             r.invalidate_all()
                         }
+                    }
+                    if s.multi.loading {
+                        let cmds = ui.Cmds.new<Msg>()
+                        on(mut s, .LoadNextMultiInstall, mut cmds)
+                        r.invalidate_all()
                     }
                 }
                 .On { slot, msg } => {

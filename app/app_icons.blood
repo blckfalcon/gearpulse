@@ -90,6 +90,10 @@ pub fn sync_app_icons(mut state: State, mut sh: ui.Window) needs { std.sys.Fs, s
         let preview_entry = state.preview.entry.clone()
         roots_loaded = sync_entry_icon(mut state, mut sh, preview_entry, mut roots, roots_loaded)
     }
+    for item in state.multi.items {
+        let multi_entry = item.entry.clone()
+        roots_loaded = sync_entry_icon(mut state, mut sh, multi_entry, mut roots, roots_loaded)
+    }
 
     let stale: Vec<str> = []
     for key in state.icons.keys_view() {
@@ -98,6 +102,9 @@ pub fn sync_app_icons(mut state: State, mut sh: ui.Window) needs { std.sys.Fs, s
             if entry.file_path == key { present = true }
         }
         if state.preview.active && state.preview.entry.file_path == key { present = true }
+        for item in state.multi.items {
+            if item.entry.file_path == key { present = true }
+        }
         if !present { stale.push(key.clone()) }
     }
     for key in stale {
