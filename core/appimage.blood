@@ -72,6 +72,19 @@ pub fn appimage_arch(path: str) -> Arch needs { std.sys.Fs } fails { std.sys.IoE
     arch_from_elf_header(header.view_of())
 }
 
+pub fn host_arch() -> Arch needs { std.sys.Env } {
+    match std.os.host_arch() {
+        .Some(.X86_64) => .X86_64
+        .Some(.Aarch64) => .Arm64
+        .None => .Unknown
+    }
+}
+
+pub fn arch_mismatch(app_arch: Arch, host: Arch) -> bool {
+    if app_arch == .Unknown || host == .Unknown { return false }
+    app_arch != host
+}
+
 pub fn inspect_appimage(path: str, with_hashes: bool) -> AppImageMetadata needs { std.sys.Fs } fails { std.sys.IoError } {
     let st = std.sys.Fs.stat(path)?
     let metadata = AppImageMetadata {

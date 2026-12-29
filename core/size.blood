@@ -1,6 +1,6 @@
 namespace gearpulse.core
 
-priv fn human_bytes(bytes: u64) -> str {
+pub fn human_bytes(bytes: u64) -> str {
     if bytes < 1024u64 { return "${bytes}B" }
     let value = bytes.to_f64()
     let unit = 0u64

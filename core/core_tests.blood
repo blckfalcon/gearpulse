@@ -927,3 +927,12 @@ priv fn write_desktop_entry(path: str, name: str, try_exec: str, exec_line: str,
     let text = "[Desktop Entry]\nType=Application\nName=${name}\nExec=${exec_value}\nTryExec=${try_exec}\n${extra}"
     std.sys.write_text(path, text)?
 }
+
+test "arch_mismatch only flags two known different architectures" {
+    assert arch_mismatch(.X86_64, .Arm64)
+    assert arch_mismatch(.Arm64, .X86_64)
+    assert !arch_mismatch(.X86_64, .X86_64)
+    assert !arch_mismatch(.Unknown, .X86_64)
+    assert !arch_mismatch(.Arm64, .Unknown)
+    assert !arch_mismatch(.Unknown, .Unknown)
+}

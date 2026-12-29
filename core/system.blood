@@ -47,6 +47,40 @@ pub fn log_line(settings: Settings, message: str, debug: bool) -> () needs { std
     std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
 }
 
+@derive(Copy, Eq, Show)
+pub enum OpenFailure {
+    Io
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct OpenError {
+    pub failure: OpenFailure
+    pub message: str
+}
+
+pub fn open_path(path: str) -> () needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
+    open_path_with(path, "xdg-open")?
+}
+
+pub fn open_path_with(path: str, opener: str) -> () needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
+    if path.is_empty() {
+        fail OpenError { failure: .Failed, message: "Cannot open an empty path" }
+    }
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail OpenError { failure: .Io, message: "Cannot access path: ${path}" }
+    }
+    if !exists {
+        fail OpenError { failure: .Failed, message: "Path does not exist: ${path}" }
+    }
+    let cmd = std.sys.command(opener)
+    std.sys.arg(mut cmd, path)
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail OpenError { failure: .Io, message: "Cannot launch ${opener}" }
+        std.sys.Nonzero { .. } => fail OpenError { failure: .Failed, message: "Cannot open path: ${path}" }
+    }
+}
+
 pub fn trash_path(path: str, gio_tool: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let exists = std.sys.Fs.exists(path)?
     if !exists { return }

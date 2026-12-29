@@ -104,6 +104,52 @@ test "logs honor debug_logs and truncate over the line cap" {
     }
 }
 
+priv fn st_write_exec(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+}
+
+test "open_path_with passes the path as one argv and maps failures" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-open-path")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let folder = std.path.join(root, "folder with spaces")
+        std.sys.Fs.make_dir_all(folder)?
+        let log_path = std.path.join(root, "open.log")
+        let stub = std.path.join(root, "stub-xdg-open")
+        let template = r#"#!/bin/sh
+echo 'open' >> '__LOG__'
+for a in "$@"; do
+  echo "arg=$a" >> '__LOG__'
+done
+exit 0
+"#
+        st_write_exec(stub, template.replace("__LOG__", log_path))?
+        open_path_with(folder, stub)?
+        let lines = std.sys.Fs.read_text(log_path)?.lines()
+        assert lines.len() == 2u64
+        assert lines[0] == "open"
+        assert lines[1] == "arg=${folder}"
+
+        let fail_stub = std.path.join(root, "fail-xdg-open")
+        st_write_exec(fail_stub, "#!/bin/sh\nexit 1\n")?
+        let failed = try { open_path_with(folder, fail_stub)?; false } catch { OpenError { failure, .. } => failure == .Failed }
+        assert failed
+
+        let missing = std.path.join(root, "missing-folder")
+        let missing_failed = try { open_path_with(missing, stub)?; false } catch { OpenError { failure, .. } => failure == .Failed }
+        assert missing_failed
+
+        let io_failed = try { open_path_with(folder, std.path.join(root, "no-tool"))?; false } catch { OpenError { failure, .. } => failure == .Io }
+        assert io_failed
+
+        let empty_failed = try { open_path_with("", stub)?; false } catch { OpenError { failure, .. } => failure == .Failed }
+        assert empty_failed
+    }
+}
+
 test "help and version responses need no filesystem side effects" {
     let help_args: Vec<str> = ["gearpulse", "--help"]
     let help = gearpulse.early_response(help_args)

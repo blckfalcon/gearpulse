@@ -69,6 +69,49 @@ pub fn icon_update_badge<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.
     v.decorative()
 }
 
+pub fn icon_refresh<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 1.6)
+        let cx = size * 0.5
+        let cy = size * 0.5
+        let r = size * 0.3
+        c.arc(ui.canvas.Pt.new(cx, cy), r, 0.45, 5.35, st)
+        let tip = ui.canvas.Pt.new(cx + r * 0.78, cy - r * 0.62)
+        c.line(tip, ui.canvas.Pt.new(tip.x - r * 0.78, tip.y), st)
+        c.line(tip, ui.canvas.Pt.new(tip.x, tip.y + r * 0.78), st)
+    })
+    v.decorative()
+}
+
+pub fn icon_folder<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 1.5)
+        let a = ui.canvas.Pt.new(size * 0.14, size * 0.74)
+        let b = ui.canvas.Pt.new(size * 0.14, size * 0.3)
+        c.line(a, b, st)
+        c.line(b, ui.canvas.Pt.new(size * 0.4, size * 0.3), st)
+        c.line(ui.canvas.Pt.new(size * 0.4, size * 0.3), ui.canvas.Pt.new(size * 0.49, size * 0.4), st)
+        c.line(ui.canvas.Pt.new(size * 0.49, size * 0.4), ui.canvas.Pt.new(size * 0.86, size * 0.4), st)
+        c.line(ui.canvas.Pt.new(size * 0.86, size * 0.4), ui.canvas.Pt.new(size * 0.86, size * 0.74), st)
+        c.line(ui.canvas.Pt.new(size * 0.86, size * 0.74), a, st)
+    })
+    v.decorative()
+}
+
+pub fn icon_external<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = stroke(ink, 1.5)
+        c.line(ui.canvas.Pt.new(size * 0.48, size * 0.24), ui.canvas.Pt.new(size * 0.24, size * 0.24), st)
+        c.line(ui.canvas.Pt.new(size * 0.24, size * 0.24), ui.canvas.Pt.new(size * 0.24, size * 0.76), st)
+        c.line(ui.canvas.Pt.new(size * 0.24, size * 0.76), ui.canvas.Pt.new(size * 0.76, size * 0.76), st)
+        c.line(ui.canvas.Pt.new(size * 0.76, size * 0.76), ui.canvas.Pt.new(size * 0.76, size * 0.52), st)
+        c.line(ui.canvas.Pt.new(size * 0.44, size * 0.56), ui.canvas.Pt.new(size * 0.76, size * 0.24), st)
+        c.line(ui.canvas.Pt.new(size * 0.54, size * 0.24), ui.canvas.Pt.new(size * 0.76, size * 0.24), st)
+        c.line(ui.canvas.Pt.new(size * 0.76, size * 0.24), ui.canvas.Pt.new(size * 0.76, size * 0.46), st)
+    })
+    v.decorative()
+}
+
 pub fn icon_lightbulb<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
         let st = stroke(ink, 2.4)
