@@ -36,6 +36,7 @@ pub enum Msg {
     Back
     Quit
     ClearNotice { id: u64 }
+    RefreshInstalled
     WindowChanged { width: u32, height: u32 }
 }
 
@@ -50,6 +51,7 @@ pub struct State {
     pub appimages_dir: str = "~/AppImages"
     pub apps: Vec<gearpulse.core.AppEntry> = []
     pub icons: Map<str, IconTexture> = Map.new()
+    pub updates: Set<str> = Set.new()
     pub screen: Screen = .Installed
     pub history: Vec<Screen> = []
     pub selected_app: Option<u64> = .None
@@ -160,6 +162,15 @@ pub fn matches_query(entry: gearpulse.core.AppEntry, query: str) -> bool {
     std.text.lower(entry.name).contains(needle)
 }
 
+pub fn has_update(s: State, entry: gearpulse.core.AppEntry) -> bool {
+    s.updates.contains(entry.file_path)
+}
+
+pub fn refresh_installed(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    s.appimages_dir = gearpulse.core.expand_tilde(s.settings.appimages_default_folder)
+    s.apps = gearpulse.core.list_installed_for_settings(s.settings)
+}
+
 pub fn filtered_count(s: State) -> u64 {
     let count = 0u64
     for entry in s.apps {
@@ -169,6 +180,47 @@ pub fn filtered_count(s: State) -> u64 {
 }
 
 priv const DISABLED_OPACITY: f32 = 0.45
+priv const ROW_UPDATE_BADGE_POINTS: f32 = 12.0
+priv const ROW_CHEVRON_POINTS: f32 = 14.0
+priv const ROW_GAP_POINTS: f32 = 12.0
+
+pub fn app_row_text_width(content_w: f32, update_available: bool) -> f32 {
+    let base = content_w - 26.0 - ROW_ICON_POINTS - ROW_CHEVRON_POINTS - ROW_GAP_POINTS * 2.0
+    let adjusted = if update_available { base - ROW_GAP_POINTS - ROW_UPDATE_BADGE_POINTS } else { base }
+    std.f32.max(adjusted, 0.0)
+}
+
+priv fn ellipsize_text<Msg>(mut v: ui.View<Msg>, text: str, max_w: f32, font: ui.Font) -> str {
+    if text.is_empty() || !(max_w > 0.0) { return "" }
+    let full_w = v.measure_text(text, font)
+    if full_w <= max_w { return text.clone() }
+    let dots = "…"
+    let dots_w = v.measure_text(dots, font)
+    if dots_w > max_w { return "" }
+    let bounds: Vec<u64> = [0u64]
+    let i = 0u64
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let step = if d.len > 0u64 { d.len } else { 1u64 }
+        i += step
+        bounds.push(i)
+    }
+    let lo = 0u64
+    let hi = bounds.len() - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        let prefix = text[0..bounds[mid]]
+        let prefix_w = if prefix.is_empty() { 0.0 } else { v.measure_text(prefix, font) }
+        if prefix_w + dots_w <= max_w {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    if lo == 0u64 { return dots.clone() }
+    let prefix = text[0..bounds[lo]]
+    "${prefix}${dots}"
+}
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let p = palette(s.theme)
@@ -182,11 +234,12 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env } {
     if s.modal.is_some() {
         match move msg {
             .CloseModal => { s.modal = .None }
             .ClearNotice { id } => clear_toast(mut s, mut cmds, id)
+            .RefreshInstalled => { refresh_installed(mut s) }
             .WindowChanged { width, height } => {
                 s.settings.window_width = clamp_window_dimension(width)
                 s.settings.window_height = clamp_window_dimension(height)
@@ -241,6 +294,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Quit => cmds.quit()
         .ClearNotice { id } => clear_toast(mut s, mut cmds, id)
+        .RefreshInstalled => { refresh_installed(mut s) }
         .WindowChanged { width, height } => {
             s.settings.window_width = clamp_window_dimension(width)
             s.settings.window_height = clamp_window_dimension(height)
@@ -389,19 +443,41 @@ priv fn draw_installed(mut v: ui.View<Msg>, s: State, p: Palette) {
     })
     v.col("installed", ui.Box { h: .Fill, style: content_st, gap: 12.0 }) { mut v =>
         if s.search_open { draw_search_bar(mut v, s, p) }
-        v.row("toolbar", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-            let heading_st = v.style(ui.Style {
-                color: .Some(p.text)
-                font: ui.Font.sized(FONT_HEADING, ui.FACE_BOLD)
-            })
-            v.text_box("heading", "Installed applications", .Fill, .Hug, heading_st)
+        draw_installed_toolbar(mut v, p, content_w)
+        if s.apps.is_empty() {
+            draw_empty_state(mut v, s, p)
+        } else if filtered_count(s) == 0u64 {
+            draw_no_results(mut v, p)
+        } else {
+            v.scroll("apps_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_apps_card(mut v, s, p, content_w)
+            }
+        }
+    }
+}
+
+priv fn draw_installed_toolbar(mut v: ui.View<Msg>, p: Palette, content_w: f32) {
+    let heading_font = ui.Font.sized(FONT_HEADING, ui.FACE_BOLD)
+    let heading_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: heading_font
+    })
+    let updates_font = ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+    let updates_w = v.measure_text("Check for updates", updates_font) + 30.0
+    if content_w < 520.0 {
+        v.col("toolbar", ui.Box { h: .Hug, align: .Start, gap: 8.0 }) { mut v =>
+            let heading = ellipsize_text(mut v, "Installed applications", content_w, heading_font)
+            v.text_box("heading", heading, .Fill, .Hug, heading_st)
             v.describe_heading()
             draw_check_updates_button(mut v, p)
         }
-        if filtered_count(s) == 0u64 {
-            draw_empty_state(mut v, s, p)
-        } else {
-            draw_apps_card(mut v, s, p)
+    } else {
+        v.row("toolbar", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            let heading_max = std.f32.max(content_w - updates_w - 10.0, 0.0)
+            let heading = ellipsize_text(mut v, "Installed applications", heading_max, heading_font)
+            v.text_box("heading", heading, .Fill, .Hug, heading_st)
+            v.describe_heading()
+            draw_check_updates_button(mut v, p)
         }
     }
 }
@@ -466,18 +542,40 @@ priv fn draw_empty_state(mut v: ui.View<Msg>, s: State, p: Palette) {
         v.text("empty_title", "Get started", title_st)
         let body_st = v.style(ui.Style {
             color: .Some(p.text)
-            font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+            font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center)
         })
-        v.text("empty_line1", "Drag and drop an AppImage here or click on the \"+\" icon.", body_st)
+        v.text_box("empty_line1", "Drag and drop an AppImage here or click on the \"+\" icon.", .Fill, .Hug, body_st)
         let hint_st = v.style(ui.Style {
             color: .Some(p.muted)
-            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
         })
-        v.text("empty_line2", "Apps are kept in ${s.appimages_dir}. Change that in Preferences.", hint_st)
+        v.text_box("empty_line2", "Apps are kept in ${s.appimages_dir}. Change that in Preferences.", .Fill, .Hug, hint_st)
         v.col("empty_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             draw_pill_button(mut v, "welcome_button", "Show welcome screen", .OpenWelcome, p)
             draw_pill_button(mut v, "preferences_button", "Open Preferences", .OpenPreferences, p)
         }
+    }
+}
+
+priv fn draw_no_results(mut v: ui.View<Msg>, p: Palette) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        border_w: 1.0
+        border: .Some(p.card_border)
+        radius: 12.0
+        pad: ui.Insets.all(28.0)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center)
+    })
+    let hint_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
+    })
+    v.col("no_results", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 4.0 }) { mut v =>
+        v.text_box("title", "No apps found", .Fill, .Hug, title_st)
+        v.text_box("hint", "Try a different search.", .Fill, .Hug, hint_st)
     }
 }
 
@@ -499,7 +597,7 @@ priv fn draw_pill_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Ms
     v.button_box(key, label, .Hug, .Fixed(36.0), st, move msg)
 }
 
-priv fn draw_apps_card(mut v: ui.View<Msg>, s: State, p: Palette) {
+priv fn draw_apps_card(mut v: ui.View<Msg>, s: State, p: Palette, content_w: f32) {
     let card_st = v.style(ui.Style {
         bg: .Some(p.card_bg)
         border_w: 1.0
@@ -514,7 +612,7 @@ priv fn draw_apps_card(mut v: ui.View<Msg>, s: State, p: Palette) {
         for i in 0..s.apps.len() {
             let entry = s.apps[i]
             if matches_query(entry, s.search_query) {
-                draw_app_row(mut v, i, entry, s, p)
+                draw_app_row(mut v, i, entry, s, p, content_w)
                 seen += 1u64
                 if seen < total {
                     v.rect("row_divider_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
@@ -530,7 +628,9 @@ priv fn app_initial(name: str) -> str {
     std.text.upper(name[0..d.len].clone())
 }
 
-priv fn draw_app_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppEntry, s: State, p: Palette) {
+priv fn draw_app_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppEntry, s: State, p: Palette, content_w: f32) {
+    let update_available = has_update(s, entry)
+    let max_text_w = app_row_text_width(content_w, update_available)
     let row_st = v.style(ui.Style {
         bg: .Some(p.card_bg)
         hover_bg: .Some(p.row_hover)
@@ -542,23 +642,27 @@ priv fn draw_app_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppE
         radius: 10.0
         clip_children: true
     })
+    let letter_font = ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
     let letter_st = v.style(ui.Style {
         color: .Some(p.accent)
-        font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
+        font: letter_font
     })
+    let name_font = ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
     let name_st = v.style(ui.Style {
         color: .Some(p.text)
-        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        font: name_font
     })
+    let desc_font = ui.Font.sized(13.0, ui.FACE_REGULAR)
     let desc_st = v.style(ui.Style {
         color: .Some(p.muted)
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        font: desc_font
     })
+    let info_font = ui.Font.sized(12.0, ui.FACE_REGULAR)
     let info_st = v.style(ui.Style {
         color: .Some(p.faint)
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        font: info_font
     })
-    v.row_ix(index, ui.Box { w: .Fill, h: .Fixed(72.0), style: row_st, align: .Center, gap: 12.0 }) { mut v =>
+    v.row_ix(index, ui.Box { w: .Fill, h: .Fixed(72.0), style: row_st, align: .Center, gap: ROW_GAP_POINTS }) { mut v =>
         v.row("tile", ui.Box { w: .Fixed(ROW_ICON_POINTS), h: .Fixed(ROW_ICON_POINTS), style: tile_st, align: .Center, justify: .Center }) { mut v =>
             let show_icon = false
             if s.icons.get_view_str(entry.file_path) is .Some(texture) {
@@ -574,13 +678,22 @@ priv fn draw_app_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppE
             }
         }
         v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            v.text("name", entry.name, name_st)
+            let name = ellipsize_text(mut v, entry.name, max_text_w, name_font)
+            v.text("name", name, name_st)
             if !entry.description.is_empty() {
-                v.text("description", entry.description, desc_st)
+                let description = ellipsize_text(mut v, entry.description, max_text_w, desc_font)
+                v.text("description", description, desc_st)
             }
-            v.text("info", gearpulse.core.AppEntry.info_line(entry), info_st)
+            let info = ellipsize_text(mut v, gearpulse.core.AppEntry.info_line(entry), max_text_w, info_font)
+            v.text("info", info, info_st)
         }
-        icon_chevron_right(mut v, "chevron", 14.0, p.faint)
+        if update_available {
+            v.row("update_badge", ui.Box { w: .Fixed(ROW_UPDATE_BADGE_POINTS), h: .Fixed(ROW_UPDATE_BADGE_POINTS), align: .Center, justify: .Center }) { mut v =>
+                icon_update_badge(mut v, "icon", ROW_UPDATE_BADGE_POINTS, p.accent)
+            }
+            v.describe_image("Update available")
+        }
+        icon_chevron_right(mut v, "chevron", ROW_CHEVRON_POINTS, p.faint)
     }
     v.on_click(.SelectApp { index })
     v.describe_click_label("Open details for ${entry.name}")

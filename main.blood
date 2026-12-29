@@ -25,7 +25,9 @@ pub fn main() -> u8 {
         core.prepare_log() ?? ()
         core.log_line(settings, "Starting Gear Pulse", false) ?? ()
         let folder = core.expand_tilde(settings.appimages_default_folder)
-        let status = app.run(move app.State { settings, appimages_dir: folder })
+        let state = app.State { settings, appimages_dir: folder }
+        app.refresh_installed(mut state)
+        let status = app.run(move state)
         core.cleanup_run_temp() ?? ()
         status
     }

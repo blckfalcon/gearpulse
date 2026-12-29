@@ -55,6 +55,20 @@ pub fn icon_chevron_right<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui
     v.decorative()
 }
 
+pub fn icon_update_badge<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let cx = size * 0.5
+        c.tri_solid(
+            ui.canvas.Pt.new(cx - size * 0.36, size * 0.68),
+            ui.canvas.Pt.new(cx + size * 0.36, size * 0.68),
+            ui.canvas.Pt.new(cx, size * 0.32),
+            ink,
+            0u32,
+        )
+    })
+    v.decorative()
+}
+
 pub fn icon_lightbulb<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
         let st = stroke(ink, 2.4)
