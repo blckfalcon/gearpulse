@@ -1,0 +1,390 @@
+namespace gearpulse.core
+
+pub const FUSE_MISSING_MARKER: str = "AppImages require FUSE to run."
+pub const FUSE_MISSING_MESSAGE: str = "AppImages require FUSE to run. You might still be able to run it with --appimage-extract-and-run in the command line arguments.\n\nClick the link below for more information.\nhttps://github.com/AppImage/AppImageKit/wiki/FUSE"
+pub const TERMINAL_APP_MESSAGE: str = "This app runs in the terminal"
+pub const NIXOS_APPIMAGE_RUN_MESSAGE: str = "Running AppImages on NixOS requires appimage-run"
+
+priv const LAUNCH_OUTPUT_LIMIT: u64 = 65536u64
+
+@derive(Copy, Eq, Show)
+pub enum LaunchMode {
+    GtkLaunch
+    DesktopExec
+    Direct
+    AppImageRun
+}
+
+@derive(Copy, Eq, Show)
+pub enum LaunchFailure {
+    NotTrusted
+    TerminalApp
+    InvalidEntry
+    MissingAppImageRun
+    FuseMissing
+    Io
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct LaunchError {
+    pub failure: LaunchFailure
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct LaunchTools {
+    pub gtk_launch: str = "gtk-launch"
+    pub ps: str = "ps"
+    pub appimage_run: str = "appimage-run"
+    pub os_release_path: str = ""
+}
+
+@derive(Eq, Show)
+pub struct LaunchOptions {
+    pub probe_timeout_ns: u64 = 500_000_000u64
+    pub output_dir: str = ""
+}
+
+@derive(Eq, Show)
+pub struct LaunchOutcome {
+    pub mode: LaunchMode
+    pub output: str = ""
+    pub pid: Option<u32> = .None
+}
+
+priv struct LaunchPlan {
+    mode: LaunchMode
+    argv: Vec<str>
+}
+
+pub fn is_app_running(entry: AppEntry) -> Option<bool> needs { std.sys.Process } {
+    is_app_running_with(entry, LaunchTools {})
+}
+
+pub fn is_app_running_with(entry: AppEntry, tools: LaunchTools) -> Option<bool> needs { std.sys.Process } {
+    if entry.file_path.is_empty() { return .Some(false) }
+    let cmd = std.sys.command(tools.ps)
+    std.sys.arg(mut cmd, "-eo")
+    std.sys.arg(mut cmd, "exe")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    for line in out.stdout.lines() {
+        if line.trim() == entry.file_path { return .Some(true) }
+    }
+    .Some(false)
+}
+
+pub fn run_app(entry: AppEntry) -> LaunchOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { LaunchError } {
+    run_app_with(entry, LaunchTools {}, LaunchOptions {})?
+}
+
+pub fn run_app_with(entry: AppEntry, tools: LaunchTools, options: LaunchOptions) -> LaunchOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { LaunchError } {
+    let plan = plan_launch(entry, tools)?
+    let log_path = launch_output_path(options)?
+    defer remove_quiet(log_path)
+    let program = plan.argv[0].clone()
+    let cmd = std.sys.command(program)
+    let i = 1u64
+    while i < plan.argv.len() {
+        std.sys.arg(mut cmd, plan.argv[i].clone())
+        i += 1u64
+    }
+    let spawn_options = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .File { path: log_path.clone(), append: true }
+        stderr: .File { path: log_path.clone(), append: true }
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, spawn_options) catch {
+        std.sys.IoError { kind, .. } => fail LaunchError { failure: .Io, message: "Cannot launch ${program}: ${std.sys.IoKind.message(kind)}" }
+    }
+    let waited = child.wait_within(options.probe_timeout_ns) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.IoChild.abort(move child)
+            fail LaunchError { failure: .Io, message: "Cannot wait for launched app: ${std.sys.IoKind.message(kind)}" }
+        }
+    }
+    match waited {
+        .Some(exit) => {
+            let _closed = std.sys.IoChild.close(move child) catch {
+                std.sys.IoError { kind, .. } => fail LaunchError { failure: .Io, message: "Cannot collect launch result: ${std.sys.IoKind.message(kind)}" }
+            }
+            let output = read_launch_output(log_path)
+            if output.contains(FUSE_MISSING_MARKER) {
+                fail LaunchError { failure: .FuseMissing, message: FUSE_MISSING_MESSAGE }
+            }
+            let exited_ok = match exit {
+                .Code { code } => code == 0u8
+                _ => false
+            }
+            if !exited_ok {
+                let status = exit_status_text(exit)
+                let trimmed = output.trim()
+                let message = if trimmed.is_empty() {
+                    "App exited with ${status}"
+                } else {
+                    "App exited with ${status}: ${trimmed}"
+                }
+                fail LaunchError { failure: .Failed, message }
+            }
+            LaunchOutcome { mode: plan.mode, output, pid: .None }
+        }
+        .None => {
+            let output = read_launch_output(log_path)
+            if output.contains(FUSE_MISSING_MARKER) {
+                std.sys.IoChild.abort(move child)
+                fail LaunchError { failure: .FuseMissing, message: FUSE_MISSING_MESSAGE }
+            }
+            let detached = std.sys.IoChild.detach(move child)
+            match move detached {
+                .Ok(pid) => LaunchOutcome { mode: plan.mode, output, pid: .Some(pid) }
+                .Err(err) => {
+                    let std.sys.IoDetachError { child, error: detach_error } = move err
+                    std.sys.IoChild.abort(move child)
+                    fail LaunchError { failure: .Io, message: "Cannot detach launched app: ${std.sys.IoKind.message(detach_error.kind)}" }
+                }
+            }
+        }
+    }
+}
+
+priv fn plan_launch(entry: AppEntry, tools: LaunchTools) -> LaunchPlan needs { std.sys.Fs, std.sys.Env } fails { LaunchError } {
+    if !entry.trusted {
+        fail LaunchError { failure: .NotTrusted, message: "App is not trusted: ${entry.file_path}" }
+    }
+    let desktop_path = desktop_path_of(entry)
+    let desktop: Option<DesktopEntry> = .None
+    match desktop_path {
+        .Some(path) => desktop = load_desktop_entry_quiet(path)
+        .None => {}
+    }
+    if entry.terminal || desktop_entry_is_terminal(desktop) {
+        fail LaunchError { failure: .TerminalApp, message: TERMINAL_APP_MESSAGE }
+    }
+    let installed = entry.status == .Installed
+    if installed && desktop_path.is_some() {
+        if resolve_tool(tools.gtk_launch) is .Some(gtk_launch) {
+            let path = desktop_path ?? ""
+            let base = std.path.file_name(path) catch { std.NotFound { .. } => path.clone() }
+            let argv: Vec<str> = [gtk_launch]
+            argv.push(base)
+            return LaunchPlan { mode: .GtkLaunch, argv }
+        }
+    }
+    if is_nixos(tools) {
+        return plan_nixos(entry, tools, desktop, installed)?
+    }
+    if installed {
+        if desktop is .Some(found) {
+            let tokens = filter_field_codes(tokenize_desktop_exec(found.exec))
+            if !tokens.is_empty() {
+                return build_argv_plan(.DesktopExec, tokens, [])?
+            }
+        }
+        let args = filter_field_codes(tokenize_desktop_exec(entry.exec_arguments))
+        return build_direct_plan(entry.file_path, args, entry.env_variables)?
+    }
+    let args: Vec<str> = []
+    let envs: Vec<str> = []
+    match desktop {
+        .Some(found) => {
+            let parts = extract_exec_parts(found.exec)
+            args = filter_field_codes(parts.arguments)
+            if !entry.env_variables.is_empty() {
+                envs = entry.env_variables.clone()
+            } else {
+                envs = parts.env_vars.clone()
+            }
+        }
+        .None => {
+            args = filter_field_codes(tokenize_desktop_exec(entry.exec_arguments))
+            envs = entry.env_variables.clone()
+        }
+    }
+    build_direct_plan(entry.file_path, args, envs)?
+}
+
+priv fn plan_nixos(entry: AppEntry, tools: LaunchTools, desktop: Option<DesktopEntry>, installed: bool) -> LaunchPlan needs { std.sys.Fs, std.sys.Env } fails { LaunchError } {
+    let appimage_run = match resolve_tool(tools.appimage_run) {
+        .Some(found) => found
+        .None => fail LaunchError { failure: .MissingAppImageRun, message: NIXOS_APPIMAGE_RUN_MESSAGE }
+    }
+    let target = entry.file_path.clone()
+    let args: Vec<str> = []
+    let envs: Vec<str> = []
+    match desktop {
+        .Some(found) => {
+            let parts = extract_exec_parts(found.exec)
+            if installed {
+                if !found.try_exec.is_empty() {
+                    target = found.try_exec.clone()
+                } else if !parts.executable.is_empty() {
+                    target = parts.executable.clone()
+                }
+            }
+            args = filter_field_codes(parts.arguments)
+            if !entry.env_variables.is_empty() {
+                envs = entry.env_variables.clone()
+            } else {
+                envs = parts.env_vars.clone()
+            }
+        }
+        .None => {
+            args = filter_field_codes(tokenize_desktop_exec(entry.exec_arguments))
+            envs = entry.env_variables.clone()
+        }
+    }
+    let base: Vec<str> = [appimage_run, target]
+    for arg in args {
+        base.push(arg.clone())
+    }
+    build_argv_plan(.AppImageRun, base, envs)?
+}
+
+priv fn build_direct_plan(target: str, arguments: Vec<str>, env_vars: [str]) -> LaunchPlan fails { LaunchError } {
+    let base: Vec<str> = [target.clone()]
+    for arg in arguments {
+        base.push(arg.clone())
+    }
+    build_argv_plan(.Direct, base, env_vars)?
+}
+
+priv fn build_argv_plan(mode: LaunchMode, base: Vec<str>, env_vars: [str]) -> LaunchPlan fails { LaunchError } {
+    if base.is_empty() || base[0].is_empty() {
+        fail LaunchError { failure: .InvalidEntry, message: "App has no executable path" }
+    }
+    LaunchPlan { mode, argv: with_env_prefix(base, env_vars) }
+}
+
+priv fn with_env_prefix(base: Vec<str>, env_vars: [str]) -> Vec<str> {
+    let has_env = for value in env_vars {
+        if !value.is_empty() { break true }
+    } else {
+        false
+    }
+    if !has_env { return base.clone() }
+    let out: Vec<str> = ["env"]
+    for value in env_vars {
+        if !value.is_empty() { out.push(value.clone()) }
+    }
+    for item in base {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn desktop_path_of(entry: AppEntry) -> Option<str> {
+    match entry.desktop_file_path {
+        .Some(path) if !path.is_empty() => .Some(path.clone())
+        _ => .None
+    }
+}
+
+priv fn load_desktop_entry_quiet(path: str) -> Option<DesktopEntry> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    if text.trim().is_empty() { return .None }
+    .Some(parse_desktop_entry(text))
+}
+
+priv fn desktop_entry_is_terminal(desktop: Option<DesktopEntry>) -> bool {
+    match desktop {
+        .Some(found) => found.terminal
+        .None => false
+    }
+}
+
+priv fn executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.path.resolve(path) catch { std.sys.IoError { .. } => return false }
+    let info = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
+    if info.kind != .File { return false }
+    (info.mode & 0o111u16) != 0u16
+}
+
+priv fn resolve_tool(tool: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if tool.is_empty() { return .None }
+    if tool.contains("/") {
+        if executable_file(tool) { return .Some(tool.clone()) }
+        return .None
+    }
+    let path_env = std.sys.Env.var_non_empty("PATH") ?? ""
+    for dir in std.path.split_paths(path_env) {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, tool)
+        if executable_file(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+priv fn is_nixos(tools: LaunchTools) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = if !tools.os_release_path.is_empty() {
+        tools.os_release_path.clone()
+    } else if std.sys.Env.var_non_empty("FLATPAK_ID") is .Some(_) {
+        "/run/host/os-release"
+    } else {
+        "/etc/os-release"
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    for line in text.lines() {
+        if line.trim() == "NAME=NixOS" { return true }
+    }
+    false
+}
+
+priv fn launch_output_path(options: LaunchOptions) -> str needs { std.sys.Fs, std.sys.Env } fails { LaunchError } {
+    let dir = if options.output_dir.is_empty() {
+        run_temp_dir()
+    } else {
+        options.output_dir.clone()
+    }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail LaunchError { failure: .Io, message: "Cannot create launch output folder: ${dir}" }
+    }
+    let seed = std.sys.Fs.temp_seed(std.path.join(dir, "launch.log"))
+    let name = std.text.Builder.with_capacity(48u64)
+    name.push_str("launch-")
+    name.push_i64(seed.0.to_i64())
+    name.push_scalar(45u32)
+    name.push_u64(seed.1)
+    name.push_str(".log")
+    let path = std.path.join(dir, name.finish())
+    std.sys.Fs.remove_tree(path) ?? ()
+    path
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) ?? ()
+}
+
+priv fn read_launch_output(path: str) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    defer std.sys.Fs.close_quiet(fd)
+    let buffer = std.bytes.Bytes.with_capacity(LAUNCH_OUTPUT_LIMIT)
+    let _read = std.sys.Fs.read_at(fd, 0u64, LAUNCH_OUTPUT_LIMIT, mut buffer) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let text = std.bytes.Bytes.to_str(buffer) catch {
+        std.Malformed { .. } => return ""
+    }
+    text
+}
+
+priv fn exit_status_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit code ${code}"
+        .Signal { number } => "signal ${number}"
+        .Unknown => "unknown status"
+    }
+}
