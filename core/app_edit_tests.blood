@@ -1,0 +1,612 @@
+namespace gearpulse.core
+
+priv fn ae_write_exec(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+}
+
+priv fn ae_write_appimage(path: str, marker: u8) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: [u8; 64] = [0u8; 64]
+    raw[0] = 0x7fu8
+    raw[1] = 0x45u8
+    raw[2] = 0x4cu8
+    raw[3] = 0x46u8
+    raw[4] = 2u8
+    raw[5] = 1u8
+    raw[8] = 0x41u8
+    raw[9] = 0x49u8
+    raw[10] = 2u8
+    raw[18] = 0x3eu8
+    raw[19] = 0x00u8
+    raw[32] = marker
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 64u64 {
+        out.push(raw[i])
+        i += 1u64
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn ae_marker(path: str) -> u8 needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 0u8 }
+    if bytes.len() <= 32u64 { return 0u8 }
+    bytes[32]
+}
+
+priv fn ae_paths(root: str) -> InstallPaths {
+    InstallPaths {
+        appimages_dir: std.path.join(root, "AppImages")
+        applications_dir: std.path.join(std.path.join(root, ".local/share"), "applications")
+        apps_config_path: std.path.join(std.path.join(root, ".config/gearpulse"), "apps.json")
+    }
+}
+
+priv fn ae_settings(paths: InstallPaths) -> Settings {
+    Settings {
+        appimages_default_folder: paths.appimages_dir.clone()
+        move_appimage_on_integration: false
+        block_unsafe_extractor: true
+    }
+}
+
+priv fn ae_entry(app_path: str, desktop_path: str) -> AppEntry {
+    AppEntry {
+        name: "Demo"
+        description: "Demo app"
+        file_path: app_path.clone()
+        desktop_file_path: .Some(desktop_path.clone())
+        icon_path: .None
+        version: .Some("1.0")
+        size: 64u64
+        arch: .X86_64
+        status: .Installed
+        trusted: true
+        appimage_type: 2u8
+    }
+}
+
+priv fn ae_write_fixture(fixture: str, name: str, comment: str, version: str, desktop_exec: str, icon_ext: str, icon_marker: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let desktop_text = std.text.Builder.with_capacity(192u64)
+    desktop_text.push_str("[Desktop Entry]\nType=Application\nName=")
+    desktop_text.push_str(encode_desktop_value(name))
+    desktop_text.push_str("\nComment=")
+    desktop_text.push_str(encode_desktop_value(comment))
+    desktop_text.push_str("\nExec=")
+    desktop_text.push_str(encode_desktop_value(desktop_exec))
+    desktop_text.push_str("\nIcon=demo\nTerminal=false\nActions=act;\n")
+    if !version.is_empty() {
+        desktop_text.push_str("X-AppImage-Version=")
+        desktop_text.push_str(encode_desktop_value(version))
+        desktop_text.push_str("\n")
+    }
+    desktop_text.push_str("\n[Desktop Action act]\nName=Act\nExec=/opt/demo --action %F\n")
+    std.sys.write_text(std.path.join(fixture, "demo.desktop"), desktop_text.finish())?
+    if icon_ext == "svg" {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- ${icon_marker} --></svg>"
+        std.sys.write_text(std.path.join(fixture, "demo.svg"), svg)?
+    } else {
+        let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+        std.sys.Fs.write(std.path.join(fixture, "demo.png"), png)?
+    }
+}
+
+priv fn ae_prepared(root: str, tag: str, source: str, name: str, version: str, desktop_exec: str, icon_ext: str, icon_marker: str) -> AppEntry needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cache = std.path.join(root, "cache-${tag}")
+    std.sys.Fs.make_dir_all(cache)?
+    let desktop_text = std.text.Builder.with_capacity(160u64)
+    desktop_text.push_str("[Desktop Entry]\nType=Application\nName=")
+    desktop_text.push_str(encode_desktop_value(name))
+    desktop_text.push_str("\nComment=")
+    desktop_text.push_str(encode_desktop_value("Old ${name} comment"))
+    desktop_text.push_str("\nExec=")
+    desktop_text.push_str(encode_desktop_value(desktop_exec))
+    desktop_text.push_str("\nIcon=demo\nTerminal=false\nX-Custom-Key=keep me\n")
+    if !version.is_empty() {
+        desktop_text.push_str("X-AppImage-Version=")
+        desktop_text.push_str(encode_desktop_value(version))
+        desktop_text.push_str("\n")
+    }
+    std.sys.write_text(std.path.join(cache, "app.desktop"), desktop_text.finish())?
+    let icon_file = ""
+    if icon_ext == "svg" {
+        icon_file = std.path.join(cache, "icon.svg")
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- ${icon_marker} --></svg>"
+        std.sys.write_text(icon_file, svg)?
+    } else if icon_ext == "png" {
+        icon_file = std.path.join(cache, "icon.png")
+        let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+        std.sys.Fs.write(icon_file, png)?
+    }
+    let icon_path: Option<str> = if icon_ext.is_empty() { .None } else { .Some(icon_file.clone()) }
+    let version_opt: Option<str> = if version.is_empty() { .None } else { .Some(version.clone()) }
+    AppEntry {
+        name: name.clone()
+        description: "Old ${name} comment"
+        file_path: source.clone()
+        desktop_file_path: .Some(std.path.join(cache, "app.desktop"))
+        icon_path
+        version: version_opt
+        size: 64u64
+        arch: .X86_64
+        status: .NotInstalled
+        trusted: true
+        terminal: false
+        appimage_type: 2u8
+    }
+}
+
+priv fn ae_stub_prelude(name: str, log_path: str) -> str {
+    let template = r#"#!/bin/sh
+echo '__NAME__' >> '__LOG__'
+for a in "$@"; do
+  echo "$a" >> '__LOG__'
+done
+"#
+    template.replace("__NAME__", name).replace("__LOG__", log_path)
+}
+
+priv fn ae_write_success_tool(path: str, name: str, log_path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ae_stub_prelude(name, log_path)
+    text.push("exit 0\n")
+    ae_write_exec(path, text)?
+}
+
+priv fn ae_write_fail_tool(path: str, name: str, log_path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ae_stub_prelude(name, log_path)
+    text.push("exit 1\n")
+    ae_write_exec(path, text)?
+}
+
+priv fn ae_write_dwarfsextract_stub(path: str, log_path: str, fixture: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ae_stub_prelude("dwarfsextract", log_path)
+    let template = r#"out=""
+for a in "$@"; do
+  case "$a" in
+    --output=*) out="${a#--output=}" ;;
+  esac
+done
+mkdir -p "$out"
+cp -a '__FIXTURE__/.' "$out"/
+exit 0
+"#
+    text.push(template.replace("__FIXTURE__", fixture))
+    ae_write_exec(path, text)?
+}
+
+priv fn ae_extract_tools(dir: str) -> ExtractTools {
+    ExtractTools {
+        dwarfsck: std.path.join(dir, "dwarfsck")
+        dwarfsextract: std.path.join(dir, "dwarfsextract")
+        sevenzip: std.path.join(dir, "7zz")
+        get_appimage_offset: std.path.join(dir, "get_appimage_offset")
+        unsquashfs: std.path.join(dir, "unsquashfs")
+    }
+}
+
+priv fn ae_write_failing_extract_tools(tools: ExtractTools, log_path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    ae_write_fail_tool(tools.dwarfsck, "dwarfsck", log_path)?
+    ae_write_fail_tool(tools.dwarfsextract, "dwarfsextract", log_path)?
+    ae_write_fail_tool(tools.sevenzip, "7zz", log_path)?
+    ae_write_fail_tool(tools.get_appimage_offset, "get_appimage_offset", log_path)?
+    ae_write_fail_tool(tools.unsquashfs, "unsquashfs", log_path)?
+}
+
+priv fn ae_install_initial(root: str, paths: InstallPaths, settings: Settings, tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, InstallError } {
+    let source = std.path.join(root, "Demo-1.AppImage")
+    ae_write_appimage(source, 1u8)?
+    let entry = ae_prepared(root, "initial", source, "Demo", "1.0.0", "env FOO=bar /opt/demo --old %F", "svg", "old-icon")?
+    install_app_with(move entry, settings, InstallOptions {}, paths, tools)?
+}
+
+test "normalize_website accepts HTTP(S) URLs with hosts and rejects invalid ones" {
+    assert normalize_website("")? == ""
+    assert normalize_website("   ")? == ""
+    assert normalize_website("https://example.com/app?x=1#top")? == "https://example.com/app?x=1#top"
+    assert normalize_website("  https://example.com/app  ")? == "https://example.com/app"
+    assert normalize_website("HTTP://localhost:8080")? == "HTTP://localhost:8080"
+    assert normalize_website("http://localhost:8080/path")? == "http://localhost:8080/path"
+    let invalid: Vec<str> = [
+        "example.com"
+        "ftp://example.com"
+        "https://"
+        "http://"
+        "http:///path"
+        "https://?q=1"
+        "https://#frag"
+        "https://bad url"
+        "https://example.com/a\nb"
+        "http://:8080"
+    ]
+    for raw in invalid {
+        let rejected = try {
+            let _ = normalize_website(raw)?
+            false
+        } catch {
+            EditError { failure, .. } => failure == .InvalidWebsite
+        }
+        assert rejected
+    }
+}
+
+test "update_website persists valid URLs and leaves config untouched on invalid input" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-website")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let config_path = std.path.join(root, "config/apps.json")
+        let app_path = std.path.join(root, "Apps/Demo.AppImage")
+        let options: Map<str, str> = Map.new()
+        options.insert("repository", "owner/demo")
+        let initial = AppConfig {
+            folder: "/srv/apps"
+            website: "https://old.example/demo"
+            default_exec_arguments: "--old"
+            update_manager: .Some(UpdateManagerConfig { manager: "github", options })
+        }
+        set_app_config(config_path, app_path, initial)?
+        let other = AppConfig { website: "https://other.example" }
+        set_app_config(config_path, "/other/app.AppImage", other)?
+        let before = std.sys.Fs.read_text(config_path)?
+        let entry = AppEntry { name: "Demo", file_path: app_path.clone(), status: .Installed, trusted: true }
+        let rejected = try {
+            let _ = update_website_with(entry, "ftp://bad.example", config_path)?
+            false
+        } catch {
+            EditError { failure, .. } => failure == .InvalidWebsite
+        }
+        assert rejected
+        assert std.sys.Fs.read_text(config_path)? == before
+
+        let saved = update_website_with(entry, "  https://example.com/demo  ", config_path)?
+        assert saved.website == "https://example.com/demo"
+        assert saved.folder == "/srv/apps"
+        assert saved.default_exec_arguments == "--old"
+        assert saved.update_manager == initial.update_manager
+        assert get_app_config(config_path, app_path) == saved
+        assert get_app_config(config_path, "/other/app.AppImage") == other
+
+        let cleared = update_website_with(entry, "", config_path)?
+        assert cleared.website == ""
+        assert get_app_config(config_path, app_path).website == ""
+        assert get_app_config(config_path, app_path).folder == "/srv/apps"
+    }
+}
+
+test "update_website resolves the config path from the XDG environment" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-website-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let config_home = std.path.join(root, "config")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", config_home.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            let app_path = std.path.join(root, "Apps/Env.AppImage")
+            let entry = AppEntry { name: "Env", file_path: app_path.clone(), status: .Installed, trusted: true }
+            let saved = update_website(entry, "https://example.com/env")?
+            assert saved.website == "https://example.com/env"
+            let config_path = std.path.join(config_home, "gearpulse/apps.json")
+            assert get_app_config(config_path, app_path).website == "https://example.com/env"
+        }
+    }
+}
+
+test "parse_exec_arguments rejects control characters and unmatched quotes" {
+    let parsed = parse_exec_arguments(r#"--flag "two words" '' --x"#)?
+    assert parsed.len() == 4u64
+    assert parsed[0] == "--flag"
+    assert parsed[1] == "two words"
+    assert parsed[2] == ""
+    assert parsed[3] == "--x"
+    assert parse_exec_arguments("   ")?.len() == 0u64
+    let invalid: Vec<str> = [
+        "--flag \"unterminated"
+        "--flag 'unterminated"
+        "--flag\nnext"
+        "--flag\rnext"
+    ]
+    for raw in invalid {
+        let rejected = try {
+            let _ = parse_exec_arguments(raw)?
+            false
+        } catch {
+            EditError { failure, .. } => failure == .InvalidArguments
+        }
+        assert rejected
+    }
+}
+
+test "update_exec_arguments rewrites only the main Exec and preserves desktop metadata" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-args")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let app_path = std.path.join(root, "My Apps/Demo App.AppImage")
+        let desktop_path = std.path.join(root, "demo.desktop")
+        let original = "[Desktop Entry]\nType=Application\nName=Demo\nComment=Keep comment\nExec=env FOO=bar \"${app_path}\" --old %F\nTryExec=${app_path}\nIcon=/tmp/demo.svg\nActions=act;\nX-Custom=keep\n\n[Desktop Action act]\nName=Act\nExec=\"${app_path}\" --action\n\n[Other]\nKey=Value\n"
+        std.sys.write_text(desktop_path, original)?
+        let invalid: Vec<str> = [
+            "--flag \"oops"
+            "--flag 'oops"
+            "--flag\n--next"
+        ]
+        for raw in invalid {
+            let rejected = try {
+                let _ = update_exec_arguments(ae_entry(app_path, desktop_path), raw)?
+                false
+            } catch {
+                EditError { failure, .. } => failure == .InvalidArguments
+            }
+            assert rejected
+            assert std.sys.Fs.read_text(desktop_path)? == original
+        }
+
+        let updated = update_exec_arguments(ae_entry(app_path, desktop_path), r#"--flag "two words" --empty '' --percent %F"#)?
+        assert updated.exec_arguments == "--flag \"two words\" --empty \"\" --percent"
+        let text = std.sys.Fs.read_text(desktop_path)?
+        let file = parse_desktop_file(text)
+        assert file.groups.len() == 3u64
+        assert file.groups[1].name == "Desktop Action act"
+        assert file.groups[1].entries.get_str("Exec")? == "\"${app_path}\" --action"
+        assert file.groups[2].entries.get_str("Key")? == "Value"
+        let entry = file.desktop_entry()
+        assert entry.name == "Demo"
+        assert entry.comment == "Keep comment"
+        assert entry.icon == "/tmp/demo.svg"
+        assert entry.try_exec == app_path
+        assert entry.x_keys.get_str("X-Custom")? == "keep"
+        assert entry.exec == "env FOO=bar \"${app_path}\" --flag \"two words\" --empty \"\" --percent"
+        let parts = extract_exec_parts(entry.exec)
+        assert parts.env_vars.len() == 1u64
+        assert parts.env_vars[0] == "FOO=bar"
+        assert parts.executable == app_path
+        assert parts.arguments.len() == 5u64
+        assert parts.arguments[0] == "--flag"
+        assert parts.arguments[1] == "two words"
+        assert parts.arguments[2] == "--empty"
+        assert parts.arguments[3] == ""
+        assert parts.arguments[4] == "--percent"
+
+        let cleared = update_exec_arguments(ae_entry(app_path, desktop_path), "   ")?
+        assert cleared.exec_arguments == ""
+        let cleared_entry = parse_desktop_entry(std.sys.Fs.read_text(desktop_path)?)
+        assert cleared_entry.exec == "env FOO=bar \"${app_path}\""
+        assert extract_exec_parts(cleared_entry.exec).arguments.len() == 0u64
+    }
+}
+
+test "update_env_variables validates keys and rewrites the Exec env prefix" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let app_path = std.path.join(root, "My Apps/Demo App.AppImage")
+        let desktop_path = std.path.join(root, "demo.desktop")
+        let original = "[Desktop Entry]\nType=Application\nName=Demo\nExec=env OLD=1 \"${app_path}\" --flag \"two words\" %U\nTryExec=${app_path}\nIcon=demo\n"
+        std.sys.write_text(desktop_path, original)?
+        let invalid: Vec<Vec<str>> = [
+            ["MISSING"]
+            ["=value"]
+            ["1BAD=value"]
+            ["A-B=value"]
+            ["A B=value"]
+            ["A=value\nnext"]
+            ["DUP=1", "DUP=2"]
+        ]
+        for envs in invalid {
+            let rejected = try {
+                let _ = update_env_variables(ae_entry(app_path, desktop_path), envs)?
+                false
+            } catch {
+                EditError { failure, .. } => failure == .InvalidEnvironment
+            }
+            assert rejected
+            assert std.sys.Fs.read_text(desktop_path)? == original
+        }
+
+        let envs: Vec<str> = ["FOO=bar", "SPACED=two words", "EMPTY=", "EQ=a=b"]
+        let updated = update_env_variables(ae_entry(app_path, desktop_path), envs)?
+        assert updated.env_variables == envs
+        let text = std.sys.Fs.read_text(desktop_path)?
+        let entry = parse_desktop_entry(text)
+        assert entry.exec == "env FOO=bar \"SPACED=two words\" EMPTY= EQ=a=b \"${app_path}\" --flag \"two words\""
+        let parts = extract_exec_parts(entry.exec)
+        assert parts.env_vars.len() == 4u64
+        assert parts.env_vars[0] == "FOO=bar"
+        assert parts.env_vars[1] == "SPACED=two words"
+        assert parts.env_vars[2] == "EMPTY="
+        assert parts.env_vars[3] == "EQ=a=b"
+        assert parts.executable == app_path
+        assert parts.arguments.len() == 2u64
+        assert parts.arguments[0] == "--flag"
+        assert parts.arguments[1] == "two words"
+
+        let cleared = update_env_variables(ae_entry(app_path, desktop_path), [])?
+        assert cleared.env_variables.len() == 0u64
+        let cleared_entry = parse_desktop_entry(std.sys.Fs.read_text(desktop_path)?)
+        assert !cleared_entry.exec.starts_with("env ")
+        assert cleared_entry.exec == "\"${app_path}\" --flag \"two words\""
+        assert extract_exec_parts(cleared_entry.exec).env_vars.len() == 0u64
+        assert extract_exec_parts(cleared_entry.exec).arguments.len() == 2u64
+    }
+}
+
+test "reload_metadata refreshes extracted fields and preserves path, config and customizations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-reload")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = ae_paths(root)
+        let settings = ae_settings(paths)
+        let missing_db = std.path.join(root, "missing-tool")
+        let install_tools = InstallTools { update_desktop_database: missing_db }
+        let installed = ae_install_initial(root, paths, settings, install_tools)?
+        let dest_app = installed.file_path.clone()
+        let dest_desktop = (installed.desktop_file_path ?? "").clone()
+        let dest_icon = (installed.icon_path ?? "").clone()
+        assert dest_desktop == std.path.join(paths.applications_dir, "demo.desktop")
+        assert dest_icon == std.path.join(std.path.join(paths.appimages_dir, ".icons"), "demo.svg")
+        assert std.sys.Fs.read_text(dest_icon)?.contains("old-icon")
+
+        let config_before = get_app_config(paths.apps_config_path, dest_app)
+        config_before.website = "https://example.com/demo"
+        config_before.folder = "/srv/apps"
+        config_before.exec_arguments = "config-args"
+        config_before.env_variables = ["CONFIG_VAR=1"]
+        let opts: Map<str, str> = Map.new()
+        opts.insert("repository", "owner/demo")
+        config_before.update_manager = .Some(UpdateManagerConfig { manager: "github", options: opts })
+        set_app_config(paths.apps_config_path, dest_app, config_before)?
+
+        let installed = update_exec_arguments(installed, r#"--custom "two words""#)?
+        let installed = update_env_variables(installed, ["FOO=bar", "EXTRA=1", "DESKTOPINTEGRATION=1"])?
+        ae_write_appimage(dest_app, 2u8)?
+
+        let fixture = std.path.join(root, "reload-fixture")
+        std.sys.Fs.make_dir_all(fixture)?
+        ae_write_fixture(fixture, "Demo Renamed", "New comment", "2.0.0", "/opt/demo --new %F %U", "svg", "new-icon")?
+        let tools_dir = std.path.join(root, "extract-tools")
+        std.sys.Fs.make_dir_all(tools_dir)?
+        let extract_tools = ae_extract_tools(tools_dir)
+        let log = std.path.join(root, "extract.log")
+        ae_write_success_tool(extract_tools.dwarfsck, "dwarfsck", log)?
+        ae_write_dwarfsextract_stub(extract_tools.dwarfsextract, log, fixture)?
+        ae_write_fail_tool(extract_tools.sevenzip, "7zz", log)?
+        ae_write_fail_tool(extract_tools.get_appimage_offset, "get_appimage_offset", log)?
+        ae_write_fail_tool(extract_tools.unsquashfs, "unsquashfs", log)?
+        let extraction_root = std.path.join(root, "extract")
+        let reloaded = reload_metadata_with(installed, settings, extraction_root, extract_tools, paths, install_tools)?
+
+        assert reloaded.file_path == dest_app
+        assert reloaded.desktop_file_path == .Some(dest_desktop.clone())
+        assert reloaded.name == "Demo Renamed"
+        assert reloaded.description == "New comment"
+        assert reloaded.version == .Some("2.0.0")
+        assert reloaded.icon_path == .Some(dest_icon.clone())
+        assert reloaded.status == .Installed
+        assert reloaded.trusted
+        assert !reloaded.terminal
+        assert reloaded.exec_arguments == "--custom \"two words\""
+        assert reloaded.env_variables.len() == 3u64
+        assert reloaded.env_variables[0] == "FOO=bar"
+        assert reloaded.env_variables[1] == "EXTRA=1"
+        assert reloaded.env_variables[2] == "DESKTOPINTEGRATION=1"
+        assert ae_marker(dest_app) == 2u8
+        assert ae_marker(std.path.join(root, "Demo-1.AppImage")) == 1u8
+        assert std.sys.Fs.read_text(dest_icon)?.contains("new-icon")
+
+        let desktop = parse_desktop_entry(std.sys.Fs.read_text(dest_desktop)?)
+        assert desktop.name == "Demo Renamed"
+        assert desktop.comment == "New comment"
+        assert desktop.try_exec == dest_app
+        assert desktop.icon == dest_icon
+        assert desktop.x_keys.get_str("X-AppImage-Name")? == "Demo Renamed"
+        assert desktop.x_keys.get_str("X-AppImage-Version")? == "2.0.0"
+        let parts = extract_exec_parts(desktop.exec)
+        assert parts.env_vars.len() == 3u64
+        assert parts.env_vars[0] == "FOO=bar"
+        assert parts.env_vars[1] == "EXTRA=1"
+        assert parts.env_vars[2] == "DESKTOPINTEGRATION=1"
+        assert parts.executable == dest_app
+        assert parts.arguments.len() == 2u64
+        assert parts.arguments[0] == "--custom"
+        assert parts.arguments[1] == "two words"
+        let action_group = std.sys.Fs.read_text(dest_desktop)?
+        assert action_group.contains("[Desktop Action act]")
+        assert action_group.contains("Exec=${dest_app} --action")
+
+        let config_after = get_app_config(paths.apps_config_path, dest_app)
+        assert config_after.website == "https://example.com/demo"
+        assert config_after.folder == "/srv/apps"
+        assert config_after.default_exec_arguments == "--new"
+        assert config_after.exec_arguments == "config-args"
+        assert config_after.env_variables.len() == 1u64
+        assert config_after.env_variables[0] == "CONFIG_VAR=1"
+        assert config_after.update_manager == get_app_config(paths.apps_config_path, dest_app).update_manager
+        let .Some(manager) = config_after.update_manager else { assert false; return }
+        assert manager.manager == "github"
+        assert manager.options.get_str("repository")? == "owner/demo"
+
+        let listing = std.sys.Fs.list(extraction_root)?
+        for item in listing {
+            assert !item.name.starts_with("reload-")
+        }
+        let cache_dir = extraction_cache_dir(extraction_root, hash_file(dest_app, .Md5)?)
+        assert !std.sys.Fs.exists(cache_dir)?
+    }
+}
+
+test "reload_metadata failure leaves the installed app and config untouched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-reload-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = ae_paths(root)
+        let settings = ae_settings(paths)
+        let install_tools = InstallTools { update_desktop_database: std.path.join(root, "missing-tool") }
+        let installed = ae_install_initial(root, paths, settings, install_tools)?
+        let dest_app = installed.file_path.clone()
+        let dest_desktop = (installed.desktop_file_path ?? "").clone()
+        let dest_icon = (installed.icon_path ?? "").clone()
+        let _ = update_website_with(installed, "https://example.com/keep", paths.apps_config_path)?
+        let desktop_before = std.sys.Fs.read_text(dest_desktop)?
+        let icon_before = std.sys.Fs.read_text(dest_icon)?
+        let config_before = get_app_config(paths.apps_config_path, dest_app)
+        let log = std.path.join(root, "extract-fail.log")
+        let tools_dir = std.path.join(root, "extract-tools")
+        std.sys.Fs.make_dir_all(tools_dir)?
+        let extract_tools = ae_extract_tools(tools_dir)
+        ae_write_failing_extract_tools(extract_tools, log)?
+        let extraction_root = std.path.join(root, "extract")
+        let failed = try {
+            let _ = reload_metadata_with(installed, settings, extraction_root, extract_tools, paths, install_tools)?
+            false
+        } catch {
+            EditError { failure, .. } => failure == .ExtractFailed
+        }
+        assert failed
+        assert ae_marker(dest_app) == 1u8
+        assert std.sys.Fs.read_text(dest_desktop)? == desktop_before
+        assert std.sys.Fs.read_text(dest_icon)? == icon_before
+        assert get_app_config(paths.apps_config_path, dest_app) == config_before
+        assert std.sys.Fs.exists(dest_app)?
+        let listing = std.sys.Fs.list(extraction_root)?
+        for item in listing {
+            assert !item.name.starts_with("reload-")
+        }
+        let cache_dir = extraction_cache_dir(extraction_root, hash_file(dest_app, .Md5)?)
+        assert !std.sys.Fs.exists(cache_dir)?
+    }
+}
+
+test "reload_metadata rejects non-installed entries without touching disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-reload-preview")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = ae_paths(root)
+        let settings = ae_settings(paths)
+        let source = std.path.join(root, "Preview.AppImage")
+        ae_write_appimage(source, 3u8)?
+        let entry = AppEntry {
+            name: "Preview"
+            file_path: source
+            status: .NotInstalled
+            trusted: false
+            appimage_type: 2u8
+        }
+        let extraction_root = std.path.join(root, "extract")
+        let rejected = try {
+            let _ = reload_metadata_with(entry, settings, extraction_root, ExtractTools {}, paths, InstallTools {})?
+            false
+        } catch {
+            EditError { failure, .. } => failure == .NotInstalled
+        }
+        assert rejected
+        assert !std.sys.Fs.exists(extraction_root)?
+    }
+}

@@ -1,0 +1,269 @@
+namespace gearpulse.core
+
+@derive(Copy, Eq, Show)
+pub enum EditFailure {
+    Io
+    InvalidWebsite
+    InvalidArguments
+    InvalidEnvironment
+    NotInstalled
+    ExtractFailed
+    InstallFailed
+}
+
+@derive(Eq, Show)
+pub struct EditError {
+    pub failure: EditFailure
+    pub message: str
+}
+
+pub fn normalize_website(raw: str) -> str fails { EditError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let i = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail EditError { failure: .InvalidWebsite, message: "Website URL cannot contain whitespace or control characters" }
+        }
+        i += 1u64
+    }
+    let lower = std.text.lower(trimmed)
+    let rest = if lower.starts_with("https://") {
+        trimmed[8..trimmed.len()].clone()
+    } else if lower.starts_with("http://") {
+        trimmed[7..trimmed.len()].clone()
+    } else {
+        fail EditError { failure: .InvalidWebsite, message: "Website URL must start with http:// or https://: ${trimmed}" }
+    }
+    let host_end = rest.len()
+    let j = 0u64
+    while j < rest.len() {
+        let b = rest.byte(j)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            host_end = j
+            break
+        }
+        j += 1u64
+    }
+    if host_end == 0u64 || rest.byte(0u64) == 58u8 {
+        fail EditError { failure: .InvalidWebsite, message: "Website URL must include a host: ${trimmed}" }
+    }
+    trimmed.clone()
+}
+
+pub fn update_website(entry: AppEntry, raw_website: str) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EditError } {
+    update_website_with(entry, raw_website, apps_config_path())?
+}
+
+pub fn update_website_with(entry: AppEntry, raw_website: str, config_path: str) -> AppConfig needs { std.sys.Fs } fails { EditError } {
+    let website = normalize_website(raw_website)?
+    if entry.file_path.is_empty() {
+        fail EditError { failure: .NotInstalled, message: "App path is empty" }
+    }
+    let config = get_app_config(config_path, entry.file_path)
+    config.website = website
+    set_app_config(config_path, entry.file_path, config) catch {
+        std.sys.IoError { .. } => fail EditError { failure: .Io, message: "Cannot save app configuration: ${config_path}" }
+    }
+    config
+}
+
+pub fn parse_exec_arguments(raw: str) -> Vec<str> fails { EditError } {
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail EditError { failure: .InvalidArguments, message: "Command-line arguments cannot contain newlines or NUL bytes" }
+        }
+        i += 1u64
+    }
+    match tokenize_desktop_exec_checked(raw) {
+        .Some(tokens) => tokens
+        .None => fail EditError { failure: .InvalidArguments, message: "Command-line arguments contain an unmatched quote" }
+    }
+}
+
+pub fn validate_env_variables(env_variables: [str]) -> () fails { EditError } {
+    let seen: Set<str> = Set.new()
+    for raw in env_variables {
+        let eq = raw.len()
+        let i = 0u64
+        while i < raw.len() {
+            let b = raw.byte(i)
+            if b == 0u8 || b == 10u8 || b == 13u8 {
+                fail EditError { failure: .InvalidEnvironment, message: "Environment variables cannot contain newlines or NUL bytes" }
+            }
+            if b == 61u8 && eq == raw.len() {
+                eq = i
+            }
+            i += 1u64
+        }
+        if eq == 0u64 || eq >= raw.len() {
+            fail EditError { failure: .InvalidEnvironment, message: "Environment variable must be KEY=VALUE: ${raw}" }
+        }
+        let key = raw[0..eq].clone()
+        let first = key.byte(0u64)
+        if !std.text.is_ascii_alpha(first) && first != 95u8 {
+            fail EditError { failure: .InvalidEnvironment, message: "Invalid environment variable name: ${key}" }
+        }
+        let k = 1u64
+        while k < key.len() {
+            let c = key.byte(k)
+            if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) && c != 95u8 {
+                fail EditError { failure: .InvalidEnvironment, message: "Invalid environment variable name: ${key}" }
+            }
+            k += 1u64
+        }
+        if !seen.insert(key) {
+            fail EditError { failure: .InvalidEnvironment, message: "Duplicate environment variable name: ${raw}" }
+        }
+    }
+}
+
+priv struct ExistingExec {
+    executable: str
+    arguments: Vec<str>
+    env_variables: Vec<str>
+}
+
+priv fn existing_exec(text: str, desktop_path: str) -> ExistingExec fails { EditError } {
+    let desktop = parse_desktop_entry(text)
+    let parts = extract_exec_parts(desktop.exec)
+    let executable = if !desktop.try_exec.is_empty() {
+        desktop.try_exec.clone()
+    } else {
+        parts.executable.clone()
+    }
+    if executable.is_empty() {
+        fail EditError { failure: .NotInstalled, message: "Desktop entry has no executable: ${desktop_path}" }
+    }
+    ExistingExec {
+        executable
+        arguments: parts.arguments.clone()
+        env_variables: parts.env_vars.clone()
+    }
+}
+
+priv fn desktop_entry_for_edit(entry: AppEntry) -> (str, str) needs { std.sys.Fs } fails { EditError } {
+    let path = match entry.desktop_file_path {
+        .Some(found) if !found.is_empty() => found.clone()
+        _ => fail EditError { failure: .NotInstalled, message: "App has no desktop entry: ${entry.file_path}" }
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail EditError { failure: .Io, message: "Cannot read desktop entry: ${path}" }
+        std.Malformed { .. } => fail EditError { failure: .Io, message: "Desktop entry is not valid UTF-8: ${path}" }
+    }
+    (path, text)
+}
+
+priv fn write_desktop_entry_atomic(path: str, text: str) -> () needs { std.sys.Fs } fails { EditError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => fail EditError { failure: .Io, message: "Cannot write desktop entry: ${path}" }
+    }
+}
+
+pub fn update_exec_arguments(move entry: AppEntry, raw_arguments: str) -> AppEntry needs { std.sys.Fs } fails { EditError } {
+    let parsed = parse_exec_arguments(raw_arguments)?
+    let cleaned = filter_field_codes(parsed)
+    let (desktop_path, text) = desktop_entry_for_edit(entry)?
+    let existing = existing_exec(text, desktop_path)?
+    let new_exec = build_exec_command(existing.executable, cleaned.clone(), existing.env_variables)
+    let patched = patch_desktop_exec(text, new_exec)
+    write_desktop_entry_atomic(desktop_path, patched)?
+    let updated = entry
+    updated.exec_arguments = join_exec_argv(cleaned)
+    updated
+}
+
+pub fn update_env_variables(move entry: AppEntry, env_variables: Vec<str>) -> AppEntry needs { std.sys.Fs } fails { EditError } {
+    validate_env_variables(env_variables)?
+    let (desktop_path, text) = desktop_entry_for_edit(entry)?
+    let existing = existing_exec(text, desktop_path)?
+    let new_exec = build_exec_command(existing.executable, existing.arguments, env_variables)
+    let patched = patch_desktop_exec(text, new_exec)
+    write_desktop_entry_atomic(desktop_path, patched)?
+    let updated = entry
+    updated.env_variables = env_variables.clone()
+    updated
+}
+
+priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) ?? ()
+}
+
+priv fn reload_copy_path(extraction_root: str) -> str needs { std.sys.Fs } {
+    let base = std.path.join(extraction_root, "reload.AppImage")
+    let seed = std.sys.Fs.temp_seed(base)
+    let name = std.text.Builder.with_capacity(48u64)
+    name.push_str("reload-")
+    name.push_i64(seed.0.to_i64())
+    name.push_scalar(45u32)
+    name.push_u64(seed.1)
+    name.push_str(".AppImage")
+    std.path.join(extraction_root, name.finish())
+}
+
+pub fn reload_metadata(move entry: AppEntry, settings: Settings) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { EditError } {
+    let paths = InstallPaths {
+        appimages_dir: expand_tilde(settings.appimages_default_folder)
+        applications_dir: applications_dir()
+        apps_config_path: apps_config_path()
+    }
+    reload_metadata_with(move entry, settings, default_extraction_root(), ExtractTools {}, paths, InstallTools {})?
+}
+
+pub fn reload_metadata_with(move entry: AppEntry, settings: Settings, extraction_root: str, extract_tools: ExtractTools, paths: InstallPaths, install_tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process } fails { EditError } {
+    if entry.status != .Installed || entry.file_path.is_empty() {
+        fail EditError { failure: .NotInstalled, message: "App is not installed: ${entry.file_path}" }
+    }
+    std.sys.Fs.make_dir_all(extraction_root) catch {
+        std.sys.IoError { .. } => fail EditError { failure: .Io, message: "Cannot create extraction folder: ${extraction_root}" }
+    }
+    let copy_path = reload_copy_path(extraction_root)
+    std.sys.Fs.copy_file(entry.file_path, copy_path) catch {
+        std.sys.IoError { .. } => fail EditError { failure: .Io, message: "Cannot copy AppImage for metadata reload: ${entry.file_path}" }
+    }
+    defer remove_path_quiet(copy_path)
+    let meta = try {
+        extract_metadata_with_tools(copy_path, extraction_root, settings.block_unsafe_extractor, extract_tools)?
+    } catch {
+        ExtractError { message, .. } => fail EditError { failure: .ExtractFailed, message }
+    }
+    let cache_dir = meta.cache_dir.clone()
+    defer remove_path_quiet(cache_dir)
+    let old = entry
+    let base = AppEntry {
+        name: old.name.clone()
+        description: old.description.clone()
+        file_path: copy_path.clone()
+        desktop_file_path: .None
+        icon_path: .None
+        version: .None
+        size: old.size
+        arch: old.arch
+        status: old.status
+        trusted: true
+        external_folder: old.external_folder
+        terminal: old.terminal
+        exec_arguments: old.exec_arguments.clone()
+        env_variables: old.env_variables.clone()
+        appimage_type: old.appimage_type
+    }
+    let prepared = apply_extracted_metadata(move base, move meta)
+    if prepared.desktop_file_path is .None {
+        prepared.name = old.name.clone()
+        prepared.description = old.description.clone()
+        prepared.version = old.version.clone()
+        prepared.terminal = old.terminal
+    }
+    prepared.arch = appimage_arch(copy_path) catch { std.sys.IoError { .. } => old.arch }
+    prepared.appimage_type = appimage_type(copy_path) catch { std.sys.IoError { .. } => old.appimage_type }
+    let options = InstallOptions {
+        update_logic: .Replace
+        updating_from: .Some(old)
+    }
+    install_app_with(move prepared, settings, move options, paths, install_tools) catch {
+        InstallError { message, .. } => fail EditError { failure: .InstallFailed, message }
+    }
+}

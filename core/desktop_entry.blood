@@ -183,7 +183,7 @@ pub fn parse_desktop_entry(text: str) -> DesktopEntry {
     parse_desktop_file(text).desktop_entry()
 }
 
-pub fn tokenize_desktop_exec(command: str) -> Vec<str> {
+priv fn tokenize_exec_impl(command: str, strict: bool) -> Option<Vec<str>> {
     let args: Vec<str> = []
     let current = std.text.Builder.with_capacity(32)
     let in_token = false
@@ -242,10 +242,21 @@ pub fn tokenize_desktop_exec(command: str) -> Vec<str> {
             }
         }
     }
+    if strict && quote != 0u8 {
+        return .None
+    }
     if in_token {
         args.push(current.finish())
     }
-    args
+    .Some(args)
+}
+
+pub fn tokenize_desktop_exec(command: str) -> Vec<str> {
+    tokenize_exec_impl(command, false) ?? []
+}
+
+pub fn tokenize_desktop_exec_checked(command: str) -> Option<Vec<str>> {
+    tokenize_exec_impl(command, true)
 }
 
 pub fn DesktopEntry.exec_argv(entry: DesktopEntry) -> Vec<str> {
@@ -542,6 +553,27 @@ priv fn patch_action_group(group: DesktopGroup, appimage_path: str, icon: str) -
     entries = set_desktop_entry_value(entries, "Exec", encode_desktop_value(action_exec))
     entries = set_desktop_entry_value(entries, "Icon", encode_desktop_value(icon))
     DesktopGroup { name: group.name.clone(), entries }
+}
+
+pub fn patch_desktop_exec(source_text: str, new_exec: str) -> str {
+    let file = parse_desktop_file(source_text)
+    let groups: Vec<DesktopGroup> = []
+    let patched = false
+    for group in file.groups {
+        if !patched && group.name == "Desktop Entry" {
+            patched = true
+            let entries = set_desktop_entry_value(group.entries, "Exec", encode_desktop_value(new_exec))
+            groups.push(DesktopGroup { name: "Desktop Entry", entries })
+        } else {
+            groups.push(group.clone())
+        }
+    }
+    if !patched {
+        let entries: Map<str, str> = Map.new()
+        entries.insert("Exec", encode_desktop_value(new_exec))
+        groups.push(DesktopGroup { name: "Desktop Entry", entries })
+    }
+    render_desktop_file(DesktopFile { groups })
 }
 
 pub fn build_integrated_desktop(source_text: str, options: DesktopIntegration) -> str {
