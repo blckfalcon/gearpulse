@@ -9,6 +9,8 @@ pub struct Settings {
     pub first_run: bool = true
     pub manage_files_outside_default_folder: bool = true
     pub is_maximized: bool = false
+    pub window_width: u32 = 700u32
+    pub window_height: u32 = 700u32
     pub fetch_updates_in_background: bool = false
     pub preview_minimal_ui: bool = true
     pub block_unsafe_extractor: bool = true

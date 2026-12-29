@@ -38,6 +38,20 @@ priv fn menu_item_id(index: u64) -> ui.Id {
     ui.key("root").child("menu_layer").child("menu_panel").index(index)
 }
 
+priv fn app_row_id(index: u64) -> ui.Id {
+    ui.key("root").child("main").child("installed").child("apps_card").index(index)
+}
+
+priv fn check_updates_id() -> ui.Id {
+    ui.key("root").child("main").child("installed").child("toolbar").child("check_updates")
+}
+
+priv fn send_key(mut w: ui.Scene<Msg>, mut s: State, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut s, .Key { key, mods }, draw, scene_on)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
 priv fn sample_apps() -> Vec<gearpulse.core.AppEntry> {
     [
         gearpulse.core.AppEntry {
@@ -114,13 +128,13 @@ test "about dialog opens from the menu and closes" {
     w.input_with(mut s, .Activate { id: menu_button_id() }, draw, scene_on)
     let _ = w.step_with(s, mut sh, text, draw)
     w.input_with(mut s, .Activate { id: menu_item_id(3u64) }, draw, scene_on)
-    assert s.about_open
+    assert s.modal is .Some(.About)
     let _ = w.step_with(s, mut sh, text, draw)
     let texts = painted_texts(w)
     assert has_text(texts, "Gear Pulse")
     assert has_text(texts, "Version 0.1.0")
     w.input_with(mut s, .Activate { id: ui.key("root").child("about_layer").child("about_center").child("about_panel").child("close_about") }, draw, scene_on)
-    assert !s.about_open
+    assert s.modal is .None
 }
 
 test "search button opens the filter bar" {
@@ -329,4 +343,266 @@ test "installed list draws untrusted preview entry without touching disk" {
     assert has_text(texts, "Preview")
     assert has_text(texts, "Lazy metadata")
     assert has_text(texts, "0.1 · 2.0 KB")
+}
+
+test "every route draws its header title and back control" {
+    let screens: Vec<Screen> = [.Details, .MultiInstall, .MultiUpdate, .Preferences, .Welcome]
+    let titles: Vec<str> = ["LibreWolf", "Install AppImages", "Updates", "Preferences", "Welcome"]
+    for i in 0..screens.len() {
+        let s = State { screen: screens[i], apps: sample_apps(), selected_app: .Some(0u64) }
+        let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let texts = painted_texts(w)
+        assert has_text(texts, titles[i])
+        assert w.rect_of(back_button_id()) is .Some(_)
+        assert !has_text(texts, "on the way")
+        assert !has_text(texts, "arrives with")
+    }
+    let installed = State { apps: sample_apps() }
+    let w0 = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w0.prefer(.Instant)
+    let sh0 = ui.FakeShell {}
+    let _ = w0.step_with(installed, mut sh0, ui.OutlineText {}, draw)
+    assert w0.rect_of(back_button_id()) is .None
+    let fallback = State { screen: .Details, apps: sample_apps() }
+    let wf = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    wf.prefer(.Instant)
+    let shf = ui.FakeShell {}
+    let _ = wf.step_with(fallback, mut shf, ui.OutlineText {}, draw)
+    assert has_text(painted_texts(wf), "Details")
+}
+
+test "selecting an app pushes details and back returns through the history stack" {
+    let s = State { apps: sample_apps() }
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+
+    w.input_with(mut s, .Activate { id: app_row_id(1u64) }, draw, scene_on)
+    assert s.screen is .Details
+    assert s.selected_app == .Some(1u64)
+    assert s.history.len() == 1u64 && s.history[0u64] is .Installed
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert has_text(painted_texts(w), "VSCodium")
+    assert w.rect_of(back_button_id()) is .Some(_)
+
+    w.input_with(mut s, .Activate { id: back_button_id() }, draw, scene_on)
+    assert s.screen is .Installed
+    assert s.history.len() == 0u64
+
+    let multi = State { screen: .MultiInstall, apps: sample_apps() }
+    let s2 = multi
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s2, .SelectApp { index: 0u64 }, mut cmds)
+    assert s2.screen is .Details && s2.history[0u64] is .MultiInstall
+    on(mut s2, .Back, mut cmds)
+    assert s2.screen is .MultiInstall && s2.history.len() == 0u64
+
+    let s3 = State {}
+    navigate(mut s3, .Preferences)
+    navigate(mut s3, .Welcome)
+    go_back(mut s3)
+    assert s3.screen is .Preferences
+    go_back(mut s3)
+    assert s3.screen is .Installed
+    go_back(mut s3)
+    assert s3.screen is .Installed
+}
+
+test "menu routes tutorial and disabled log action stays inert" {
+    let s = State {}
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    w.input_with(mut s, .Activate { id: menu_button_id() }, draw, scene_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    w.input_with(mut s, .Activate { id: menu_item_id(1u64) }, draw, scene_on)
+    assert s.menu_open && s.toasts.is_empty() && s.screen is .Installed
+    w.input_with(mut s, .Activate { id: menu_item_id(2u64) }, draw, scene_on)
+    assert s.screen is .Welcome && !s.menu_open
+    assert s.history.len() == 1u64 && s.history[0u64] is .Installed
+}
+
+test "shortcuts drive search, preferences, welcome, back and quit" {
+    let s = State { apps: sample_apps(), screen: .Preferences }
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    let ctrl = ui.Mods { ctrl: true }
+
+    send_key(mut w, mut s, .Char { ch: 'f' }, ctrl)
+    assert s.screen is .Installed && s.search_open && s.history.len() == 0u64
+    assert w.rect_of(search_field_id()) is .Some(_)
+    assert w.focused() == search_field_id()
+
+    s.search_query = "wolf"
+    send_key(mut w, mut s, .Escape, ui.Mods {})
+    assert !s.search_open && s.search_query.is_empty()
+
+    send_key(mut w, mut s, .Char { ch: ',' }, ctrl)
+    assert s.screen is .Preferences
+    send_key(mut w, mut s, .Escape, ui.Mods {})
+    assert s.screen is .Installed
+
+    send_key(mut w, mut s, .F { n: 1u8 }, ui.Mods {})
+    assert s.screen is .Welcome
+    send_key(mut w, mut s, .Escape, ui.Mods {})
+    assert s.screen is .Installed
+
+    assert !w.quit
+    send_key(mut w, mut s, .Char { ch: 'q' }, ctrl)
+    assert w.quit
+}
+
+test "escape follows modal, menu, search, back priority" {
+    let s = State { modal: .Some(.About), menu_open: true, search_open: true }
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+
+    send_key(mut w, mut s, .Escape, ui.Mods {})
+    assert s.modal is .None && s.menu_open && s.search_open && s.screen is .Installed
+
+    send_key(mut w, mut s, .Escape, ui.Mods {})
+    assert !s.menu_open && s.search_open && s.screen is .Installed
+
+    send_key(mut w, mut s, .Escape, ui.Mods {})
+    assert !s.search_open && s.screen is .Installed
+
+    let back = State { screen: .Installed }
+    navigate(mut back, .Preferences)
+    let w2 = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w2.prefer(.Instant)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(back, mut sh2, ui.OutlineText {}, draw)
+    send_key(mut w2, mut back, .Escape, ui.Mods {})
+    assert back.screen is .Installed && back.history.len() == 0u64
+
+    let plain = State {}
+    let w3 = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w3.prefer(.Instant)
+    let sh3 = ui.FakeShell {}
+    let _ = w3.step_with(plain, mut sh3, ui.OutlineText {}, draw)
+    let plain_mut = State {}
+    send_key(mut w3, mut plain_mut, .Escape, ui.Mods {})
+    assert plain_mut.screen is .Installed && !plain_mut.search_open && !plain_mut.menu_open && plain_mut.modal is .None
+}
+
+test "modal isolates background shortcuts and actions" {
+    let s = State { apps: sample_apps(), modal: .Some(.About) }
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    let ctrl = ui.Mods { ctrl: true }
+
+    send_key(mut w, mut s, .Char { ch: 'f' }, ctrl)
+    assert s.modal is .Some(.About) && !s.search_open && s.screen is .Installed
+    send_key(mut w, mut s, .Char { ch: ',' }, ctrl)
+    assert s.modal is .Some(.About) && s.screen is .Installed
+    send_key(mut w, mut s, .F { n: 1u8 }, ui.Mods {})
+    assert s.modal is .Some(.About) && s.screen is .Installed
+    w.input_with(mut s, .Activate { id: app_row_id(0u64) }, draw, scene_on)
+    assert s.modal is .Some(.About) && s.screen is .Installed
+
+    let _ = w.step_with(s, mut sh, text, draw)
+    let backdrop = ui.key("root").child("about_layer").child("backdrop")
+    let .Some(rect) = w.rect_of(backdrop) else { assert false; return }
+    w.input_with(mut s, .Down { x: rect.x + 2.0, y: rect.y + 2.0 }, draw, scene_on)
+    w.input_with(mut s, .Up { x: rect.x + 2.0, y: rect.y + 2.0 }, draw, scene_on)
+    assert s.modal is .None && s.screen is .Installed
+}
+
+test "unwired controls are disabled without placeholder toasts" {
+    let s = State { apps: sample_apps() }
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+
+    w.input_with(mut s, .Activate { id: open_button_id() }, draw, scene_on)
+    assert s.screen is .Installed && s.toasts.is_empty()
+    w.input_with(mut s, .Activate { id: check_updates_id() }, draw, scene_on)
+    assert s.screen is .Installed && s.toasts.is_empty()
+
+    w.input_with(mut s, .Activate { id: menu_button_id() }, draw, scene_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    w.input_with(mut s, .Activate { id: menu_item_id(1u64) }, draw, scene_on)
+    assert s.menu_open && s.toasts.is_empty()
+    let texts = painted_texts(w)
+    assert !has_text(texts, "arrives with")
+    assert !has_text(texts, "on the way")
+}
+
+test "toast queue shows one toast at a time and schedules timers" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    notify(mut s, mut cmds, "first")
+    assert s.toasts.len() == 1u64 && s.toasts[0u64].id == 1u64 && s.toasts[0u64].text == "first"
+    let .Some(.After { delay_ns, msg }) = cmds.pop() else { assert false; return }
+    assert delay_ns == 3_200_000_000u64
+    assert msg is .ClearNotice { id: 1u64 }
+
+    notify(mut s, mut cmds, "second")
+    assert s.toasts.len() == 2u64 && cmds.is_empty()
+
+    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let texts = painted_texts(w)
+    assert has_text(texts, "first")
+    assert !has_text(texts, "second")
+
+    on(mut s, .ClearNotice { id: 99u64 }, mut cmds)
+    assert s.toasts.len() == 2u64 && cmds.is_empty()
+
+    on(mut s, .ClearNotice { id: 1u64 }, mut cmds)
+    assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "second"
+    let .Some(.After { delay_ns, msg }) = cmds.pop() else { assert false; return }
+    assert delay_ns == 3_200_000_000u64
+    assert msg is .ClearNotice { id: 2u64 }
+
+    on(mut s, .ClearNotice { id: 1u64 }, mut cmds)
+    assert s.toasts.len() == 1u64 && cmds.is_empty()
+
+    on(mut s, .ClearNotice { id: 2u64 }, mut cmds)
+    assert s.toasts.is_empty() && cmds.is_empty()
+}
+
+test "window size settings clamp, update and persist on close" {
+    let s = State { settings: gearpulse.core.Settings { window_width: 900u32, window_height: 650u32 } }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .WindowChanged { width: 1000u32, height: 500u32 }, mut cmds)
+    assert s.settings.window_width == 1000u32 && s.settings.window_height == 500u32
+    on(mut s, .WindowChanged { width: 0u32, height: 999999u32 }, mut cmds)
+    assert s.settings.window_width == DEFAULT_WINDOW_SIZE
+    assert s.settings.window_height == MAX_WINDOW_SIZE
+    assert clamp_window_dimension(100u32) == MIN_WINDOW_SIZE
+    assert window_dimension_from_points(0.0) == DEFAULT_WINDOW_SIZE
+    assert window_dimension_from_points(100.0) == MIN_WINDOW_SIZE
+    assert window_size_points(0u32, 100u32) == (700.0, 420.0)
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-window")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("settings.json")?
+        let saved = gearpulse.core.Settings {}
+        assert persist_settings(path, saved, s)?
+        let loaded = gearpulse.core.load_settings(path)
+        assert loaded.window_width == DEFAULT_WINDOW_SIZE
+        assert loaded.window_height == MAX_WINDOW_SIZE
+    }
 }

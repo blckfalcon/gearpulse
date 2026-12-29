@@ -3,29 +3,46 @@ namespace gearpulse.app
 @derive(Copy, Eq, Show)
 pub enum Screen {
     Installed
+    Details
+    MultiInstall
+    MultiUpdate
     Preferences
     Welcome
 }
 
+@derive(Copy, Eq, Show)
+pub enum Modal {
+    About
+}
+
+pub struct Toast {
+    pub id: u64
+    pub text: str
+}
+
 @derive(Eq)
 pub enum Msg {
-    OpenFile
     ToggleSearch
     SetSearch { query: str }
     CloseSearch
+    FocusSearch
     ToggleMenu
     CloseMenu
     OpenPreferences
     OpenWelcome
     ShowAbout
-    CloseAbout
-    OpenLogFile
-    CheckUpdates
+    CloseModal
     SelectApp { index: u64 }
     Back
     Quit
     ClearNotice { id: u64 }
+    WindowChanged { width: u32, height: u32 }
 }
+
+pub const TOAST_DURATION_MS: i64 = 3200i64
+pub const DEFAULT_WINDOW_SIZE: u32 = 700u32
+pub const MIN_WINDOW_SIZE: u32 = 420u32
+pub const MAX_WINDOW_SIZE: u32 = 8192u32
 
 pub struct State {
     pub theme: ui.tokens.Theme = .Dark
@@ -34,12 +51,14 @@ pub struct State {
     pub apps: Vec<gearpulse.core.AppEntry> = []
     pub icons: Map<str, IconTexture> = Map.new()
     pub screen: Screen = .Installed
+    pub history: Vec<Screen> = []
+    pub selected_app: Option<u64> = .None
     pub menu_open: bool = false
     pub search_open: bool = false
     pub search_query: str = ""
-    pub about_open: bool = false
-    pub notice: str = ""
-    pub notice_seq: u64 = 0
+    pub modal: Option<Modal> = .None
+    pub toasts: Vec<Toast> = []
+    pub toast_seq: u64 = 0
 }
 
 priv fn search_field_id() -> ui.Id {
@@ -58,6 +77,83 @@ priv fn search_button_id() -> ui.Id {
     ui.key("root").child("main").child("header").child("bar").child("search_button")
 }
 
+priv fn back_button_id() -> ui.Id {
+    ui.key("root").child("main").child("header").child("bar").child("back_button")
+}
+
+pub fn clamp_window_dimension(n: u32) -> u32 {
+    if n == 0u32 { return DEFAULT_WINDOW_SIZE }
+    std.num.clamp(n, MIN_WINDOW_SIZE, MAX_WINDOW_SIZE)
+}
+
+pub fn window_dimension_from_points(pt: f32) -> u32 {
+    if !std.f32.is_finite(pt) || pt <= 0.0 { return DEFAULT_WINDOW_SIZE }
+    let clamped = std.num.clamp(pt, MIN_WINDOW_SIZE.to_f32(), MAX_WINDOW_SIZE.to_f32())
+    std.f32.round(clamped).to_u32()
+}
+
+pub fn window_size_points(width: u32, height: u32) -> (f32, f32) {
+    (clamp_window_dimension(width).to_f32(), clamp_window_dimension(height).to_f32())
+}
+
+pub fn screen_title(s: State) -> str {
+    match s.screen {
+        .Installed => "Installed"
+        .Details => match s.selected_app {
+            .Some(index) if index < s.apps.len() => s.apps[index].name.clone()
+            _ => "Details"
+        }
+        .MultiInstall => "Install AppImages"
+        .MultiUpdate => "Updates"
+        .Preferences => "Preferences"
+        .Welcome => "Welcome"
+    }
+}
+
+pub fn navigate(mut s: State, screen: Screen) {
+    if s.screen == screen { return }
+    s.history.push(s.screen)
+    s.screen = screen
+}
+
+pub fn go_home(mut s: State) {
+    s.screen = .Installed
+    s.history.clear()
+}
+
+pub fn go_back(mut s: State) {
+    if s.history.len() > 0u64 {
+        let prev = s.history.pop() catch { NotFound { .. } => .Installed }
+        s.screen = prev
+    } else if s.screen != .Installed {
+        s.screen = .Installed
+    }
+}
+
+pub fn notify(mut s: State, mut cmds: ui.Cmds<Msg>, text: str) {
+    s.toast_seq += 1u64
+    let id = s.toast_seq
+    let was_empty = s.toasts.is_empty()
+    s.toasts.push(Toast { id, text: text.clone() })
+    if was_empty {
+        cmds.after(std.time.millis(TOAST_DURATION_MS), .ClearNotice { id })
+    }
+}
+
+priv fn clear_toast(mut s: State, mut cmds: ui.Cmds<Msg>, id: u64) {
+    if s.toasts.is_empty() { return }
+    if s.toasts[0u64].id != id { return }
+    let _removed = s.toasts.remove(0u64) catch { NotFound { .. } => Toast { id: 0u64, text: "" } }
+    if s.toasts.len() > 0u64 {
+        let next_id = s.toasts[0u64].id
+        cmds.after(std.time.millis(TOAST_DURATION_MS), .ClearNotice { id: next_id })
+    }
+}
+
+pub fn persist_settings(path: str, last_saved: gearpulse.core.Settings, s: State) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    gearpulse.core.save_settings_if_changed(path, last_saved, s.settings)?
+}
+
 pub fn matches_query(entry: gearpulse.core.AppEntry, query: str) -> bool {
     let needle = std.text.lower(query).replace(" ", "")
     if needle.is_empty() { return true }
@@ -72,25 +168,35 @@ pub fn filtered_count(s: State) -> u64 {
     count
 }
 
+priv const DISABLED_OPACITY: f32 = 0.45
+
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let p = palette(s.theme)
     let root_st = v.style(ui.Style { bg: .Some(p.window_bg) })
     v.stack("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
         draw_main(mut v, s, p)
         if s.menu_open { draw_menu_layer(mut v, p) }
-        if s.about_open { draw_about(mut v, p) }
-        if !s.notice.is_empty() { draw_notice(mut v, s, p) }
-        if s.about_open {
-            v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseAbout)
-        } else if s.menu_open {
-            v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseMenu)
-        }
+        if s.modal is .Some(.About) { draw_about(mut v, p) }
+        if s.toasts.len() > 0u64 { draw_notice(mut v, s, p) }
+        draw_shortcuts(mut v, s)
     }
 }
 
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if s.modal.is_some() {
+        match move msg {
+            .CloseModal => { s.modal = .None }
+            .ClearNotice { id } => clear_toast(mut s, mut cmds, id)
+            .WindowChanged { width, height } => {
+                s.settings.window_width = clamp_window_dimension(width)
+                s.settings.window_height = clamp_window_dimension(height)
+            }
+            .Quit => cmds.quit()
+            _ => {}
+        }
+        return
+    }
     match move msg {
-        .OpenFile => show_notice(mut s, mut cmds, "Opening AppImage files arrives with the provider")
         .ToggleSearch => {
             s.search_open = !s.search_open
             if s.search_open {
@@ -104,40 +210,58 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.search_open = false
             s.search_query = ""
         }
+        .FocusSearch => {
+            s.menu_open = false
+            go_home(mut s)
+            s.search_open = true
+            cmds.focus(search_field_id())
+        }
         .ToggleMenu => { s.menu_open = !s.menu_open }
         .CloseMenu => { s.menu_open = false }
         .OpenPreferences => {
             s.menu_open = false
-            s.screen = .Preferences
+            navigate(mut s, .Preferences)
         }
         .OpenWelcome => {
             s.menu_open = false
-            s.screen = .Welcome
-        }
-        .OpenLogFile => {
-            s.menu_open = false
-            show_notice(mut s, mut cmds, "Log file arrives with logging support")
+            navigate(mut s, .Welcome)
         }
         .ShowAbout => {
             s.menu_open = false
-            s.about_open = true
+            s.modal = .Some(.About)
         }
-        .CloseAbout => { s.about_open = false }
-        .CheckUpdates => show_notice(mut s, mut cmds, "Update checks arrive with the provider")
-        .SelectApp { index: _ } => show_notice(mut s, mut cmds, "App details arrive with the provider")
-        .Back => { s.screen = .Installed }
+        .CloseModal => { s.modal = .None }
+        .SelectApp { index } => {
+            s.selected_app = .Some(index)
+            navigate(mut s, .Details)
+        }
+        .Back => {
+            s.menu_open = false
+            go_back(mut s)
+        }
         .Quit => cmds.quit()
-        .ClearNotice { id } => {
-            if id == s.notice_seq { s.notice = "" }
+        .ClearNotice { id } => clear_toast(mut s, mut cmds, id)
+        .WindowChanged { width, height } => {
+            s.settings.window_width = clamp_window_dimension(width)
+            s.settings.window_height = clamp_window_dimension(height)
         }
     }
 }
 
-priv fn show_notice(mut s: State, mut cmds: ui.Cmds<Msg>, text: str) {
-    s.notice = text.clone()
-    s.notice_seq += 1u64
-    let id = s.notice_seq
-    cmds.after(std.time.millis(3200), .ClearNotice { id })
+priv fn draw_shortcuts(mut v: ui.View<Msg>, s: State) {
+    if s.modal.is_some() { return }
+    let ctrl = ui.Mods { ctrl: true }
+    v.key(ui.KeyIn.Char { ch: 'f' }, ctrl, .FocusSearch)
+    v.key(ui.KeyIn.Char { ch: ',' }, ctrl, .OpenPreferences)
+    v.key(ui.KeyIn.F { n: 1u8 }, ui.Mods {}, .OpenWelcome)
+    v.key(ui.KeyIn.Char { ch: 'q' }, ctrl, .Quit)
+    if s.menu_open {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseMenu)
+    } else if s.search_open && s.screen is .Installed {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseSearch)
+    } else if s.screen != .Installed {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+    }
 }
 
 priv fn draw_main(mut v: ui.View<Msg>, s: State, p: Palette) {
@@ -147,19 +271,22 @@ priv fn draw_main(mut v: ui.View<Msg>, s: State, p: Palette) {
         v.rect("header_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
         match s.screen {
             .Installed => draw_installed(mut v, s, p)
-            .Preferences => draw_placeholder(mut v, "Preferences", p)
-            .Welcome => draw_placeholder(mut v, "Welcome to Gear Pulse", p)
+            .Details => draw_shell_page(mut v, "details")
+            .MultiInstall => draw_shell_page(mut v, "multi_install")
+            .MultiUpdate => draw_shell_page(mut v, "multi_update")
+            .Preferences => draw_shell_page(mut v, "preferences")
+            .Welcome => draw_shell_page(mut v, "welcome")
         }
     }
 }
 
+priv fn draw_shell_page(mut v: ui.View<Msg>, key: str) {
+    v.col(key, ui.Box { h: .Fill, w: .Fill }) { mut _v => }
+}
+
 priv fn draw_header(mut v: ui.View<Msg>, s: State, p: Palette) {
     let header_st = v.style(ui.Style { bg: .Some(p.header_bg) })
-    let title = match s.screen {
-        .Installed => "Installed"
-        .Preferences => "Preferences"
-        .Welcome => "Welcome"
-    }
+    let title = screen_title(s)
     v.stack("header", ui.Box { h: .Fixed(HEADER_HEIGHT), style: header_st }) { mut v =>
         let title_st = v.style(ui.Style {
             color: .Some(p.text)
@@ -187,24 +314,20 @@ priv fn draw_header(mut v: ui.View<Msg>, s: State, p: Palette) {
 }
 
 priv fn draw_open_button(mut v: ui.View<Msg>, p: Palette) {
-    let id = v.scope_id().child("open_button")
     let st = v.style(ui.Style {
-        hover_bg: .Some(p.button_hover)
-        pressed_bg: .Some(p.button_pressed)
         radius: 8.0
         pad: ui.Insets { left: 8.0, top: 0.0, right: 12.0, bottom: 0.0 }
-        focus_for: id
+        opacity: DISABLED_OPACITY
     })
     let label_st = v.style(ui.Style {
         color: .Some(p.text)
         font: ui.Font.sized(FONT_TITLE, ui.FACE_SEMIBOLD)
     })
     v.row("open_button", ui.Box { w: .Hug, h: .Fixed(34.0), style: st, align: .Center, gap: 6.0 }) { mut v =>
+        v.describe(ui.DISABLED, "")
         icon_plus(mut v, "plus", 16.0, p.text)
         v.text("label", "Open", label_st)
     }
-    v.on_click(.OpenFile)
-    v.describe_click_label("Open a new AppImage")
 }
 
 priv fn draw_back_button(mut v: ui.View<Msg>, p: Palette) {
@@ -306,21 +429,28 @@ priv fn draw_search_bar(mut v: ui.View<Msg>, s: State, p: Palette) {
 }
 
 priv fn draw_check_updates_button(mut v: ui.View<Msg>, p: Palette) {
-    let id = v.scope_id().child("check_updates")
+    draw_disabled_button(mut v, "check_updates", "Check for updates", 36.0, 8.0, ui.Insets.xy(14.0, 0.0), p)
+}
+
+priv fn draw_disabled_button(mut v: ui.View<Msg>, key: str, label: str, height: f32, radius: f32, pad: ui.Insets, p: Palette) {
     let st = v.style(ui.Style {
         bg: .Some(p.button_bg)
-        hover_bg: .Some(p.button_hover)
-        pressed_bg: .Some(p.button_pressed)
         border_w: 1.0
         border: .Some(p.button_border)
-        radius: 8.0
-        pad: ui.Insets.xy(14.0, 0.0)
+        radius
+        pad
+        opacity: DISABLED_OPACITY
+        text_trim: .Cap
+    })
+    let label_st = v.style(ui.Style {
         color: .Some(p.text)
         font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
         text_trim: .Cap
-        focus_for: id
     })
-    v.button_box("check_updates", "Check for updates", .Hug, .Fixed(36.0), st, .CheckUpdates)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(height), style: st, align: .Center, justify: .Center }) { mut v =>
+        v.describe(ui.DISABLED, "")
+        v.text_box("label", label, .Hug, .Hug, label_st)
+    }
 }
 
 priv fn draw_empty_state(mut v: ui.View<Msg>, s: State, p: Palette) {
@@ -456,20 +586,7 @@ priv fn draw_app_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppE
     v.describe_click_label("Open details for ${entry.name}")
 }
 
-priv fn draw_placeholder(mut v: ui.View<Msg>, title: str, p: Palette) {
-    v.col("placeholder", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
-        let title_st = v.style(ui.Style {
-            color: .Some(p.text)
-            font: ui.Font.sized(FONT_HEADING, ui.FACE_BOLD)
-        })
-        v.text("title", title, title_st)
-        let body_st = v.style(ui.Style {
-            color: .Some(p.muted)
-            font: ui.Font.sized(13.5, ui.FACE_REGULAR)
-        })
-        v.text("body", "This screen is on the way. See PLAN.md for its ticket.", body_st)
-    }
-}
+
 
 priv fn draw_menu_layer(mut v: ui.View<Msg>, p: Palette) {
     let layer_st = v.style(ui.Style {
@@ -490,7 +607,7 @@ priv fn draw_menu_layer(mut v: ui.View<Msg>, p: Palette) {
         })
         v.col("menu_panel", ui.Box { w: .Fixed(226.0), h: .Hug, gap: 2.0, style: panel_st }) { mut v =>
             draw_menu_item(mut v, 0u64, "Preferences", "Ctrl+,", .OpenPreferences, p)
-            draw_menu_item(mut v, 1u64, "Open Log File", "", .OpenLogFile, p)
+            draw_disabled_menu_item(mut v, 1u64, "Open Log File", p)
             draw_menu_item(mut v, 2u64, "Show tutorial", "F1", .OpenWelcome, p)
             draw_menu_item(mut v, 3u64, "About Gear Pulse", "", .ShowAbout, p)
         }
@@ -525,6 +642,25 @@ priv fn draw_menu_item(mut v: ui.View<Msg>, index: u64, label: str, accel: str, 
     v.describe_click_label(label)
 }
 
+priv fn draw_disabled_menu_item(mut v: ui.View<Msg>, index: u64, label: str, p: Palette) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets.xy(10.0, 0.0)
+        radius: 6.0
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(p.text)
+        opacity: DISABLED_OPACITY
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    v.row_ix(index, ui.Box { w: .Fill, h: .Fixed(34.0), style: st, align: .Center, gap: 8.0 }) { mut v =>
+        v.describe(ui.DISABLED, "")
+        v.text_box("label", label, .Fill, .Hug, label_st)
+    }
+}
+
 priv fn draw_about(mut v: ui.View<Msg>, p: Palette) {
     let layer_st = v.style(ui.Style {
         overlay: true
@@ -534,7 +670,7 @@ priv fn draw_about(mut v: ui.View<Msg>, p: Palette) {
     let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
     v.stack("about_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
         v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: clear_st })
-        v.on_click(.CloseAbout)
+        v.on_click(.CloseModal)
         v.decorative()
         v.col("about_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             let panel_st = v.style(ui.Style {
@@ -549,6 +685,7 @@ priv fn draw_about(mut v: ui.View<Msg>, p: Palette) {
             })
             v.col("about_panel", ui.Box { w: .Fixed(360.0), h: .Hug, gap: 10.0, style: panel_st, align: .Center }) { mut v =>
                 v.describe_dialog()
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
                 let title_st = v.style(ui.Style {
                     color: .Some(p.text)
                     font: ui.Font.sized(20.0, ui.FACE_BOLD)
@@ -564,7 +701,7 @@ priv fn draw_about(mut v: ui.View<Msg>, p: Palette) {
                     font: ui.Font.sized(12.0, ui.FACE_REGULAR)
                 })
                 v.text("version", "Version 0.1.0 · Scaffold", version_st)
-                draw_primary_button(mut v, "close_about", "Close", .CloseAbout, p)
+                draw_primary_button(mut v, "close_about", "Close", .CloseModal, p)
             }
         }
     }
@@ -587,6 +724,9 @@ priv fn draw_primary_button(mut v: ui.View<Msg>, key: str, label: str, move msg:
 }
 
 priv fn draw_notice(mut v: ui.View<Msg>, s: State, p: Palette) {
+    if s.toasts.is_empty() { return }
+    let toast_id = s.toasts[0u64].id
+    let toast_text = s.toasts[0u64].text.clone()
     let layer_st = v.style(ui.Style {
         overlay: true
         blocks_input: false
@@ -606,34 +746,88 @@ priv fn draw_notice(mut v: ui.View<Msg>, s: State, p: Palette) {
     })
     v.col("notice_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st, align: .Center, justify: .End }) { mut v =>
         v.row("notice_toast", ui.Box { w: .Hug, h: .Hug, style: toast_st }) { mut v =>
-            v.text("notice_text", s.notice, text_st)
+            v.text("notice_text", toast_text, text_st)
         }
-        v.on_click(.ClearNotice { id: s.notice_seq })
+        v.on_click(.ClearNotice { id: toast_id })
     }
+}
+
+priv fn declare_window(mut r: ui.app.Runner<ui.app.Main, Msg>, window_w: f32, window_h: f32) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(window_w, window_h)
+            min: .Some(ui.app.Size.new(MIN_WINDOW_SIZE.to_f32(), MIN_WINDOW_SIZE.to_f32()))
+        }
+    }
+    r.sh.window_with(ui.app.MAIN, "Gear Pulse", spec)
+    r.sh.on_change { info => .WindowChanged {
+        width: window_dimension_from_points(info.w)
+        height: window_dimension_from_points(info.h)
+    } }
 }
 
 pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let s = move state
+    let settings_path = gearpulse.core.settings_path()
+    let saved_settings = s.settings.clone()
+    defer {
+        let _ = persist_settings(settings_path, saved_settings, s) ?? false
+    }
+    let (window_w, window_h) = window_size_points(s.settings.window_width, s.settings.window_height)
     let opened = false
     let clean = true
     defer { if !clean { r.abort_turn() } }
 
     while !r.should_exit() {
         clean = false
-        r.sh.clear()
-        r.sh.window(ui.app.MAIN, "Gear Pulse", 700.0, 700.0)
-        r.reconcile_windows()
-        if !opened {
-            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
-            opened = true
-        }
-        let pump = r.begin_pre_shell()
+        let shell_retries: u8 = 0u8
+        let shell_mode: u8 = 1u8
+        let probe_slot: u64 = 0u64
+        let probe_info = ui.WindowInfo {}
+        let pump = ui.app.TurnPump<Msg>.Done
         loop {
+            if shell_mode != 0u8 {
+                let mode = shell_mode
+                shell_mode = 0u8
+                if mode == 3u8 {
+                    r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info)
+                } else {
+                    r.sh.clear()
+                }
+                declare_window(mut r, window_w, window_h)
+                if mode == 1u8 {
+                    r.reconcile_windows()
+                    if !opened {
+                        if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+                        opened = true
+                    }
+                    pump = r.begin_pre_shell()
+                } else if mode == 3u8 {
+                    pump = r.finish_shell_change(probe_slot, probe_info)
+                }
+            }
             match move pump {
                 .Done => {
                     if r.is_post_route() { break }
+                    if r.should_exit() { clean = true; return 0u8 }
+                    if r.take_shell_dirty() {
+                        if shell_retries < 4u8 {
+                            shell_retries += 1u8
+                            shell_mode = 1u8
+                            pump = .Done
+                            continue
+                        }
+                        r.wake_now()
+                    }
+                    if r.take_shell_then_step() {
+                        let sp = r.begin_step()
+                        if !(sp is .Done) {
+                            pump = move sp
+                            continue
+                        }
+                    }
                     if r.check_quit_after_step() { clean = true; return 0u8 }
                     let qp = r.maybe_queue_quit()
                     if !(qp is .Done) {
@@ -658,7 +852,12 @@ pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, ui.WindowHo
                     on(mut s, move msg, mut sink)
                     pump = r.end_on_any(slot, move sink)
                 }
-                .ShellChange { .. } => { pump = .Done }
+                .ShellChange { slot, info } => {
+                    probe_slot = slot
+                    probe_info = info
+                    shell_mode = 3u8
+                    pump = .Done
+                }
             }
         }
         clean = true

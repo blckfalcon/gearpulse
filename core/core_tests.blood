@@ -19,6 +19,8 @@ test "settings JSON round-trips and defaults missing fields" {
         move_appimage_on_integration: false
         exec_as_name_for_terminal_apps: true
         debug_logs: true
+        window_width: 1024u32
+        window_height: 768u32
     }
     let encoded = std.json.encode(custom)
     let decoded = Settings.parse(encoded)
@@ -26,6 +28,7 @@ test "settings JSON round-trips and defaults missing fields" {
     let partial = Settings.parse("{\"appimages_default_folder\":\"/tmp/Apps\"}")
     assert partial.appimages_default_folder == "/tmp/Apps"
     assert partial.move_appimage_on_integration
+    assert partial.window_width == 700u32 && partial.window_height == 700u32
     let broken = Settings.parse("not json")
     assert broken == defaults
 }
