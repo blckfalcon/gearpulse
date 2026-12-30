@@ -799,6 +799,49 @@ test "list_installed reads integrated entries and skips bad desktop files" {
     }
 }
 
+test "version prefers X-AppImage-Version and falls back to desktop Version" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-version-list")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let apps = dir.join("applications")?
+        let default_folder = dir.join("AppImages")?
+        std.sys.Fs.make_dir_all(apps)?
+        std.sys.Fs.make_dir_all(default_folder)?
+        let explicit_exec = std.path.join(default_folder, "Explicit.AppImage")
+        let fallback_exec = std.path.join(default_folder, "Fallback.AppImage")
+        write_appimage(explicit_exec, 2u8, [0x3eu8, 0x00u8])?
+        write_appimage(fallback_exec, 2u8, [0x3eu8, 0x00u8])?
+        write_desktop_entry(std.path.join(apps, "01-explicit.desktop"), "Explicit", explicit_exec, "", "Version=1.5\nX-AppImage-Version=2.0\n")?
+        let fallback_desktop = std.path.join(apps, "02-fallback.desktop")
+        write_desktop_entry(fallback_desktop, "Fallback", fallback_exec, "", "Version=1.5\n")?
+
+        let entries = list_installed(apps, default_folder, true)
+        assert entries.len() == 2u64
+        assert entries[0].name == "Explicit"
+        assert entries[0].version == .Some("2.0")
+        assert entries[1].name == "Fallback"
+        assert entries[1].version == .Some("1.5")
+
+        let updated = update_version(entries[1].clone(), " 3.1 ")?
+        assert updated.version == .Some("3.1")
+        let saved = parse_desktop_entry(std.sys.Fs.read_text(fallback_desktop)?)
+        assert saved.version == "1.5"
+        assert saved.x_keys.get_str("X-AppImage-Version")? == "3.1"
+        let rejected = try {
+            let _ = update_version(updated.clone(), "1.0\n2.0")?
+            false
+        } catch {
+            EditError { failure, .. } => failure == .InvalidVersion
+        }
+        assert rejected
+        let cleared = update_version(updated, "  ")?
+        assert cleared.version is .None
+        let cleared_desktop = parse_desktop_entry(std.sys.Fs.read_text(fallback_desktop)?)
+        assert !cleared_desktop.x_keys.contains("X-AppImage-Version")
+        assert cleared_desktop.version == "1.5"
+    }
+}
+
 test "list_installed honors external folder toggle and sorts names" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-list")?

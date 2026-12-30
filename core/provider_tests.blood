@@ -204,6 +204,29 @@ test "apply_extracted_metadata fills preview fields and preserves entry state" {
     assert out2.icon_path == .Some("/cache/def/icon.png")
     assert out2.desktop_file_path is .None
     assert !out2.trusted
+
+    let spec_meta = ExtractedMetadata {
+        md5: "ghi"
+        cache_dir: "/cache/ghi"
+        desktop_entry: .Some(DesktopEntry {
+            name: "Spec Version"
+            version: "1.5"
+        })
+        desktop_file_path: .None
+        icon_path: .None
+        backend: .Dwarfs
+    }
+    let spec_fallback = AppEntry {
+        name: "Fallback"
+        file_path: "/tmp/Fallback.AppImage"
+        size: 64u64
+        arch: .X86_64
+        status: .NotInstalled
+        trusted: false
+        appimage_type: 2u8
+    }
+    let out3 = apply_extracted_metadata(move spec_fallback, move spec_meta)
+    assert out3.version == .Some("1.5")
 }
 
 priv fn pv_hash(path: str, kind: HashKind) -> str needs { std.sys.Fs } fails { std.sys.IoError, CancelError } {

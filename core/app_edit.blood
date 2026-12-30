@@ -6,6 +6,7 @@ pub enum EditFailure {
     InvalidWebsite
     InvalidArguments
     InvalidEnvironment
+    InvalidVersion
     NotInstalled
     ExtractFailed
     InstallFailed
@@ -68,6 +69,19 @@ pub fn update_website_with(entry: AppEntry, raw_website: str, config_path: str) 
         std.sys.IoError { .. } => fail EditError { failure: .Io, message: "Cannot save app configuration: ${config_path}" }
     }
     config
+}
+
+pub fn normalize_version(raw: str) -> str fails { EditError } {
+    let trimmed = raw.trim()
+    let i = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail EditError { failure: .InvalidVersion, message: "Version cannot contain newlines or control characters" }
+        }
+        i += 1u64
+    }
+    trimmed.clone()
 }
 
 pub fn parse_exec_arguments(raw: str) -> Vec<str> fails { EditError } {
@@ -189,6 +203,16 @@ pub fn update_env_variables(move entry: AppEntry, env_variables: Vec<str>) -> Ap
     updated
 }
 
+pub fn update_version(move entry: AppEntry, raw_version: str) -> AppEntry needs { std.sys.Fs } fails { EditError } {
+    let version = normalize_version(raw_version)?
+    let (desktop_path, text) = desktop_entry_for_edit(entry)?
+    let patched = patch_desktop_version(text, version.clone())
+    write_desktop_entry_atomic(desktop_path, patched)?
+    let updated = entry
+    updated.version = if version.is_empty() { .None } else { .Some(version) }
+    updated
+}
+
 priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
     std.sys.Fs.remove_tree(path) ?? ()
 }
@@ -267,8 +291,10 @@ pub fn reload_metadata_with_cancel(move entry: AppEntry, settings: Settings, ext
     if prepared.desktop_file_path is .None {
         prepared.name = old.name.clone()
         prepared.description = old.description.clone()
-        prepared.version = old.version.clone()
         prepared.terminal = old.terminal
+    }
+    if prepared.version is .None {
+        prepared.version = old.version.clone()
     }
     prepared.arch = appimage_arch(copy_path) catch { std.sys.IoError { .. } => old.arch }
     prepared.appimage_type = appimage_type(copy_path) catch { std.sys.IoError { .. } => old.appimage_type }

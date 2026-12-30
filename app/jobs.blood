@@ -18,6 +18,7 @@ pub enum JobRequest {
     PickFolder { tools: gearpulse.core.FolderPickerTools }
     SaveArgs { entry: gearpulse.core.AppEntry, raw: str }
     SaveWebsite { entry: gearpulse.core.AppEntry, raw: str }
+    SaveVersion { entry: gearpulse.core.AppEntry, raw: str }
     SaveEnv { entry: gearpulse.core.AppEntry, variables: Vec<str> }
     SaveSettings { settings: gearpulse.core.Settings }
     LoadIcon { entry: gearpulse.core.AppEntry }
@@ -43,6 +44,7 @@ pub enum JobOutcome {
     FolderPicked { pick: gearpulse.core.FolderPick }
     ArgsSaved { path: str, entry: Option<gearpulse.core.AppEntry> }
     WebsiteSaved { path: str, url: str }
+    VersionSaved { path: str, entry: Option<gearpulse.core.AppEntry> }
     EnvSaved { path: str, entry: Option<gearpulse.core.AppEntry> }
     SettingsSaved { settings: gearpulse.core.Settings }
     IconLoaded { path: str, signature: str, data: Option<gearpulse.core.IconData> }
@@ -109,6 +111,7 @@ priv fn execute_job(move request: JobRequest, flag: gearpulse.core.CancelFlag) -
             .PickFolder { .. } => .FolderPicked { pick: .Cancelled }
             .SaveArgs { entry, .. } => .ArgsSaved { path: entry.file_path.clone(), entry: .None }
             .SaveWebsite { entry, .. } => .WebsiteSaved { path: entry.file_path.clone(), url: "" }
+            .SaveVersion { entry, .. } => .VersionSaved { path: entry.file_path.clone(), entry: .None }
             .SaveEnv { entry, .. } => .EnvSaved { path: entry.file_path.clone(), entry: .None }
             .SaveSettings { settings } => .SettingsSaved { settings }
             .LoadIcon { entry } => .IconLoaded { path: entry.file_path.clone(), signature: app_icon_signature(entry), data: .None }
@@ -284,6 +287,17 @@ priv fn execute_job(move request: JobRequest, flag: gearpulse.core.CancelFlag) -
                 }
             }
             ok_event(.WebsiteSaved { path, url: saved.website })
+        }
+        .SaveVersion { entry, raw } => {
+            let path = entry.file_path.clone()
+            let updated = try {
+                gearpulse.core.update_version(entry, raw)?
+            } catch {
+                gearpulse.core.EditError { message, .. } => {
+                    return error_event(.VersionSaved { path, entry: .None }, message)
+                }
+            }
+            ok_event(.VersionSaved { path, entry: .Some(updated) })
         }
         .SaveEnv { entry, variables } => {
             let path = entry.file_path.clone()

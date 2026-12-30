@@ -16,10 +16,6 @@ pub enum IconLoadState {
 }
 
 pub fn app_icon_signature(entry: gearpulse.core.AppEntry) -> str {
-    let version = match entry.version {
-        .Some(found) => found.clone()
-        .None => ""
-    }
     let icon = match entry.icon_path {
         .Some(found) => found.clone()
         .None => ""
@@ -28,7 +24,7 @@ pub fn app_icon_signature(entry: gearpulse.core.AppEntry) -> str {
         .Some(found) => found.clone()
         .None => ""
     }
-    "${entry.file_path}|${version}|${icon}|${desktop}"
+    "${entry.file_path}|${icon}|${desktop}"
 }
 
 pub fn fit_icon_size(width: u64, height: u64, box_pt: f32) -> (f32, f32) {

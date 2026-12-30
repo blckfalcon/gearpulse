@@ -14,6 +14,7 @@ pub struct DesktopFile {
 @derive(Eq, Show, std.Default)
 pub struct DesktopEntry {
     pub name: str = ""
+    pub version: str = ""
     pub localized_names: Map<str, str> = Map.new()
     pub comment: str = ""
     pub localized_comments: Map<str, str> = Map.new()
@@ -149,6 +150,8 @@ pub fn DesktopFile.desktop_entry(file: DesktopFile) -> DesktopEntry {
             let raw = pair.1
             if key == "Name" {
                 entry.name = decode_desktop_value(raw)
+            } else if key == "Version" {
+                entry.version = decode_desktop_value(raw)
             } else if localized_suffix(key, "Name") is .Some(locale) {
                 entry.localized_names.insert(locale, decode_desktop_value(raw))
             } else if key == "Comment" {
@@ -472,6 +475,41 @@ priv fn set_desktop_entry_value(entries: Map<str, str>, key: str, value: str) ->
         out.insert(key.clone(), value.clone())
     }
     out
+}
+
+priv fn remove_desktop_entry_value(entries: Map<str, str>, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for pair in entries.entries() {
+        if pair.0 != key {
+            out.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    out
+}
+
+pub fn patch_desktop_version(source_text: str, new_version: str) -> str {
+    let file = parse_desktop_file(source_text)
+    let groups: Vec<DesktopGroup> = []
+    let patched = false
+    for group in file.groups {
+        if !patched && group.name == "Desktop Entry" {
+            patched = true
+            let entries = if new_version.is_empty() {
+                remove_desktop_entry_value(group.entries, "X-AppImage-Version")
+            } else {
+                set_desktop_entry_value(group.entries, "X-AppImage-Version", encode_desktop_value(new_version))
+            }
+            groups.push(DesktopGroup { name: "Desktop Entry", entries })
+        } else {
+            groups.push(group.clone())
+        }
+    }
+    if !patched && !new_version.is_empty() {
+        let entries: Map<str, str> = Map.new()
+        entries.insert("X-AppImage-Version", encode_desktop_value(new_version))
+        groups.push(DesktopGroup { name: "Desktop Entry", entries })
+    }
+    render_desktop_file(DesktopFile { groups })
 }
 
 @derive(Eq, Show, std.Default)

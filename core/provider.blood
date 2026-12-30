@@ -80,7 +80,8 @@ pub fn apply_extracted_metadata(move entry: AppEntry, move meta: ExtractedMetada
                 out.name = desktop.name
             }
             out.description = desktop.comment
-            let version = desktop.x_keys.lookup_str("X-AppImage-Version") ?? ""
+            let x_version = desktop.x_keys.lookup_str("X-AppImage-Version") ?? ""
+            let version = if x_version.is_empty() { desktop.version.clone() } else { x_version }
             if !version.is_empty() {
                 out.version = .Some(version)
             }
@@ -172,7 +173,8 @@ priv fn entry_from_desktop_file(desktop_path: str, default_folder: str, manage_o
     let in_default_folder = default_folder_has_file(default_folder, base_name(exec_path))
     if !manage_outside && !in_default_folder { return .None }
     let parts = extract_exec_parts(desktop.exec)
-    let raw_version = desktop.x_keys.lookup_str("X-AppImage-Version") ?? ""
+    let x_version = desktop.x_keys.lookup_str("X-AppImage-Version") ?? ""
+    let raw_version = if x_version.is_empty() { desktop.version.clone() } else { x_version }
     let version: Option<str> = if raw_version.is_empty() { .None } else { .Some(raw_version) }
     .Some(AppEntry {
         name: desktop.name.clone()

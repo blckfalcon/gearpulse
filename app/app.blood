@@ -160,6 +160,7 @@ pub struct EnvDraft {
 pub struct DetailsDrafts {
     pub args: FieldDraft = FieldDraft {}
     pub website: FieldDraft = FieldDraft {}
+    pub version: FieldDraft = FieldDraft {}
     pub env: EnvDraft = EnvDraft {}
 }
 
@@ -213,6 +214,8 @@ pub enum Msg {
     SetWebsite { index: u64, text: str }
     SaveWebsite { index: u64 }
     OpenWebsite { index: u64 }
+    SetVersion { index: u64, text: str }
+    SaveVersion { index: u64 }
     AddEnvRow { index: u64 }
     SetEnvKey { index: u64, row: u64, text: str }
     SetEnvValue { index: u64, row: u64, text: str }
@@ -296,6 +299,7 @@ pub struct State {
     pub launch_jobs: Map<str, PendingJob> = Map.new()
     pub args_jobs: Map<str, PendingJob> = Map.new()
     pub website_jobs: Map<str, PendingJob> = Map.new()
+    pub version_jobs: Map<str, PendingJob> = Map.new()
     pub env_jobs: Map<str, PendingJob> = Map.new()
     pub open_jobs: Map<str, PendingJob> = Map.new()
     pub settings_save: Option<SettingsSave> = .None
@@ -655,6 +659,7 @@ priv fn clear_tracked_job(mut s: State, id: u64) {
     let _ = remove_id_from_job_map(mut s.launch_jobs, id)
     let _ = remove_id_from_job_map(mut s.args_jobs, id)
     let _ = remove_id_from_job_map(mut s.website_jobs, id)
+    let _ = remove_id_from_job_map(mut s.version_jobs, id)
     let _ = remove_id_from_job_map(mut s.env_jobs, id)
     let _ = remove_id_from_job_map(mut s.open_jobs, id)
     let icon_keys: Vec<str> = []
@@ -1274,6 +1279,53 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
             }
             notify(mut s, mut cmds, "Website saved")
         }
+        .VersionSaved { path, entry } => {
+            let matched = match s.version_jobs.lookup_str(path) {
+                .Some(job) => job.id() == event_id
+                .None => false
+            }
+            if !matched { return }
+            let _ = s.version_jobs.remove(path.clone())
+            if event_cancelled { return }
+            if !event_ok {
+                match s.details {
+                    .Installed { index, .. } if index < s.apps.len() && s.apps[index].file_path == path => {
+                        let drafts = details_drafts_for(s, index)
+                        set_details_version(mut s, index, FieldDraft {
+                            text: drafts.version.text.clone()
+                            error: event_error
+                        })
+                    }
+                    _ => {}
+                }
+                return
+            }
+            match entry {
+                .Some(updated) => {
+                    match find_app_index(s, path) {
+                        .Some(index) => {
+                            s.apps[index] = updated.clone()
+                            match s.details {
+                                .Installed { index: selected, .. } if selected == index => {
+                                    let text = match updated.version {
+                                        .Some(found) => found
+                                        .None => ""
+                                    }
+                                    set_details_version(mut s, index, FieldDraft {
+                                        text
+                                        error: ""
+                                    })
+                                }
+                                _ => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    notify(mut s, mut cmds, "Version saved")
+                }
+                .None => {}
+            }
+        }
         .EnvSaved { path, entry } => {
             let matched = match s.env_jobs.lookup_str(path) {
                 .Some(job) => job.id() == event_id
@@ -1567,6 +1619,15 @@ pub fn website_validation_error(raw: str) -> str {
     }
 }
 
+pub fn version_validation_error(raw: str) -> str {
+    try {
+        let _ = gearpulse.core.normalize_version(raw)?
+        ""
+    } catch {
+        gearpulse.core.EditError { message, .. } => message
+    }
+}
+
 pub fn website_open_ready(raw: str) -> bool {
     try {
         let url = gearpulse.core.normalize_website(raw)?
@@ -1788,6 +1849,8 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .SetWebsite { index, text } => set_website_draft(mut s, index, text)
         .SaveWebsite { index } => save_website_action(mut s, mut cmds, index)
         .OpenWebsite { index } => open_website_action(mut s, mut cmds, index)
+        .SetVersion { index, text } => set_version_draft(mut s, index, text)
+        .SaveVersion { index } => save_version_action(mut s, mut cmds, index)
         .AddEnvRow { index } => add_env_row(mut s, index)
         .SetEnvKey { index, row, text } => set_env_key(mut s, index, row, text)
         .SetEnvValue { index, row, text } => set_env_value(mut s, index, row, text)
@@ -2442,6 +2505,19 @@ priv fn set_details_website(mut s: State, index: u64, field: FieldDraft) {
     }
 }
 
+priv fn set_details_version(mut s: State, index: u64, field: FieldDraft) {
+    match s.details {
+        .Installed { index: current, drafts } => {
+            if current == index {
+                let updated = drafts.clone()
+                updated.version = field.clone()
+                s.details = .Installed { index: current, drafts: updated }
+            }
+        }
+        _ => {}
+    }
+}
+
 priv fn set_details_env(mut s: State, index: u64, env: EnvDraft) {
     match s.details {
         .Installed { index: current, drafts } => {
@@ -2473,9 +2549,14 @@ priv fn load_details_drafts(mut s: State, index: u64) needs { std.sys.Fs, std.sy
     let rows = env_rows_from_variables(entry.env_variables)
     let env_error = env_validation_error(rows)
     let config = gearpulse.core.get_app_config(gearpulse.core.apps_config_path(), entry.file_path)
+    let version_text = match entry.version {
+        .Some(found) => found.clone()
+        .None => ""
+    }
     s.details = .Installed { index, drafts: DetailsDrafts {
         args: FieldDraft { text: entry.exec_arguments.clone() }
         website: FieldDraft { text: config.website.clone() }
+        version: FieldDraft { text: version_text }
         env: EnvDraft { rows, error: env_error }
     } }
 }
@@ -2539,6 +2620,35 @@ priv fn save_website_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) ne
     if s.website_jobs.lookup_str(path) is .Some(_) { return }
     let id = submit_job(mut s, mut cmds, .SaveWebsite { entry: entry.clone(), raw: normalized })
     s.website_jobs.insert(path, PendingJob.Running { id })
+}
+
+priv fn set_version_draft(mut s: State, index: u64, text: str) {
+    if index >= s.apps.len() { return }
+    set_details_version(mut s, index, FieldDraft {
+        text: text.clone()
+        error: version_validation_error(text)
+    })
+}
+
+priv fn save_version_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { Jobs, std.sys.Env } {
+    if index >= s.apps.len() { return }
+    let drafts = details_drafts_for(s, index)
+    let normalized = try {
+        gearpulse.core.normalize_version(drafts.version.text)?
+    } catch {
+        gearpulse.core.EditError { message, .. } => {
+            set_details_version(mut s, index, FieldDraft {
+                text: drafts.version.text.clone()
+                error: message.clone()
+            })
+            return
+        }
+    }
+    let entry = s.apps[index].clone()
+    let path = entry.file_path.clone()
+    if s.version_jobs.lookup_str(path) is .Some(_) { return }
+    let id = submit_job(mut s, mut cmds, .SaveVersion { entry: entry.clone(), raw: normalized })
+    s.version_jobs.insert(path, PendingJob.Running { id })
 }
 
 priv fn open_website_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { Jobs, std.sys.Env } {
@@ -4310,6 +4420,8 @@ priv fn draw_details_rows(mut v: ui.View<Msg>, s: State, entry: gearpulse.core.A
         draw_arguments_row(mut v, s, index, p)
         v.rect("website_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
         draw_website_row(mut v, s, index, p)
+        v.rect("version_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
+        draw_version_row(mut v, s, index, p)
     }
 }
 
@@ -4467,6 +4579,48 @@ priv fn draw_website_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) 
         }
         if !website.error.is_empty() {
             v.text_box("website_error", website.error.clone(), .Fill, .Hug, error_st)
+        }
+    }
+}
+
+priv fn draw_version_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) {
+    let version = details_drafts_for(s, index).version
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 }
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    })
+    let error_st = v.style(ui.Style {
+        color: .Some(p.danger)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let title = if version.text.is_empty() { "Add a version" } else { "Version" }
+    v.col("version_row", ui.Box { w: .Fill, h: .Hug, style: row_st, gap: 6.0 }) { mut v =>
+        v.row("version_header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.row("version_icon_slot", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                icon_info(mut v, "icon", 18.0, p.muted)
+            }
+            v.text("version_title", title, title_st)
+        }
+        v.row("version_field_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let field_id = v.scope_id().child("version_field")
+            let has_error = !version.error.is_empty()
+            let field_st = edit_field_style(mut v, field_id, p, has_error)
+            v.field("version_field", "Version", version.text.clone(), ui.FieldSpec {
+                h: .Fixed(34.0)
+                font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR))
+                style: field_st
+            }, |move text| .SetVersion { index, text })
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SaveVersion { index })
+            let saving = index < s.apps.len() && s.version_jobs.lookup_str(s.apps[index].file_path) is .Some(_)
+            let save_label = if saving { "Saving..." } else { "Save" }
+            draw_compact_save_button(mut v, "save_version_button", save_label, !saving, .SaveVersion { index }, p)
+        }
+        if !version.error.is_empty() {
+            v.text_box("version_error", version.error.clone(), .Fill, .Hug, error_st)
         }
     }
 }
