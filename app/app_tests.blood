@@ -1,6 +1,6 @@
 namespace gearpulse.app
 
-priv fn scene_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn scene_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } {
     on(mut s, move msg, mut cmds)
     move cmds
 }
@@ -54,7 +54,7 @@ priv fn check_updates_id() -> ui.Id {
     ui.key("root").child("main").child("installed").child("toolbar").child("check_updates")
 }
 
-priv fn send_key(mut w: ui.Scene<Msg>, mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn send_key(mut w: ui.Scene<Msg>, mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } {
     w.input_with(mut s, .Key { key, mods }, draw, scene_on)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
@@ -504,7 +504,7 @@ test "shortcuts drive search, preferences, welcome, back and quit" {
         let sh = ui.FakeShell {}
         let text = ui.OutlineText {}
         let _ = w.step_with(s, mut sh, text, draw)
-        let ctrl = ui.Mods { ctrl: true }
+        let ctrl = ui.Mods { cmd: true }
 
         send_key(mut w, mut s, .Char { ch: 'f' }, ctrl)
         assert s.screen is .Installed && s.search_open && s.history.len() == 0u64
@@ -577,7 +577,7 @@ test "modal isolates background shortcuts and actions" {
         let sh = ui.FakeShell {}
         let text = ui.OutlineText {}
         let _ = w.step_with(s, mut sh, text, draw)
-        let ctrl = ui.Mods { ctrl: true }
+        let ctrl = ui.Mods { cmd: true }
 
         send_key(mut w, mut s, .Char { ch: 'f' }, ctrl)
         assert s.modal is .Some(.About) && !s.search_open && s.screen is .Installed
@@ -606,8 +606,6 @@ test "unwired controls are disabled without placeholder toasts" {
         let text = ui.OutlineText {}
         let _ = w.step_with(s, mut sh, text, draw)
 
-        w.input_with(mut s, .Activate { id: open_button_id() }, draw, scene_on)
-        assert s.screen is .Installed && s.toasts.is_empty()
         w.input_with(mut s, .Activate { id: check_updates_id() }, draw, scene_on)
         assert s.screen is .Installed && s.toasts.is_empty()
 
@@ -618,6 +616,171 @@ test "unwired controls are disabled without placeholder toasts" {
         let texts = painted_texts(w)
         assert !has_text(texts, "arrives with")
         assert !has_text(texts, "on the way")
+    }
+}
+
+
+test "open button and Ctrl+O choose files from the installed screen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-open")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cache = std.path.join(root, "cache")
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let downloads = std.path.join(root, "Downloads")
+        std.sys.Fs.make_dir_all(downloads)?
+        let single = std.path.join(downloads, "Demo.AppImage")
+        write_preview_appimage(single, 11u8)?
+        let second = std.path.join(downloads, "Other.AppImage")
+        write_preview_appimage(second, 12u8)?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache),
+            ("XDG_CONFIG_HOME", cfg),
+            ("XDG_DATA_HOME", xdg),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let missing = std.path.join(root, "no-picker")
+            let log_path = std.path.join(root, "picker.log")
+            let template = r#"#!/bin/sh
+echo 'pick' >> '__LOG__'
+for a in "$@"; do
+  echo "arg=$a" >> '__LOG__'
+done
+printf '%s\n' '__OUT__'
+"#
+            let single_tool = std.path.join(root, "pick-one")
+            write_script(single_tool, template.replace("__LOG__", log_path).replace("__OUT__", single))?
+            let s = State {
+                settings: gearpulse.core.Settings { first_run: false }
+                file_picker: gearpulse.core.FilePickerTools {
+                    portal: false
+                    zenity: single_tool.clone()
+                    kdialog: missing.clone()
+                }
+            }
+            let w = render(s, 700.0, 700.0)
+            w.input_with(mut s, .Activate { id: open_button_id() }, draw, scene_on)
+            assert s.screen is .Details && s.preview.active
+            assert s.preview.entry.file_path == single
+            assert !s.from_file
+            let log_text = std.sys.Fs.read_text(log_path)?
+            assert log_text.contains("arg=--file-selection")
+            assert log_text.contains("arg=--multiple")
+            assert log_text.contains("arg=--separator=${gearpulse.core.FILE_PICK_SEPARATOR}")
+            assert log_text.contains("arg=--title=Open AppImage")
+            assert log_text.contains("arg=--file-filter=AppImage files | *.AppImage *.appimage")
+            assert log_text.contains("arg=--file-filter=All files | *")
+
+            let lines_before = log_text.lines().len()
+            let ctrl = ui.Mods { cmd: true }
+            send_key(mut w, mut s, .Char { ch: 'o' }, ctrl)
+            assert s.screen is .Details
+            assert std.sys.Fs.read_text(log_path)?.lines().len() == lines_before
+
+            let pref = State {
+                screen: .Preferences
+                settings: gearpulse.core.Settings { first_run: false }
+                file_picker: gearpulse.core.FilePickerTools {
+                    portal: false
+                    zenity: single_tool.clone()
+                    kdialog: missing.clone()
+                }
+            }
+            let w_pref = render(pref, 700.0, 700.0)
+            let pref_mut = State {
+                screen: .Preferences
+                settings: gearpulse.core.Settings { first_run: false }
+                file_picker: gearpulse.core.FilePickerTools {
+                    portal: false
+                    zenity: single_tool.clone()
+                    kdialog: missing.clone()
+                }
+            }
+            send_key(mut w_pref, mut pref_mut, .Char { ch: 'o' }, ctrl)
+            assert pref_mut.screen is .Preferences
+            assert std.sys.Fs.read_text(log_path)?.lines().len() == lines_before
+
+            let multi_log = std.path.join(root, "picker-multi.log")
+            let multi_tool = std.path.join(root, "pick-many")
+            let multi_output = "${single}${gearpulse.core.FILE_PICK_SEPARATOR}${second}"
+            write_script(multi_tool, template.replace("__LOG__", multi_log).replace("__OUT__", multi_output))?
+            let multi_state = State {
+                settings: gearpulse.core.Settings { first_run: false }
+                file_picker: gearpulse.core.FilePickerTools {
+                    portal: false
+                    zenity: multi_tool.clone()
+                    kdialog: missing.clone()
+                }
+            }
+            let w_multi = render(multi_state, 700.0, 700.0)
+            let multi_mut = State {
+                settings: gearpulse.core.Settings { first_run: false }
+                file_picker: gearpulse.core.FilePickerTools {
+                    portal: false
+                    zenity: multi_tool.clone()
+                    kdialog: missing.clone()
+                }
+            }
+            send_key(mut w_multi, mut multi_mut, .Char { ch: 'o' }, ctrl)
+            assert multi_mut.screen is .MultiInstall
+            assert multi_mut.pending_local_files.len() == 2u64
+            assert multi_mut.pending_local_files[0u64] == single
+            assert multi_mut.pending_local_files[1u64] == second
+
+            let cancel_tool = std.path.join(root, "pick-cancel")
+            write_script(cancel_tool, "#!/bin/sh\nexit 1\n")?
+            let cancel_state = State {
+                settings: gearpulse.core.Settings { first_run: false }
+                file_picker: gearpulse.core.FilePickerTools {
+                    portal: false
+                    zenity: cancel_tool.clone()
+                    kdialog: missing.clone()
+                }
+            }
+            let w_cancel = render(cancel_state, 700.0, 700.0)
+            let cancel_mut = State {
+                settings: gearpulse.core.Settings { first_run: false }
+                file_picker: gearpulse.core.FilePickerTools {
+                    portal: false
+                    zenity: cancel_tool.clone()
+                    kdialog: missing.clone()
+                }
+            }
+            w_cancel.input_with(mut cancel_mut, .Activate { id: open_button_id() }, draw, scene_on)
+            assert cancel_mut.screen is .Installed
+            assert cancel_mut.modal is .None
+            assert cancel_mut.toasts.is_empty()
+
+            let missing_state = State {
+                settings: gearpulse.core.Settings { first_run: false }
+                file_picker: gearpulse.core.FilePickerTools {
+                    portal: false
+                    zenity: missing.clone()
+                    kdialog: missing.clone()
+                }
+            }
+            let w_missing = render(missing_state, 700.0, 700.0)
+            let missing_mut = State {
+                settings: gearpulse.core.Settings { first_run: false }
+                file_picker: gearpulse.core.FilePickerTools {
+                    portal: false
+                    zenity: missing.clone()
+                    kdialog: missing.clone()
+                }
+            }
+            w_missing.input_with(mut missing_mut, .Activate { id: open_button_id() }, draw, scene_on)
+            assert missing_mut.screen is .Installed
+            assert missing_mut.modal is .Some(.Error)
+            assert missing_mut.error_title == "Cannot choose files"
+            assert missing_mut.error_message.contains("No file picker is available")
+            assert missing_mut.error_message.contains("Install zenity or kdialog")
+            let w_error = render(missing_mut, 700.0, 700.0)
+            let error_texts = painted_texts(w_error)
+            assert has_text(error_texts, "Cannot choose files")
+            assert has_text(error_texts, "No file picker is available")
+        }
     }
 }
 
@@ -2874,7 +3037,7 @@ test "first-run trigger opens the tutorial and marks it done only on exit" {
                 settings: gearpulse.core.Settings { first_run: true }
             }
             let w2 = render(idle, 700.0, 700.0)
-            let ctrl = ui.Mods { ctrl: true }
+            let ctrl = ui.Mods { cmd: true }
             send_key(mut w2, mut idle, .Char { ch: 'q' }, ctrl)
             assert w2.quit
             assert idle.settings.first_run

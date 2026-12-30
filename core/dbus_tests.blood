@@ -1,0 +1,79 @@
+namespace gearpulse.core
+
+test "dbus address parsing and percent decoding" {
+    assert dbus_session_socket_path("unix:path=/run/user/1000/bus") == .Some("/run/user/1000/bus")
+    assert dbus_session_socket_path("unix:path=/tmp/my%20bus,guid=abc") == .Some("/tmp/my bus")
+    assert dbus_session_socket_path("unix:path=/tmp/a;unix:path=/tmp/b") == .Some("/tmp/a")
+    assert dbus_session_socket_path("unix:abstract=/tmp/x") is .None
+    assert dbus_session_socket_path("tcp:host=localhost") is .None
+    assert dbus_session_socket_path("") is .None
+    assert dbus_percent_decode("a%20b%0Ac") == .Some("a b\nc")
+    assert dbus_percent_decode("plus+kept") == .Some("plus+kept")
+    assert dbus_percent_decode("%zz") is .None
+    assert dbus_percent_decode("bad%ff") is .None
+    assert dbus_percent_decode("short%2") is .None
+}
+
+test "dbus method call messages round-trip headers and body" {
+    let body = std.bytes.Bytes.with_capacity(16u64)
+    dbus_push_string(mut body, "hello")
+    let call = DbusCall {
+        destination: "org.example.Dest"
+        path: "/org/example/Path"
+        interface: "org.example.Iface"
+        member: "Method"
+    }
+    let raw = dbus_call_bytes(7u32, call, "s", body.view_of())
+    let msg = dbus_parse_message(raw.view_of()) ?? fail DbusError { message: "parse failed" }
+    assert msg.kind == 1u8
+    assert msg.flags == 0u8
+    assert msg.serial == 7u32
+    assert msg.path == "/org/example/Path"
+    assert msg.interface == "org.example.Iface"
+    assert msg.member == "Method"
+    assert msg.signature == "s"
+    assert msg.body.len() == body.len()
+    let raw_body = msg.body.view_of()
+    let original = body.view_of()
+    for i in 0..original.len() {
+        assert raw_body[i] == original[i]
+    }
+    assert dbus_parse_message(raw.view_of()[0..12u64]) is .None
+    let bad_endian = raw.clone()
+    bad_endian[0u64] = 0x42u8
+    assert dbus_parse_message(bad_endian.view_of()) is .None
+}
+
+test "dbus string arrays and nested value skipping" {
+    let bytes = std.bytes.Bytes.with_capacity(64u64)
+    dbus_push_pad(mut bytes, 4u64)
+    let len_pos = bytes.len()
+    bytes.push_u32_le(0u32)
+    dbus_push_pad(mut bytes, 4u64)
+    let start = bytes.len()
+    dbus_push_string(mut bytes, "first")
+    dbus_push_string(mut bytes, "second")
+    bytes.put_u32_le(len_pos, (bytes.len() - start).to_u32())
+    let (items, next) = dbus_read_string_array(bytes.view_of(), 0u64) ?? fail DbusError { message: "array parse failed" }
+    assert items.len() == 2u64
+    assert items[0u64] == "first" && items[1u64] == "second"
+    assert next == bytes.len()
+
+    let nested = std.bytes.Bytes.with_capacity(64u64)
+    dbus_push_pad(mut nested, 8u64)
+    dbus_push_string(mut nested, "AppImage files")
+    dbus_push_pad(mut nested, 4u64)
+    let filter_len_pos = nested.len()
+    nested.push_u32_le(0u32)
+    dbus_push_pad(mut nested, 8u64)
+    let filter_start = nested.len()
+    dbus_push_pad(mut nested, 8u64)
+    dbus_push_u32(mut nested, 0u32)
+    dbus_push_string(mut nested, "*.AppImage")
+    nested.put_u32_le(filter_len_pos, (nested.len() - filter_start).to_u32())
+    let end = dbus_skip_value("(sa(us))", nested.view_of(), 0u64) ?? fail DbusError { message: "skip failed" }
+    assert end == nested.len()
+    let (current_filter, _) = dbus_read_string(nested.view_of(), 0u64) ?? fail DbusError { message: "struct string parse failed" }
+    assert current_filter == "AppImage files"
+    assert dbus_skip_value("(sa(us))", nested.view_of()[0..4u64], 0u64) is .None
+}

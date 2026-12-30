@@ -216,3 +216,312 @@ pub fn trash_path(path: str, gio_tool: str) -> () needs { std.sys.Fs, std.sys.Pr
     }
     std.sys.Fs.remove_tree(path)?
 }
+
+@derive(Eq, Show)
+pub struct FilePickerTools {
+    pub portal: bool = true
+    pub zenity: str = "zenity"
+    pub kdialog: str = "kdialog"
+}
+
+@derive(Eq, Show)
+pub enum FilePick {
+    Picked { paths: Vec<str> }
+    Cancelled
+    Failed { message: str }
+}
+
+@derive(Eq, Show)
+priv enum FilePickerAttempt {
+    Picked { paths: Vec<str> }
+    Cancelled
+    Unavailable { message: str }
+    Failed { message: str }
+}
+
+pub const FILE_PICK_SEPARATOR: str = "__GEARPULSE_PATH_SEPARATOR_7f3a9c2e__"
+
+pub fn pick_files() -> FilePick needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    pick_files_with(FilePickerTools {})
+}
+
+pub fn pick_files_with(tools: FilePickerTools) -> FilePick needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    if tools.portal {
+        match portal_pick_files() {
+            .Picked { paths } => return .Picked { paths }
+            .Cancelled => return .Cancelled
+            .Failed { message } => return .Failed { message }
+            .Unavailable { .. } => {}
+        }
+    }
+    match run_zenity_file_picker(tools.zenity) {
+        .Picked { paths } => return .Picked { paths }
+        .Cancelled => return .Cancelled
+        .Failed { message } => return .Failed { message }
+        .Unavailable { .. } => {}
+    }
+    match run_kdialog_file_picker(tools.kdialog) {
+        .Picked { paths } => return .Picked { paths }
+        .Cancelled => return .Cancelled
+        .Failed { message } => return .Failed { message }
+        .Unavailable { .. } => {}
+    }
+    .Failed { message: "No file picker is available. Install zenity or kdialog, or make sure xdg-desktop-portal is running." }
+}
+
+pub fn parse_picker_paths_separated(raw: str, separator: str) -> Vec<str> {
+    let text = raw.clone()
+    if text.ends_with("\n") {
+        text = text[0..text.len() - 1u64].clone()
+    }
+    let paths: Vec<str> = []
+    if text.is_empty() { return paths }
+    for part in text.split(separator) {
+        if !part.is_empty() { paths.push(part.clone()) }
+    }
+    paths
+}
+
+pub fn parse_picker_paths_lines(raw: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for part in raw.split("\n") {
+        if !part.is_empty() { paths.push(part.clone()) }
+    }
+    paths
+}
+
+priv fn picker_failure_from_output(stderr: str, label: str) -> FilePickerAttempt {
+    let detail = stderr.trim()
+    if detail.is_empty() { return .Cancelled }
+    .Failed { message: "${label} failed: ${detail}" }
+}
+
+priv fn run_zenity_file_picker(program: str) -> FilePickerAttempt needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--file-selection")
+    std.sys.arg(mut cmd, "--multiple")
+    std.sys.arg(mut cmd, "--separator=${FILE_PICK_SEPARATOR}")
+    std.sys.arg(mut cmd, "--title=Open AppImage")
+    std.sys.arg(mut cmd, "--file-filter=AppImage files | *.AppImage *.appimage")
+    std.sys.arg(mut cmd, "--file-filter=All files | *")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Unavailable { message: "zenity is not available" } }
+            return .Failed { message: "Cannot launch file picker: ${std.sys.IoKind.message(kind)}" }
+        }
+        std.sys.Nonzero { output } => return picker_failure_from_output(output.stderr, "File picker")
+    }
+    let paths = parse_picker_paths_separated(out.stdout, FILE_PICK_SEPARATOR)
+    if paths.is_empty() { return .Cancelled }
+    .Picked { paths }
+}
+
+priv fn run_kdialog_file_picker(program: str) -> FilePickerAttempt needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--title")
+    std.sys.arg(mut cmd, "Open AppImage")
+    std.sys.arg(mut cmd, "--multiple")
+    std.sys.arg(mut cmd, "--separate-output")
+    std.sys.arg(mut cmd, "--getopenfilename")
+    std.sys.arg(mut cmd, ".")
+    std.sys.arg(mut cmd, "AppImage files (*.AppImage *.appimage);;All files (*)")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Unavailable { message: "kdialog is not available" } }
+            return .Failed { message: "Cannot launch file picker: ${std.sys.IoKind.message(kind)}" }
+        }
+        std.sys.Nonzero { output } => return picker_failure_from_output(output.stderr, "File picker")
+    }
+    let paths = parse_picker_paths_lines(out.stdout)
+    if paths.is_empty() { return .Cancelled }
+    .Picked { paths }
+}
+
+priv fn portal_pick_files() -> FilePickerAttempt needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let fd = dbus_connect() catch {
+        DbusError { message, .. } => return .Unavailable { message }
+    }
+    let seed = std.sys.Fs.temp_seed("/gearpulse-portal-picker")
+    let token = "gearpulse${seed.0}p${seed.1}"
+    let result = portal_exchange(fd, token)
+    std.sys.Net.close_quiet(move fd)
+    result
+}
+
+priv fn portal_exchange(fd: std.os.Fd, handle_token: str) -> FilePickerAttempt needs { std.sys.Net } {
+    let buffer = std.bytes.Bytes.with_capacity(512u64)
+    let hello_call = DbusCall {
+        destination: "org.freedesktop.DBus"
+        path: "/org/freedesktop/DBus"
+        interface: "org.freedesktop.DBus"
+        member: "Hello"
+    }
+    let _hello = dbus_call(fd, mut buffer, 1u32, hello_call, "", []) catch {
+        DbusError { message, .. } => return .Unavailable { message }
+    }
+    let match_body = std.bytes.Bytes.with_capacity(128u64)
+    dbus_push_string(mut match_body, "type='signal',interface='org.freedesktop.portal.Request',member='Response'")
+    let match_call = DbusCall {
+        destination: "org.freedesktop.DBus"
+        path: "/org/freedesktop/DBus"
+        interface: "org.freedesktop.DBus"
+        member: "AddMatch"
+    }
+    let _match = dbus_call(fd, mut buffer, 2u32, match_call, "s", match_body.view_of()) catch {
+        DbusError { message, .. } => return .Unavailable { message }
+    }
+    let body = portal_open_file_body(handle_token)
+    let open_call = DbusCall {
+        destination: "org.freedesktop.portal.Desktop"
+        path: "/org/freedesktop/portal/desktop"
+        interface: "org.freedesktop.portal.FileChooser"
+        member: "OpenFile"
+    }
+    let open_reply = dbus_call(fd, mut buffer, 3u32, open_call, "ssa{sv}", body.view_of()) catch {
+        DbusError { message, .. } => return .Unavailable { message }
+    }
+    let (handle, _) = dbus_read_string(open_reply.body.view_of(), 0u64) ?? return .Unavailable { message: "File picker returned an invalid request handle" }
+    if handle.is_empty() {
+        return .Unavailable { message: "File picker returned an empty request handle" }
+    }
+    loop {
+        let msg = dbus_read_message(fd, mut buffer) catch {
+            DbusError { message, .. } => return .Failed { message }
+        }
+        if msg.kind == 4u8
+            && msg.interface == "org.freedesktop.portal.Request"
+            && msg.member == "Response"
+            && msg.path == handle {
+            match portal_pick_result(msg.body.view_of()) {
+                .Picked { paths } => return .Picked { paths }
+                .Cancelled => return .Cancelled
+                .Failed { message } => return .Failed { message }
+            }
+        }
+    }
+}
+
+priv fn portal_push_option_key(mut body: std.bytes.Bytes, key: str, signature: str) {
+    dbus_push_pad(mut body, 8u64)
+    dbus_push_string(mut body, key)
+    dbus_push_signature(mut body, signature)
+}
+
+priv fn portal_push_pattern(mut body: std.bytes.Bytes, pattern: str) {
+    dbus_push_pad(mut body, 8u64)
+    dbus_push_u32(mut body, 0u32)
+    dbus_push_string(mut body, pattern)
+}
+
+priv fn portal_push_filter(mut body: std.bytes.Bytes, name: str, appimage: bool) {
+    dbus_push_pad(mut body, 8u64)
+    dbus_push_string(mut body, name)
+    dbus_push_pad(mut body, 4u64)
+    let len_pos = body.len()
+    body.push_u32_le(0u32)
+    dbus_push_pad(mut body, 8u64)
+    let start = body.len()
+    if appimage {
+        portal_push_pattern(mut body, "*.AppImage")
+        portal_push_pattern(mut body, "*.appimage")
+    } else {
+        portal_push_pattern(mut body, "*")
+    }
+    body.put_u32_le(len_pos, (body.len() - start).to_u32())
+}
+
+priv fn portal_push_filters(mut body: std.bytes.Bytes) {
+    dbus_push_pad(mut body, 4u64)
+    let len_pos = body.len()
+    body.push_u32_le(0u32)
+    dbus_push_pad(mut body, 8u64)
+    let start = body.len()
+    portal_push_filter(mut body, "AppImage files", true)
+    portal_push_filter(mut body, "All files", false)
+    body.put_u32_le(len_pos, (body.len() - start).to_u32())
+}
+
+pub fn portal_open_file_body(handle_token: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    dbus_push_string(mut body, "")
+    dbus_push_string(mut body, "Open AppImage")
+    dbus_push_pad(mut body, 4u64)
+    let len_pos = body.len()
+    body.push_u32_le(0u32)
+    dbus_push_pad(mut body, 8u64)
+    let start = body.len()
+    portal_push_option_key(mut body, "handle_token", "s")
+    dbus_push_string(mut body, handle_token)
+    portal_push_option_key(mut body, "multiple", "b")
+    dbus_push_bool(mut body, true)
+    portal_push_option_key(mut body, "filters", "a(sa(us))")
+    portal_push_filters(mut body)
+    body.put_u32_le(len_pos, (body.len() - start).to_u32())
+    body.into_vec()
+}
+
+pub fn parse_portal_response(body: [u8]) -> Option<(u32, Vec<str>)> {
+    let (code, pos) = dbus_read_u32(body, 0u64) ?? return .None
+    let aligned = dbus_align(pos, 4u64)
+    let blen = body.len()
+    if aligned + 4u64 > blen { return .None }
+    let n = std.bytes.load_u32_le(body, aligned).to_u64()
+    let data_start = dbus_align(aligned + 4u64, 8u64)
+    let end = data_start + n
+    if end > blen { return .None }
+    let uris: Vec<str> = []
+    let p = data_start
+    while p < end {
+        let entry = dbus_align(p, 8u64)
+        if entry + 1u64 > end { return .None }
+        let (key, after_key) = dbus_read_string(body, entry) ?? return .None
+        let (sig, after_sig) = dbus_read_signature(body, after_key) ?? return .None
+        if sig.is_empty() { return .None }
+        let value_at = dbus_align(after_sig, dbus_value_alignment(sig.byte(0u64)))
+        if key == "uris" && sig == "as" {
+            let (found, next) = dbus_read_string_array(body, value_at) ?? return .None
+            if next > end { return .None }
+            for item in move found {
+                uris.push(item)
+            }
+            p = next
+        } else {
+            let next = dbus_skip_value(sig, body, value_at) ?? return .None
+            if next > end { return .None }
+            p = next
+        }
+    }
+    if p != end { return .None }
+    .Some((code, uris))
+}
+
+priv fn portal_uri_to_path(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    let rest = uri[7..uri.len()]
+    let path_part = if rest.starts_with("/") {
+        rest
+    } else if rest.starts_with("localhost/") {
+        rest[9..rest.len()]
+    } else {
+        return .None
+    }
+    dbus_percent_decode(path_part)
+}
+
+pub fn portal_pick_result(body: [u8]) -> FilePick {
+    let parsed = parse_portal_response(body) ?? return .Failed { message: "Malformed file picker response" }
+    let (code, uris) = parsed
+    if code == 1u32 { return .Cancelled }
+    if code != 0u32 {
+        return .Failed { message: "File picker failed (portal response ${code})" }
+    }
+    let paths: Vec<str> = []
+    for uri in uris {
+        match portal_uri_to_path(uri) {
+            .Some(path) => paths.push(path)
+            .None => return .Failed { message: "Unsupported file picker result: ${uri}" }
+        }
+    }
+    if paths.is_empty() { return .Cancelled }
+    .Picked { paths }
+}

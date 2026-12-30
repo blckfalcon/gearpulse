@@ -71,6 +71,7 @@ pub enum Msg {
     CloseMenu
     OpenPreferences
     OpenWelcome
+    OpenFiles
     WelcomeNext
     WelcomePrev
     CloseWelcome
@@ -167,6 +168,7 @@ pub struct State {
     pub pending_local_files: Vec<str> = []
     pub multi: MultiInstallState = MultiInstallState {}
     pub folder_picker: gearpulse.core.FolderPickerTools = gearpulse.core.FolderPickerTools {}
+    pub file_picker: gearpulse.core.FilePickerTools = gearpulse.core.FilePickerTools {}
 }
 
 priv fn search_field_id() -> ui.Id {
@@ -600,7 +602,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } {
     if s.modal.is_some() {
         match move msg {
             .CloseModal => {
@@ -683,6 +685,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             s.welcome_page = 0u64
             navigate(mut s, .Welcome)
         }
+        .OpenFiles => open_files_action(mut s, mut cmds)
         .WelcomeNext => {
             if s.screen is .Welcome && welcome_page_index(s) + 1u64 < WELCOME_PAGE_COUNT {
                 s.welcome_page = welcome_page_index(s) + 1u64
@@ -814,6 +817,19 @@ priv fn set_move_appimage(mut s: State, move_appimage: bool) needs { std.sys.Fs,
     let previous = s.settings.clone()
     s.settings.move_appimage_on_integration = move_appimage
     let _ = save_settings_live(mut s, previous)
+}
+
+priv fn open_files_action(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    if s.modal.is_some() || !(s.screen is .Installed) { return }
+    s.menu_open = false
+    match gearpulse.core.pick_files_with(s.file_picker) {
+        .Cancelled => {}
+        .Failed { message } => show_error(mut s, "Cannot choose files", message),
+        .Picked { paths } => {
+            if paths.is_empty() { return }
+            let _ = open_local_files(mut s, paths, false)
+        }
+    }
 }
 
 priv fn pick_app_images_folder(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -1439,11 +1455,12 @@ priv fn update_failed(mut s: State, index: u64, message: str) {
 
 priv fn draw_shortcuts(mut v: ui.View<Msg>, s: State) {
     if s.modal.is_some() { return }
-    let ctrl = ui.Mods { ctrl: true }
-    v.key(ui.KeyIn.Char { ch: 'f' }, ctrl, .FocusSearch)
-    v.key(ui.KeyIn.Char { ch: ',' }, ctrl, .OpenPreferences)
+    let primary = ui.Mods { cmd: true }
+    v.key(ui.KeyIn.Char { ch: 'f' }, primary, .FocusSearch)
+    v.key(ui.KeyIn.Char { ch: 'o' }, primary, .OpenFiles)
+    v.key(ui.KeyIn.Char { ch: ',' }, primary, .OpenPreferences)
     v.key(ui.KeyIn.F { n: 1u8 }, ui.Mods {}, .OpenWelcome)
-    v.key(ui.KeyIn.Char { ch: 'q' }, ctrl, .Quit)
+    v.key(ui.KeyIn.Char { ch: 'q' }, primary, .Quit)
     if s.menu_open {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseMenu)
     } else if s.search_open && s.screen is .Installed {
@@ -1505,20 +1522,24 @@ priv fn draw_header(mut v: ui.View<Msg>, s: State, p: Palette) {
 }
 
 priv fn draw_open_button(mut v: ui.View<Msg>, p: Palette) {
+    let id = v.scope_id().child("open_button")
     let st = v.style(ui.Style {
+        hover_bg: .Some(p.button_hover)
+        pressed_bg: .Some(p.button_pressed)
         radius: 8.0
         pad: ui.Insets { left: 8.0, top: 0.0, right: 12.0, bottom: 0.0 }
-        opacity: DISABLED_OPACITY
+        focus_for: id
     })
     let label_st = v.style(ui.Style {
         color: .Some(p.text)
         font: ui.Font.sized(FONT_TITLE, ui.FACE_SEMIBOLD)
     })
     v.row("open_button", ui.Box { w: .Hug, h: .Fixed(34.0), style: st, align: .Center, gap: 6.0 }) { mut v =>
-        v.describe(ui.DISABLED, "")
         icon_plus(mut v, "plus", 16.0, p.text)
         v.text("label", "Open", label_st)
     }
+    v.on_click(.OpenFiles)
+    v.describe_click_label("Open AppImage")
 }
 
 priv fn draw_back_button(mut v: ui.View<Msg>, p: Palette) {
@@ -3741,7 +3762,7 @@ priv fn declare_window(mut r: ui.app.Runner<ui.app.Main, Msg>, window_w: f32, wi
     } }
 }
 
-pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost } {
+pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, ui.WindowHost } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let s = move state

@@ -299,6 +299,8 @@ test "help and version responses need no filesystem side effects" {
     let help = gearpulse.early_response(help_args)
     let .Some(help_text) = help else { assert false; return }
     assert help_text.starts_with("Usage: gearpulse")
+    assert help_text.contains("[FILE...]")
+    assert help_text.contains("Pass one or more AppImage files")
     let short: Vec<str> = ["gearpulse", "-h"]
     assert gearpulse.early_response(short).is_some()
     let version_args: Vec<str> = ["gearpulse", "--version"]
@@ -309,4 +311,235 @@ test "help and version responses need no filesystem side effects" {
     assert gearpulse.early_response(short_version).is_some()
     let unknown: Vec<str> = ["gearpulse", "--other"]
     assert gearpulse.early_response(unknown).is_none()
+}
+
+priv fn st_lines_contain(lines: Vec<str>, needle: str) -> bool {
+    for line in lines {
+        if line.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn st_bytes_contain(haystack: [u8], needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if haystack.len() < needle.len() { return false }
+    let start = 0u64
+    while start + needle.len() <= haystack.len() {
+        let matched = true
+        let i = 0u64
+        while i < needle.len() {
+            if haystack[start + i] != needle.byte(i) {
+                matched = false
+                break
+            }
+            i += 1u64
+        }
+        if matched { return true }
+        start += 1u64
+    }
+    false
+}
+
+priv fn st_push_string_array(mut out: std.bytes.Bytes, values: [str]) {
+    dbus_push_pad(mut out, 4u64)
+    let len_pos = out.len()
+    out.push_u32_le(0u32)
+    dbus_push_pad(mut out, 4u64)
+    let start = out.len()
+    for value in values {
+        dbus_push_string(mut out, value)
+    }
+    out.put_u32_le(len_pos, (out.len() - start).to_u32())
+}
+
+priv fn st_portal_body(code: u32, uris: Vec<str>) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(128u64)
+    dbus_push_u32(mut body, code)
+    dbus_push_pad(mut body, 4u64)
+    let dict_len_pos = body.len()
+    body.push_u32_le(0u32)
+    dbus_push_pad(mut body, 8u64)
+    let dict_start = body.len()
+    dbus_push_pad(mut body, 8u64)
+    dbus_push_string(mut body, "choices")
+    dbus_push_signature(mut body, "a(ss)")
+    dbus_push_pad(mut body, 4u64)
+    body.push_u32_le(0u32)
+    dbus_push_pad(mut body, 8u64)
+    dbus_push_string(mut body, "uris")
+    dbus_push_signature(mut body, "as")
+    st_push_string_array(mut body, uris)
+    body.put_u32_le(dict_len_pos, (body.len() - dict_start).to_u32())
+    body.into_vec()
+}
+
+test "picker path parsers keep embedded newlines and separators" {
+    let raw = "/tmp/a.AppImage${FILE_PICK_SEPARATOR}/tmp/line1\nline2.AppImage${FILE_PICK_SEPARATOR}/tmp/p|pipe.AppImage\n"
+    let paths = parse_picker_paths_separated(raw, FILE_PICK_SEPARATOR)
+    assert paths.len() == 3u64
+    assert paths[0u64] == "/tmp/a.AppImage"
+    assert paths[1u64] == "/tmp/line1\nline2.AppImage"
+    assert paths[2u64] == "/tmp/p|pipe.AppImage"
+    assert parse_picker_paths_separated("", FILE_PICK_SEPARATOR).is_empty()
+    assert parse_picker_paths_separated("\n", FILE_PICK_SEPARATOR).is_empty()
+
+    let lines = parse_picker_paths_lines("/tmp/a.AppImage\n/tmp/b c.AppImage\n")
+    assert lines.len() == 2u64
+    assert lines[0u64] == "/tmp/a.AppImage"
+    assert lines[1u64] == "/tmp/b c.AppImage"
+    assert parse_picker_paths_lines("").is_empty()
+}
+
+test "file picker tries zenity with filters then kdialog and reports cancel and errors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-file-picker")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let missing = std.path.join(root, "no-picker")
+        let log_path = std.path.join(root, "zenity.log")
+        let zenity = std.path.join(root, "stub-zenity")
+        let picked_a = std.path.join(root, "First App.AppImage")
+        let picked_b = "${root}/line1\nline2.AppImage"
+        let picked_output = "${picked_a}${FILE_PICK_SEPARATOR}${picked_b}"
+        let template = r#"#!/bin/sh
+echo 'picker' >> '__LOG__'
+for a in "$@"; do
+  echo "arg=$a" >> '__LOG__'
+done
+printf '%s' '__PATHS__'
+printf '\n'
+"#
+        st_write_exec(zenity, template.replace("__LOG__", log_path).replace("__PATHS__", picked_output))?
+        let result = pick_files_with(FilePickerTools { portal: false, zenity: zenity.clone(), kdialog: missing.clone() })
+        match result {
+            .Picked { paths } => {
+                assert paths.len() == 2u64
+                assert paths[0u64] == picked_a
+                assert paths[1u64] == picked_b
+            }
+            _ => assert false
+        }
+        let lines = std.sys.Fs.read_text(log_path)?.lines()
+        assert lines[0u64] == "picker"
+        assert st_lines_contain(lines, "arg=--file-selection")
+        assert st_lines_contain(lines, "arg=--multiple")
+        assert st_lines_contain(lines, "arg=--separator=${FILE_PICK_SEPARATOR}")
+        assert st_lines_contain(lines, "arg=--title=Open AppImage")
+        assert st_lines_contain(lines, "arg=--file-filter=AppImage files | *.AppImage *.appimage")
+        assert st_lines_contain(lines, "arg=--file-filter=All files | *")
+
+        let cancel = std.path.join(root, "stub-cancel")
+        st_write_exec(cancel, "#!/bin/sh\nexit 1\n")?
+        assert pick_files_with(FilePickerTools { portal: false, zenity: cancel.clone(), kdialog: missing.clone() }) is .Cancelled
+
+        let empty = std.path.join(root, "stub-empty")
+        st_write_exec(empty, "#!/bin/sh\nexit 0\n")?
+        assert pick_files_with(FilePickerTools { portal: false, zenity: empty, kdialog: missing.clone() }) is .Cancelled
+
+        let broken = std.path.join(root, "stub-broken")
+        st_write_exec(broken, "#!/bin/sh\necho 'cannot open display' >&2\nexit 1\n")?
+        match pick_files_with(FilePickerTools { portal: false, zenity: broken, kdialog: missing.clone() }) {
+            .Failed { message } => assert message.contains("cannot open display")
+            _ => assert false
+        }
+
+        let kdialog_log = std.path.join(root, "kdialog.log")
+        let kdialog = std.path.join(root, "stub-kdialog")
+        let kdialog_template = r#"#!/bin/sh
+echo 'picker' >> '__LOG__'
+for a in "$@"; do
+  echo "arg=$a" >> '__LOG__'
+done
+printf '%s\n' '__PATH_A__' '__PATH_B__'
+"#
+        let kdialog_paths: Vec<str> = [picked_a.clone(), std.path.join(root, "Second.AppImage")]
+        st_write_exec(kdialog, kdialog_template.replace("__LOG__", kdialog_log).replace("__PATH_A__", kdialog_paths[0u64]).replace("__PATH_B__", kdialog_paths[1u64]))?
+        let fallback = pick_files_with(FilePickerTools { portal: false, zenity: missing.clone(), kdialog: kdialog.clone() })
+        match fallback {
+            .Picked { paths } => {
+                assert paths.len() == 2u64
+                assert paths[0u64] == kdialog_paths[0u64]
+                assert paths[1u64] == kdialog_paths[1u64]
+            }
+            _ => assert false
+        }
+        let kdialog_lines = std.sys.Fs.read_text(kdialog_log)?.lines()
+        assert st_lines_contain(kdialog_lines, "arg=--getopenfilename")
+        assert st_lines_contain(kdialog_lines, "arg=.")
+        assert st_lines_contain(kdialog_lines, "arg=AppImage files (*.AppImage *.appimage);;All files (*)")
+        assert st_lines_contain(kdialog_lines, "arg=--multiple")
+        assert st_lines_contain(kdialog_lines, "arg=--separate-output")
+        assert st_lines_contain(kdialog_lines, "arg=Open AppImage")
+
+        let none = pick_files_with(FilePickerTools { portal: false, zenity: missing.clone(), kdialog: missing.clone() })
+        match none {
+            .Failed { message } => {
+                assert message.contains("No file picker is available")
+                assert message.contains("Install zenity or kdialog")
+            }
+            _ => assert false
+        }
+
+        let env = std.sys.EnvMap.from([("HOME", root.clone())]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let portal_fallback = pick_files_with(FilePickerTools { portal: true, zenity: zenity.clone(), kdialog: missing.clone() })
+            match portal_fallback {
+                .Picked { paths } => assert paths.len() == 2u64
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "portal picker encodes filters and decodes result URIs" {
+    let body = portal_open_file_body("gearpulse1p2")
+    let (parent, next) = dbus_read_string(body.view_of(), 0u64) ?? fail DbusError { message: "missing parent" }
+    assert parent.is_empty()
+    let (title, _) = dbus_read_string(body.view_of(), next) ?? fail DbusError { message: "missing title" }
+    assert title == "Open AppImage"
+    let raw = body.view_of()
+    assert st_bytes_contain(raw, "handle_token")
+    assert st_bytes_contain(raw, "gearpulse1p2")
+    assert st_bytes_contain(raw, "multiple")
+    assert st_bytes_contain(raw, "filters")
+    assert st_bytes_contain(raw, "a(sa(us))")
+    assert st_bytes_contain(raw, "AppImage files")
+    assert st_bytes_contain(raw, "*.AppImage")
+    assert st_bytes_contain(raw, "*.appimage")
+    assert st_bytes_contain(raw, "All files")
+
+    let uris: Vec<str> = ["file:///tmp/My%20App.AppImage", "file://localhost/tmp/line%0Abreak.AppImage"]
+    match portal_pick_result(st_portal_body(0u32, uris)) {
+        .Picked { paths } => {
+            assert paths.len() == 2u64
+            assert paths[0u64] == "/tmp/My App.AppImage"
+            assert paths[1u64] == "/tmp/line\nbreak.AppImage"
+        }
+        _ => assert false
+    }
+
+    let empty: Vec<str> = []
+    assert portal_pick_result(st_portal_body(1u32, empty)) is .Cancelled
+    match portal_pick_result(st_portal_body(2u32, empty)) {
+        .Failed { message } => assert message.contains("portal response 2")
+        _ => assert false
+    }
+    let bad_uri: Vec<str> = ["https://example.com/app"]
+    match portal_pick_result(st_portal_body(0u32, bad_uri)) {
+        .Failed { message } => assert message.contains("Unsupported file picker result")
+        _ => assert false
+    }
+    let malformed: Vec<u8> = [1u8, 2u8, 3u8]
+    match portal_pick_result(malformed.view_of()) {
+        .Failed { message } => assert message.contains("Malformed file picker response")
+        _ => assert false
+    }
+    let ok_uri: Vec<str> = ["file:///tmp/Demo.AppImage"]
+    match portal_pick_result(st_portal_body(0u32, ok_uri)) {
+        .Picked { paths } => {
+            assert paths.len() == 1u64
+            assert paths[0u64] == "/tmp/Demo.AppImage"
+        }
+        _ => assert false
+    }
 }

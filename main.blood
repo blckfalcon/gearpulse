@@ -1,6 +1,6 @@
 namespace gearpulse
 
-const USAGE: str = "Usage: gearpulse [OPTION...]\n\nManage AppImages with a native desktop UI.\n\nOptions:\n  -h, --help       Show this help screen\n  -v, --version    Show the application version\n\nCLI integration commands will be added in follow-up tickets (see PLAN.md).\n"
+const USAGE: str = "Usage: gearpulse [OPTION...] [FILE...]\n\nManage AppImages with a native desktop UI.\n\nOptions:\n  -h, --help       Show this help screen\n  -v, --version    Show the application version\n\nPass one or more AppImage files to open them directly.\n"
 
 pub fn early_response(args: Vec<str>) -> Option<str> {
     for arg in args {
