@@ -608,11 +608,10 @@ priv fn set_app_config_ok(path: str, app_path: str, config: AppConfig) -> bool n
 }
 
 priv fn refresh_desktop_database(tools: InstallTools, applications_dir: str) needs { std.sys.Process } {
-    let cmd = std.sys.command(tools.update_desktop_database)
-    std.sys.arg(mut cmd, applications_dir)
-    std.sys.arg(mut cmd, "-q")
-    let _out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => return
-        std.sys.Nonzero { .. } => return
+    let _ok = try {
+        update_desktop_database_with(tools.update_desktop_database, applications_dir)?
+        true
+    } catch {
+        SystemError { .. } => false
     }
 }

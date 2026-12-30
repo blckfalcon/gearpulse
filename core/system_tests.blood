@@ -294,6 +294,213 @@ test "validate_folder accepts writable directories and rejects bad paths" {
     }
 }
 
+test "notifications prefer notify-send and fall back to D-Bus errors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-notify")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let log_path = std.path.join(root, "notify.log")
+        let stub = std.path.join(root, "stub-notify-send")
+        let template = r#"#!/bin/sh
+echo 'send' >> '__LOG__'
+for a in "$@"; do
+  echo "arg=$a" >> '__LOG__'
+done
+exit 0
+"#
+        st_write_exec(stub, template.replace("__LOG__", log_path))?
+        send_notification_with(stub, "Unsupported file type", "Cannot open /tmp/My App.AppImage")?
+        let lines = std.sys.Fs.read_text(log_path)?.lines()
+        assert lines.len() == 4u64
+        assert lines[0] == "send"
+        assert lines[1] == "arg=--app-name=${NOTIFICATION_APP_NAME}"
+        assert lines[2] == "arg=Unsupported file type"
+        assert lines[3] == "arg=Cannot open /tmp/My App.AppImage"
+
+        let empty_title = try {
+            send_notification_with(stub, "   ", "body")?
+            false
+        } catch {
+            SystemError { message } => message.contains("title")
+        }
+        assert empty_title
+        assert std.sys.Fs.read_text(log_path)?.lines().len() == 4u64
+
+        let env = std.sys.EnvMap.from([("HOME", root.clone())]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let fail_log = std.path.join(root, "notify-fail.log")
+            let failing = std.path.join(root, "stub-notify-fail")
+            let fail_template = r#"#!/bin/sh
+echo 'attempt' >> '__LOG__'
+echo 'daemon unavailable' >&2
+exit 1
+"#
+            st_write_exec(failing, fail_template.replace("__LOG__", fail_log))?
+            let failed = try {
+                send_notification_with(failing, "Title", "Body")?
+                false
+            } catch {
+                SystemError { message } => message.contains("daemon unavailable") && message.contains("DBUS_SESSION_BUS_ADDRESS")
+            }
+            assert failed
+            assert std.sys.Fs.read_text(fail_log)?.lines().len() == 1u64
+
+            let missing = try {
+                send_notification_with(std.path.join(root, "no-notify-send"), "Title", "Body")?
+                false
+            } catch {
+                SystemError { message } => message.contains("Cannot launch") && message.contains("DBUS_SESSION_BUS_ADDRESS")
+            }
+            assert missing
+        }
+    }
+}
+
+test "notification D-Bus body encodes app name, title, body and defaults" {
+    let payload = notification_dbus_body("Title", "Body text")
+    let raw = payload.view_of()
+    let (app_name, p1) = dbus_read_string(raw, 0u64) ?? fail DbusError { message: "missing app name" }
+    assert app_name == NOTIFICATION_APP_NAME
+    let (replaces, p2) = dbus_read_u32(raw, p1) ?? fail DbusError { message: "missing replaces_id" }
+    assert replaces == 0u32
+    let (icon, p3) = dbus_read_string(raw, p2) ?? fail DbusError { message: "missing icon" }
+    assert icon == ""
+    let (summary, p4) = dbus_read_string(raw, p3) ?? fail DbusError { message: "missing summary" }
+    assert summary == "Title"
+    let (body_text, p5) = dbus_read_string(raw, p4) ?? fail DbusError { message: "missing body" }
+    assert body_text == "Body text"
+    let (actions_len, p6) = dbus_read_u32(raw, p5) ?? fail DbusError { message: "missing actions" }
+    assert actions_len == 0u32
+    let hints_at = dbus_align(p6, 4u64)
+    assert std.bytes.load_u32_le(raw, hints_at) == 0u32
+    let expire_at = dbus_align(hints_at + 4u64, 8u64)
+    assert std.bytes.load_u32_le(raw, expire_at) == 0xffffffffu32
+    assert expire_at + 4u64 == raw.len()
+    assert NOTIFICATION_DBUS_SIGNATURE == "susssasa{sv}i"
+}
+
+test "update_desktop_database_with passes argv and maps failures" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-desktop-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let apps_dir = std.path.join(root, "My Apps")
+        std.sys.Fs.make_dir_all(apps_dir)?
+        let log_path = std.path.join(root, "db.log")
+        let stub = std.path.join(root, "stub-update-desktop-database")
+        let template = r#"#!/bin/sh
+echo 'db' >> '__LOG__'
+for a in "$@"; do
+  echo "arg=$a" >> '__LOG__'
+done
+exit 0
+"#
+        st_write_exec(stub, template.replace("__LOG__", log_path))?
+        update_desktop_database_with(stub, apps_dir)?
+        let lines = std.sys.Fs.read_text(log_path)?.lines()
+        assert lines.len() == 3u64
+        assert lines[0] == "db"
+        assert lines[1] == "arg=${apps_dir}"
+        assert lines[2] == "arg=-q"
+
+        let fail_stub = std.path.join(root, "failing-db")
+        st_write_exec(fail_stub, "#!/bin/sh\necho 'cannot update' >&2\nexit 1\n")?
+        let failed = try {
+            update_desktop_database_with(fail_stub, apps_dir)?
+            false
+        } catch {
+            SystemError { message } => message.contains("cannot update")
+        }
+        assert failed
+
+        let silent_fail = std.path.join(root, "silent-db")
+        st_write_exec(silent_fail, "#!/bin/sh\nexit 1\n")?
+        let silent_failed = try {
+            update_desktop_database_with(silent_fail, apps_dir)?
+            false
+        } catch {
+            SystemError { message } => message.contains("failed")
+        }
+        assert silent_failed
+
+        let missing = try {
+            update_desktop_database_with(std.path.join(root, "no-db"), apps_dir)?
+            false
+        } catch {
+            SystemError { message } => message.contains("Cannot launch")
+        }
+        assert missing
+
+        let empty_tool = try {
+            update_desktop_database_with("", apps_dir)?
+            false
+        } catch {
+            SystemError { message } => message.contains("No desktop database tool")
+        }
+        assert empty_tool
+    }
+}
+
+test "trash_path passes argv, falls back to delete and skips missing paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-trash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let apps_dir = std.path.join(root, "My Apps")
+        std.sys.Fs.make_dir_all(apps_dir)?
+        let trash_dir = std.path.join(root, "trash")
+        let log_path = std.path.join(root, "gio.log")
+        let gio = std.path.join(root, "stub-gio")
+        let template = r#"#!/bin/sh
+echo 'gio' >> '__LOG__'
+for a in "$@"; do
+  echo "arg=$a" >> '__LOG__'
+done
+if [ "$1" = "trash" ] && [ "$2" = "--" ] && [ -n "$3" ]; then
+  mkdir -p '__TRASH__'
+  mv "$3" '__TRASH__'/"$(basename "$3")"
+fi
+exit 0
+"#
+        st_write_exec(gio, template.replace("__LOG__", log_path).replace("__TRASH__", trash_dir))?
+        let app_path = std.path.join(apps_dir, "Demo App.AppImage")
+        std.sys.write_text(app_path, "appimage")?
+        trash_path(app_path, gio)?
+        assert !std.sys.Fs.exists(app_path)?
+        assert std.sys.Fs.exists(std.path.join(trash_dir, "Demo App.AppImage"))?
+        let lines = std.sys.Fs.read_text(log_path)?.lines()
+        assert lines.len() == 4u64
+        assert lines[0] == "gio"
+        assert lines[1] == "arg=trash"
+        assert lines[2] == "arg=--"
+        assert lines[3] == "arg=${app_path}"
+
+        let fail_log = std.path.join(root, "gio-fail.log")
+        let failing = std.path.join(root, "stub-gio-fail")
+        let fail_template = r#"#!/bin/sh
+echo 'gio-fail' >> '__LOG__'
+exit 1
+"#
+        st_write_exec(failing, fail_template.replace("__LOG__", fail_log))?
+        let fail_path = std.path.join(apps_dir, "Fail.AppImage")
+        std.sys.write_text(fail_path, "appimage")?
+        trash_path(fail_path, failing)?
+        assert !std.sys.Fs.exists(fail_path)?
+        assert std.sys.Fs.read_text(fail_log)?.lines().len() == 1u64
+
+        let missing_tool_path = std.path.join(apps_dir, "Missing Tool.AppImage")
+        std.sys.write_text(missing_tool_path, "appimage")?
+        trash_path(missing_tool_path, std.path.join(root, "no-gio"))?
+        assert !std.sys.Fs.exists(missing_tool_path)?
+
+        let missing_log = std.path.join(root, "missing-gio.log")
+        let logged_gio = std.path.join(root, "stub-gio-log")
+        st_write_exec(logged_gio, template.replace("__LOG__", missing_log).replace("__TRASH__", trash_dir))?
+        trash_path(std.path.join(apps_dir, "Already Gone.AppImage"), logged_gio)?
+        assert !std.sys.Fs.exists(missing_log)?
+    }
+}
+
 test "help and version responses need no filesystem side effects" {
     let help_args: Vec<str> = ["gearpulse", "--help"]
     let help = gearpulse.early_response(help_args)

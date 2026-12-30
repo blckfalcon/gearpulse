@@ -59,6 +59,11 @@ pub struct OpenError {
     pub message: str
 }
 
+@derive(Eq, Show)
+pub struct SystemError {
+    pub message: str
+}
+
 pub fn open_path(path: str) -> () needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
     open_path_with(path, "xdg-open")?
 }
@@ -97,6 +102,133 @@ pub fn open_url_with(raw_url: str, opener: str) -> () needs { std.sys.Process } 
     let _out = std.sys.Process.run(cmd) catch {
         std.sys.IoError { .. } => fail OpenError { failure: .Io, message: "Cannot launch ${opener}" }
         std.sys.Nonzero { .. } => fail OpenError { failure: .Failed, message: "Cannot open URL: ${url}" }
+    }
+}
+
+pub const NOTIFICATION_APP_NAME: str = "Gear Pulse"
+pub const NOTIFICATION_DBUS_SIGNATURE: str = "susssasa{sv}i"
+
+@derive(Eq, Show)
+priv enum NotificationLaunch {
+    Sent
+    Failed { message: str }
+}
+
+priv fn launch_notify_send(tool: str, title: str, body: str) -> NotificationLaunch needs { std.sys.Process } {
+    if tool.is_empty() {
+        return .Failed { message: "No notification tool configured" }
+    }
+    let cmd = std.sys.command(tool)
+    std.sys.arg(mut cmd, "--app-name=${NOTIFICATION_APP_NAME}")
+    std.sys.arg(mut cmd, title)
+    std.sys.arg(mut cmd, body)
+    std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => return .Failed { message: "Cannot launch ${tool}: ${std.sys.IoKind.message(kind)}" }
+        std.sys.Nonzero { output } => {
+            let detail = output.stderr.trim()
+            if detail.is_empty() {
+                return .Failed { message: "${tool} failed" }
+            }
+            return .Failed { message: "${tool} failed: ${detail}" }
+        }
+    }
+    .Sent
+}
+
+pub fn notification_dbus_body(title: str, body: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96u64 + title.len() + body.len())
+    dbus_push_string(mut out, NOTIFICATION_APP_NAME)
+    dbus_push_u32(mut out, 0u32)
+    dbus_push_string(mut out, "")
+    dbus_push_string(mut out, title)
+    dbus_push_string(mut out, body)
+    dbus_push_u32(mut out, 0u32)
+    dbus_push_pad(mut out, 4u64)
+    out.push_u32_le(0u32)
+    dbus_push_pad(mut out, 8u64)
+    out.push_u32_le(0xffffffffu32)
+    out.into_vec()
+}
+
+priv fn send_dbus_notification_fd(fd: std.os.Fd, title: str, body: str) -> () needs { std.sys.Net } fails { SystemError } {
+    let buffer = std.bytes.Bytes.with_capacity(512u64)
+    let hello_call = DbusCall {
+        destination: "org.freedesktop.DBus"
+        path: "/org/freedesktop/DBus"
+        interface: "org.freedesktop.DBus"
+        member: "Hello"
+    }
+    let _hello = dbus_call(fd, mut buffer, 1u32, hello_call, "", []) catch {
+        DbusError { message, .. } => fail SystemError { message }
+    }
+    let notify_call = DbusCall {
+        destination: "org.freedesktop.Notifications"
+        path: "/org/freedesktop/Notifications"
+        interface: "org.freedesktop.Notifications"
+        member: "Notify"
+    }
+    let payload = notification_dbus_body(title, body)
+    let _reply = dbus_call(fd, mut buffer, 2u32, notify_call, NOTIFICATION_DBUS_SIGNATURE, payload.view_of()) catch {
+        DbusError { message, .. } => fail SystemError { message }
+    }
+}
+
+priv fn send_dbus_notification(title: str, body: str) -> () needs { std.sys.Env, std.sys.Unix, std.sys.Net } fails { SystemError } {
+    let fd = dbus_connect() catch {
+        DbusError { message, .. } => fail SystemError { message }
+    }
+    let failure: Option<SystemError> = try {
+        send_dbus_notification_fd(fd, title, body)?
+        .None
+    } catch {
+        SystemError { message } => .Some(SystemError { message })
+    }
+    std.sys.Net.close_quiet(move fd)
+    match failure {
+        .Some(err) => fail err,
+        .None => ()
+    }
+}
+
+pub fn send_notification(title: str, body: str) -> () needs { std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } fails { SystemError } {
+    send_notification_with("notify-send", title, body)?
+}
+
+pub fn send_notification_with(tool: str, title: str, body: str) -> () needs { std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } fails { SystemError } {
+    if title.trim().is_empty() {
+        fail SystemError { message: "Notification title cannot be empty" }
+    }
+    let launched = launch_notify_send(tool, title, body)
+    match launched {
+        .Sent => return,
+        .Failed { message } => {
+            send_dbus_notification(title, body) catch {
+                SystemError { message: dbus_message } => fail SystemError { message: "Cannot send notification (${message}): ${dbus_message}" }
+            }
+        }
+    }
+}
+
+pub fn update_desktop_database(applications_dir: str) -> () needs { std.sys.Process } fails { SystemError } {
+    update_desktop_database_with("update-desktop-database", applications_dir)?
+}
+
+pub fn update_desktop_database_with(tool: str, applications_dir: str) -> () needs { std.sys.Process } fails { SystemError } {
+    if tool.is_empty() {
+        fail SystemError { message: "No desktop database tool configured" }
+    }
+    let cmd = std.sys.command(tool)
+    std.sys.arg(mut cmd, applications_dir)
+    std.sys.arg(mut cmd, "-q")
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => fail SystemError { message: "Cannot launch ${tool}: ${std.sys.IoKind.message(kind)}" }
+        std.sys.Nonzero { output } => {
+            let detail = output.stderr.trim()
+            if detail.is_empty() {
+                fail SystemError { message: "${tool} failed for ${applications_dir}" }
+            }
+            fail SystemError { message: "${tool} failed: ${detail}" }
+        }
     }
 }
 
