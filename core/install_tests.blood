@@ -99,6 +99,18 @@ priv fn it_prepared(root: str, tag: str, source: str, name: str, version: str, t
     }
 }
 
+priv fn it_install(move entry: AppEntry, settings: Settings, move options: InstallOptions, paths: InstallPaths, tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { InstallError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    install_app_with_cancel(move entry, settings, move options, paths, tools, flag)?
+}
+
+priv fn it_hash(path: str, kind: HashKind) -> str needs { std.sys.Fs } fails { std.sys.IoError, CancelError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    hash_file_cancellable(path, kind, flag)?
+}
+
 priv fn it_has_temp_file(dir: str) -> bool needs { std.sys.Fs } {
     let listing = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return false }
     for item in listing {
@@ -140,7 +152,7 @@ test "fresh install copies AppImage, icon, desktop entry and config" {
         it_write_appimage(source, 1u8)?
         let entry = it_prepared(root, "fresh", source, "My App 2.0!", "1.2.3", false, "/opt/demo --flag %F %u", "svg")
         let settings = it_settings(paths)
-        let result = install_app_with(move entry, settings, InstallOptions { update_logic: .Keep, updating_from: .None }, paths, tools)?
+        let result = it_install(move entry, settings, InstallOptions { update_logic: .Keep, updating_from: .None }, paths, tools)?
 
         let dest_app = std.path.join(paths.appimages_dir, "my_app_2.0.AppImage")
         let dest_desktop = std.path.join(paths.applications_dir, "my_app_2.0.desktop")
@@ -222,7 +234,7 @@ test "terminal naming omits extension when exec_as_name_for_terminal_apps is ena
         let settings = it_settings(paths)
         settings.move_appimage_on_integration = true
         settings.exec_as_name_for_terminal_apps = true
-        let result1 = install_app_with(move entry1, settings, InstallOptions {}, paths, tools)?
+        let result1 = it_install(move entry1, settings, InstallOptions {}, paths, tools)?
         assert result1.file_path == std.path.join(paths.appimages_dir, "my_cli")
         assert result1.desktop_file_path == .Some(std.path.join(paths.applications_dir, "my_cli.desktop"))
         assert result1.icon_path == .Some(std.path.join(std.path.join(paths.appimages_dir, ".icons"), "my_cli.png"))
@@ -234,7 +246,7 @@ test "terminal naming omits extension when exec_as_name_for_terminal_apps is ena
         it_write_appimage(source2, 3u8)?
         let entry2 = it_prepared(root, "term2", source2, "Other CLI!", "0.6", true, "/opt/other", "svg")
         settings.exec_as_name_for_terminal_apps = false
-        let result2 = install_app_with(move entry2, settings, InstallOptions {}, paths, tools)?
+        let result2 = it_install(move entry2, settings, InstallOptions {}, paths, tools)?
         assert result2.file_path == std.path.join(paths.appimages_dir, "other_cli.AppImage")
         assert result2.terminal
         assert !std.sys.Fs.exists(source2)?
@@ -253,14 +265,14 @@ test "keep duplicate creates separate artifacts and suffixed display name" {
         let source1 = std.path.join(root, "Demo-1.AppImage")
         it_write_appimage(source1, 1u8)?
         let entry1 = it_prepared(root, "keep1", source1, "Demo", "1.2.3", false, "/opt/demo --one %F", "svg")
-        let first = install_app_with(move entry1, settings, InstallOptions {}, paths, tools)?
+        let first = it_install(move entry1, settings, InstallOptions {}, paths, tools)?
         assert first.name == "Demo"
         assert first.file_path == std.path.join(paths.appimages_dir, "demo.AppImage")
 
         let source2 = std.path.join(root, "Demo-2.AppImage")
         it_write_appimage(source2, 2u8)?
         let entry2 = it_prepared(root, "keep2", source2, "Demo", "2.0.0", false, "/opt/demo --two %U", "png")
-        let second = install_app_with(move entry2, settings, InstallOptions { update_logic: .Keep, updating_from: .None }, paths, tools)?
+        let second = it_install(move entry2, settings, InstallOptions { update_logic: .Keep, updating_from: .None }, paths, tools)?
         let second_app = std.path.join(paths.appimages_dir, "demo_2_0_0.AppImage")
         let second_desktop = std.path.join(paths.applications_dir, "demo_2_0_0.desktop")
         let second_icon = std.path.join(std.path.join(paths.appimages_dir, ".icons"), "demo_2_0_0.png")
@@ -283,13 +295,13 @@ test "keep duplicate creates separate artifacts and suffixed display name" {
         let source3 = std.path.join(root, "HashApp-1.AppImage")
         it_write_appimage(source3, 4u8)?
         let hash_entry1 = it_prepared(root, "hash1", source3, "HashApp", "", false, "/opt/hash", "svg")
-        let hash_first = install_app_with(move hash_entry1, settings, InstallOptions {}, paths, tools)?
+        let hash_first = it_install(move hash_entry1, settings, InstallOptions {}, paths, tools)?
         assert hash_first.name == "HashApp"
         let source4 = std.path.join(root, "HashApp-2.AppImage")
         it_write_appimage(source4, 5u8)?
         let hash_entry2 = it_prepared(root, "hash2", source4, "HashApp", "", false, "/opt/hash", "svg")
-        let hash_second = install_app_with(move hash_entry2, settings, InstallOptions { update_logic: .Keep, updating_from: .None }, paths, tools)?
-        let expected_md5 = hash_file(source4, .Md5)?
+        let hash_second = it_install(move hash_entry2, settings, InstallOptions { update_logic: .Keep, updating_from: .None }, paths, tools)?
+        let expected_md5 = it_hash(source4, .Md5)?
         assert hash_second.name == "HashApp (${expected_md5[0..6]})"
         assert hash_second.file_path == std.path.join(paths.appimages_dir, "hashapp_0.AppImage")
     }
@@ -307,7 +319,7 @@ test "replace reuses paths, honors customized args/env and updates new defaults"
         let source1 = std.path.join(root, "Demo-1.AppImage")
         it_write_appimage(source1, 1u8)?
         let entry1 = it_prepared(root, "rep1", source1, "Demo", "1.0.0", false, "env FOO=bar /opt/demo --old %F", "svg")
-        let installed1 = install_app_with(move entry1, settings, InstallOptions {}, paths, tools)?
+        let installed1 = it_install(move entry1, settings, InstallOptions {}, paths, tools)?
         let dest_app = std.path.join(paths.appimages_dir, "demo.AppImage")
         let dest_desktop = std.path.join(paths.applications_dir, "demo.desktop")
         assert installed1.file_path == dest_app
@@ -326,7 +338,7 @@ test "replace reuses paths, honors customized args/env and updates new defaults"
         let entry2 = it_prepared(root, "rep2", source2, "Demo", "2.0.0", false, "env NEW=1 /opt/demo --new %U", "svg")
         let old1_list = list_installed(paths.applications_dir, paths.appimages_dir, true)
         let .Some(old1) = old1_list.get_cloned(0) else { assert false; return }
-        let installed2 = install_app_with(move entry2, settings, InstallOptions { update_logic: .Replace, updating_from: .Some(old1) }, paths, tools)?
+        let installed2 = it_install(move entry2, settings, InstallOptions { update_logic: .Replace, updating_from: .Some(old1) }, paths, tools)?
         assert installed2.file_path == dest_app
         assert installed2.desktop_file_path == .Some(dest_desktop.clone())
         assert installed2.name == "Demo"
@@ -363,7 +375,7 @@ test "replace reuses paths, honors customized args/env and updates new defaults"
         let source3 = std.path.join(root, "Demo-3.AppImage")
         it_write_appimage(source3, 3u8)?
         let entry3 = it_prepared(root, "rep3", source3, "Demo", "3.0.0", false, "/opt/demo --newer %F", "png")
-        let installed3 = install_app_with(move entry3, settings, InstallOptions { update_logic: .Replace, updating_from: .Some(old2) }, paths, tools)?
+        let installed3 = it_install(move entry3, settings, InstallOptions { update_logic: .Replace, updating_from: .Some(old2) }, paths, tools)?
         let new_icon = std.path.join(std.path.join(paths.appimages_dir, ".icons"), "demo.png")
         assert installed3.file_path == dest_app
         assert installed3.name == "Demo"
@@ -407,7 +419,7 @@ test "install rollback removes fresh artifacts when config save fails" {
         let settings = it_settings(paths)
         settings.move_appimage_on_integration = true
         let failed = try {
-            let _ = install_app_with(move entry, settings, InstallOptions {}, paths, tools)?
+            let _ = it_install(move entry, settings, InstallOptions {}, paths, tools)?
             false
         } catch {
             InstallError { failure, .. } => failure == .Io
@@ -440,7 +452,7 @@ test "install rollback restores old version when replace config save fails" {
         let source1 = std.path.join(root, "Demo-1.AppImage")
         it_write_appimage(source1, 1u8)?
         let entry1 = it_prepared(root, "rback1", source1, "Demo", "1.0.0", false, "/opt/demo --old", "svg")
-        let _first = install_app_with(move entry1, settings, InstallOptions {}, paths, tools)?
+        let _first = it_install(move entry1, settings, InstallOptions {}, paths, tools)?
         let dest_app = std.path.join(paths.appimages_dir, "demo.AppImage")
         let dest_desktop = std.path.join(paths.applications_dir, "demo.desktop")
         let old_icon = std.path.join(std.path.join(paths.appimages_dir, ".icons"), "demo.svg")
@@ -461,7 +473,7 @@ test "install rollback restores old version when replace config save fails" {
         let old_list = list_installed(paths.applications_dir, paths.appimages_dir, true)
         let .Some(old) = old_list.get_cloned(0) else { assert false; return }
         let failed = try {
-            let _ = install_app_with(move entry2, settings, InstallOptions { update_logic: .Replace, updating_from: .Some(old) }, broken_paths, tools)?
+            let _ = it_install(move entry2, settings, InstallOptions { update_logic: .Replace, updating_from: .Some(old) }, broken_paths, tools)?
             false
         } catch {
             InstallError { failure, .. } => failure == .Io
@@ -504,7 +516,7 @@ test "desktop database refresh is best effort and unsupported sources leave disk
         let source = std.path.join(root, "Demo.AppImage")
         it_write_appimage(source, 4u8)?
         let entry = it_prepared(root, "db", source, "Demo", "1.0", false, "/opt/demo", "svg")
-        let result = install_app_with(move entry, settings, InstallOptions {}, paths, tools)?
+        let result = it_install(move entry, settings, InstallOptions {}, paths, tools)?
         assert result.status == .Installed
         assert std.sys.Fs.read_text(log_path)?.contains("update-desktop-database")
 
@@ -517,7 +529,7 @@ test "desktop database refresh is best effort and unsupported sources leave disk
             appimage_type: 0u8
         }
         let rejected = try {
-            let _ = install_app_with(move bad_entry, settings, InstallOptions {}, paths, tools)?
+            let _ = it_install(move bad_entry, settings, InstallOptions {}, paths, tools)?
             false
         } catch {
             InstallError { failure, .. } => failure == .UnsupportedFile
@@ -551,7 +563,7 @@ test "install without extracted desktop metadata writes a minimal desktop entry"
             trusted: true
             appimage_type: 2u8
         }
-        let result = install_app_with(move entry, settings, InstallOptions {}, paths, tools)?
+        let result = it_install(move entry, settings, InstallOptions {}, paths, tools)?
         assert result.name == "Fallback App"
         assert result.file_path == std.path.join(paths.appimages_dir, "fallback_app.AppImage")
         let desktop = parse_desktop_entry(std.sys.Fs.read_text(result.desktop_file_path ?? "")?)

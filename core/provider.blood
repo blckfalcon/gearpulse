@@ -91,18 +91,8 @@ pub fn apply_extracted_metadata(move entry: AppEntry, move meta: ExtractedMetada
     out
 }
 
-pub fn load_preview_metadata(move entry: AppEntry, settings: Settings) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { ExtractError } {
-    let meta = extract_metadata(entry.file_path, settings.block_unsafe_extractor)?
-    apply_extracted_metadata(move entry, move meta)
-}
-
 pub fn load_preview_metadata_cancel(move entry: AppEntry, settings: Settings, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { ExtractError } {
     let meta = extract_metadata_with_cancel(entry.file_path, default_extraction_root(), settings.block_unsafe_extractor, ExtractTools {}, flag)?
-    apply_extracted_metadata(move entry, move meta)
-}
-
-pub fn load_preview_metadata_with_tools(move entry: AppEntry, extraction_root: str, block_unsafe_extractor: bool, tools: ExtractTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ExtractError } {
-    let meta = extract_metadata_with_tools(entry.file_path, extraction_root, block_unsafe_extractor, tools)?
     apply_extracted_metadata(move entry, move meta)
 }
 

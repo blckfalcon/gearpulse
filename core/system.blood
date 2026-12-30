@@ -64,10 +64,6 @@ pub struct SystemError {
     pub message: str
 }
 
-pub fn open_path(path: str) -> () needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
-    open_path_with(path, "xdg-open")?
-}
-
 pub fn open_path_with(path: str, opener: str) -> () needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
     open_path_with_timeout(path, opener, HELPER_TIMEOUT_NS)?
 }
@@ -91,10 +87,6 @@ pub fn open_path_with_timeout(path: str, opener: str, timeout_ns: u64) -> () nee
         .Some(.Nonzero) => fail OpenError { failure: .Failed, message: "Cannot open path: ${path}" }
         .None => {}
     }
-}
-
-pub fn open_url(url: str) -> () needs { std.sys.Process } fails { OpenError } {
-    open_url_with(url, "xdg-open")?
 }
 
 pub fn open_url_with(raw_url: str, opener: str) -> () needs { std.sys.Process } fails { OpenError } {
@@ -223,10 +215,6 @@ pub fn send_notification_with(tool: str, title: str, body: str) -> () needs { st
     }
 }
 
-pub fn update_desktop_database(applications_dir: str) -> () needs { std.sys.Process } fails { SystemError } {
-    update_desktop_database_with("update-desktop-database", applications_dir)?
-}
-
 pub fn update_desktop_database_with(tool: str, applications_dir: str) -> () needs { std.sys.Process } fails { SystemError } {
     update_desktop_database_with_timeout(tool, applications_dir, HELPER_TIMEOUT_NS)?
 }
@@ -277,48 +265,6 @@ priv enum PickerAttempt {
     Cancelled
     Unavailable
     Failed { message: str }
-}
-
-priv fn run_folder_picker(program: str, zenity: bool) -> PickerAttempt needs { std.sys.Process } {
-    let cmd = std.sys.command(program)
-    if zenity {
-        std.sys.arg(mut cmd, "--file-selection")
-        std.sys.arg(mut cmd, "--directory")
-    } else {
-        std.sys.arg(mut cmd, "--getexistingdirectory")
-    }
-    let out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return .Unavailable }
-            return .Failed { message: "Cannot launch folder picker: ${std.sys.IoKind.message(kind)}" }
-        }
-        std.sys.Nonzero { output } => {
-            let detail = output.stderr.trim()
-            if detail.is_empty() { return .Cancelled }
-            return .Failed { message: "Folder picker failed: ${detail}" }
-        }
-    }
-    let path = out.stdout.trim()
-    if path.is_empty() { return .Cancelled }
-    .Picked { path: path.clone() }
-}
-
-pub fn pick_folder() -> FolderPick needs { std.sys.Process } {
-    pick_folder_with(FolderPickerTools {})
-}
-
-pub fn pick_folder_with(tools: FolderPickerTools) -> FolderPick needs { std.sys.Process } {
-    match run_folder_picker(tools.zenity, true) {
-        .Picked { path } => .Picked { path }
-        .Cancelled => .Cancelled
-        .Failed { message } => .Failed { message }
-        .Unavailable => match run_folder_picker(tools.kdialog, false) {
-            .Picked { path } => .Picked { path }
-            .Cancelled => .Cancelled
-            .Failed { message } => .Failed { message }
-            .Unavailable => .Failed { message: "No folder picker is available. Install zenity or kdialog." }
-        }
-    }
 }
 
 
@@ -435,10 +381,6 @@ priv enum FilePickerAttempt {
 }
 
 pub const FILE_PICK_SEPARATOR: str = "__GEARPULSE_PATH_SEPARATOR_7f3a9c2e__"
-
-pub fn pick_files() -> FilePick needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } {
-    pick_files_with(FilePickerTools {})
-}
 
 pub fn pick_files_with(tools: FilePickerTools) -> FilePick needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } {
     if tools.portal {

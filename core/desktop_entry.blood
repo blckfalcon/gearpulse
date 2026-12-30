@@ -128,10 +128,6 @@ pub fn parse_desktop_file(text: str) -> DesktopFile {
     DesktopFile { groups }
 }
 
-pub fn load_desktop_file(path: str) -> DesktopFile needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    parse_desktop_file(std.sys.Fs.read_text(path)?)
-}
-
 priv fn localized_suffix(key: str, base: str) -> Option<str> {
     if !key.starts_with(base) { return .None }
     if key.len() < base.len() + 3u64 { return .None }
@@ -259,10 +255,6 @@ pub fn tokenize_desktop_exec_checked(command: str) -> Option<Vec<str>> {
     tokenize_exec_impl(command, true)
 }
 
-pub fn DesktopEntry.exec_argv(entry: DesktopEntry) -> Vec<str> {
-    tokenize_desktop_exec(entry.exec)
-}
-
 pub fn is_desktop_field_code(token: str) -> bool {
     if token.len() != 2u64 || token.byte(0u64) != 37u8 { return false }
     let code = token.byte(1u64)
@@ -384,26 +376,6 @@ pub fn add_desktop_integration_env(mut envs: Vec<str>) -> bool {
     }
     envs.push("DESKTOPINTEGRATION=1")
     true
-}
-
-pub fn remove_desktop_integration_env(mut envs: Vec<str>) -> bool {
-    let changed = false
-    let kept: Vec<str> = []
-    let i = 0u64
-    while i < envs.len() {
-        let value = envs.get_cloned(i) ?? ""
-        if value.starts_with("DESKTOPINTEGRATION=") {
-            changed = true
-        } else {
-            kept.push(value)
-        }
-        i += 1u64
-    }
-    envs.clear()
-    for value in kept {
-        envs.push(value.clone())
-    }
-    changed
 }
 
 pub fn keep_version(version: str, md5: str) -> str {

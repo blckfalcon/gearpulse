@@ -166,6 +166,18 @@ priv fn write_all_failing_tools(tools: ExtractTools, log_path: str) -> () needs 
     write_fail_tool(tools.unsquashfs, "unsquashfs", log_path)?
 }
 
+priv fn ex_meta(appimage_path: str, extraction_root: str, block_unsafe_extractor: bool, tools: ExtractTools) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ExtractError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    extract_metadata_with_cancel(appimage_path, extraction_root, block_unsafe_extractor, tools, flag)?
+}
+
+priv fn ex_hash(path: str, kind: HashKind) -> str needs { std.sys.Fs } fails { std.sys.IoError, CancelError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    hash_file_cancellable(path, kind, flag)?
+}
+
 priv fn extract_fixture_with_dwarfs(dir: str, tag: str, fixture: str) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, ExtractError } {
     let tools_dir = std.path.join(dir, "tools-${tag}")
     std.sys.Fs.make_dir_all(tools_dir)?
@@ -179,7 +191,7 @@ priv fn extract_fixture_with_dwarfs(dir: str, tag: str, fixture: str) -> Extract
     write_fail_tool(tools.unsquashfs, "unsquashfs", log)?
     let app = std.path.join(dir, "app-${tag}.AppImage")
     std.sys.write_text(app, "payload ${tag}")?
-    extract_metadata_with_tools(app, root, true, tools)?
+    ex_meta(app, root, true, tools)?
 }
 
 test "metadata extraction uses dwarfsck and dwarfsextract first" {
@@ -202,9 +214,9 @@ test "metadata extraction uses dwarfsck and dwarfsextract first" {
         std.sys.write_text(app, "dwarfs payload")?
         let root = std.path.join(dir.path(), "extract")
 
-        let meta = extract_metadata_with_tools(app, root, true, tools)?
+        let meta = ex_meta(app, root, true, tools)?
         assert meta.backend == .Dwarfs
-        assert meta.md5 == hash_file(app, .Md5)?
+        assert meta.md5 == ex_hash(app, .Md5)?
         assert meta.cache_dir == extraction_cache_dir(root, meta.md5)
         let .Some(entry) = meta.desktop_entry else { assert false; return }
         assert entry.name == "Demo"
@@ -261,7 +273,7 @@ test "metadata extraction falls back to 7zz when dwarfs fails" {
         std.sys.write_text(app, "7zz payload")?
         let root = std.path.join(dir.path(), "extract")
 
-        let meta = extract_metadata_with_tools(app, root, true, tools)?
+        let meta = ex_meta(app, root, true, tools)?
         assert meta.backend == .SevenZip
         let .Some(entry) = meta.desktop_entry else { assert false; return }
         assert entry.name == "Demo"
@@ -308,7 +320,7 @@ test "metadata extraction accepts partial 7zz output when a desktop file exists"
         std.sys.write_text(app, "7zz partial payload")?
         let root = std.path.join(dir.path(), "extract")
 
-        let meta = extract_metadata_with_tools(app, root, true, tools)?
+        let meta = ex_meta(app, root, true, tools)?
         assert meta.backend == .SevenZip
         assert meta.desktop_file_path.is_some()
         assert meta.icon_path.is_some()
@@ -336,7 +348,7 @@ test "dwarfsextract failure continues the chain to 7zz" {
         std.sys.write_text(app, "dwarfsextract failure payload")?
         let root = std.path.join(dir.path(), "extract")
 
-        let meta = extract_metadata_with_tools(app, root, true, tools)?
+        let meta = ex_meta(app, root, true, tools)?
         assert meta.backend == .SevenZip
         assert meta.desktop_entry.is_some()
         let log_text = std.sys.Fs.read_text(log)?
@@ -370,7 +382,7 @@ test "metadata extraction falls back to get_appimage_offset and unsquashfs" {
         std.sys.write_text(app, "unsquashfs payload")?
         let root = std.path.join(dir.path(), "extract")
 
-        let meta = extract_metadata_with_tools(app, root, true, tools)?
+        let meta = ex_meta(app, root, true, tools)?
         assert meta.backend == .Unsquashfs
         let .Some(entry) = meta.desktop_entry else { assert false; return }
         assert entry.name == "Demo"
@@ -415,7 +427,7 @@ test "safe setting blocks appimage-extract with a clear error and cleans cache" 
         let root = std.path.join(dir.path(), "extract")
 
         let blocked = try {
-            let _ = extract_metadata_with_tools(app, root, true, tools)?
+            let _ = ex_meta(app, root, true, tools)?
             false
         } catch {
             ExtractError { failure, message } => {
@@ -425,7 +437,7 @@ test "safe setting blocks appimage-extract with a clear error and cleans cache" 
             }
         }
         assert blocked
-        let cache_dir = extraction_cache_dir(root, hash_file(app, .Md5)?)
+        let cache_dir = extraction_cache_dir(root, ex_hash(app, .Md5)?)
         assert !std.sys.Fs.exists(cache_dir)?
         let log_text = std.sys.Fs.read_text(log)?
         assert !log_text.contains("appimage-extract")
@@ -449,7 +461,7 @@ test "unsafe appimage-extract runs only when the safety setting allows it" {
         write_appimage_extract_script(app, log, fixture)?
         let root = std.path.join(dir.path(), "extract")
 
-        let meta = extract_metadata_with_tools(app, root, false, tools)?
+        let meta = ex_meta(app, root, false, tools)?
         assert meta.backend == .AppImageExtract
         let .Some(entry) = meta.desktop_entry else { assert false; return }
         assert entry.name == "Demo"
@@ -476,7 +488,7 @@ test "unsafe extractor failure reports a backend error and cleans the cache" {
         let root = std.path.join(dir.path(), "extract")
 
         let failed = try {
-            let _ = extract_metadata_with_tools(app, root, false, tools)?
+            let _ = ex_meta(app, root, false, tools)?
             false
         } catch {
             ExtractError { failure, message } => {
@@ -489,7 +501,7 @@ test "unsafe extractor failure reports a backend error and cleans the cache" {
         let log_text = std.sys.Fs.read_text(log)?
         assert log_text.contains("appimage-extract\n")
         assert log_text.contains("--appimage-extract\n")
-        let cache_dir = extraction_cache_dir(root, hash_file(app, .Md5)?)
+        let cache_dir = extraction_cache_dir(root, ex_hash(app, .Md5)?)
         assert !std.sys.Fs.exists(cache_dir)?
     }
 }
@@ -515,7 +527,7 @@ test "extraction passes hostile filenames literally without shell interpretation
         std.sys.write_text(app, "hostile payload")?
         let root = std.path.join(dir.path(), "extract")
 
-        let meta = extract_metadata_with_tools(app, root, true, tools)?
+        let meta = ex_meta(app, root, true, tools)?
         assert meta.backend == .Dwarfs
         let log_text = std.sys.Fs.read_text(log)?
         let lines = log_text.lines()

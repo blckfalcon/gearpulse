@@ -209,22 +209,6 @@ priv fn search_field_id() -> ui.Id {
     ui.key("root").child("main").child("installed").child("search_bar").child("search_field")
 }
 
-priv fn open_button_id() -> ui.Id {
-    ui.key("root").child("main").child("header").child("bar").child("open_button")
-}
-
-priv fn menu_button_id() -> ui.Id {
-    ui.key("root").child("main").child("header").child("bar").child("menu_button")
-}
-
-priv fn search_button_id() -> ui.Id {
-    ui.key("root").child("main").child("header").child("bar").child("search_button")
-}
-
-priv fn back_button_id() -> ui.Id {
-    ui.key("root").child("main").child("header").child("bar").child("back_button")
-}
-
 pub fn clamp_window_dimension(n: u32) -> u32 {
     if n == 0u32 { return DEFAULT_WINDOW_SIZE }
     std.num.clamp(n, MIN_WINDOW_SIZE, MAX_WINDOW_SIZE)
@@ -379,12 +363,6 @@ pub fn has_update(s: State, entry: gearpulse.core.AppEntry) -> bool {
     s.updates.contains(entry.file_path)
 }
 
-pub fn refresh_installed(mut s: State) needs { std.sys.Fs, std.sys.Env } {
-    s.appimages_dir = gearpulse.core.expand_tilde(s.settings.appimages_default_folder)
-    s.host_arch = gearpulse.core.host_arch()
-    s.apps = gearpulse.core.list_installed_for_settings(s.settings)
-}
-
 pub fn after_job_submit(mut s: State, mut cmds: ui.Cmds<Msg>) {
     if !s.job_poll_scheduled {
         s.job_poll_scheduled = true
@@ -451,12 +429,6 @@ priv fn schedule_settings_save(mut s: State, mut cmds: ui.Cmds<Msg>, previous: g
     s.settings_revert = previous.clone()
     let id = submit_job(mut s, mut cmds, .SaveSettings { settings: s.settings.clone() })
     s.settings_job = .Some(id)
-}
-
-priv fn finish_refresh_now(mut s: State) needs { std.sys.Fs, std.sys.Env } {
-    s.appimages_dir = gearpulse.core.expand_tilde(s.settings.appimages_default_folder)
-    s.host_arch = gearpulse.core.host_arch()
-    s.apps = gearpulse.core.list_installed_for_settings(s.settings)
 }
 
 priv fn sort_app_list(mut apps: Vec<gearpulse.core.AppEntry>) {
@@ -557,13 +529,6 @@ priv fn clear_tracked_job(mut s: State, id: u64) {
     if s.preview.install_job is .Some(job_id) && job_id == id { s.preview.install_job = .None }
     if s.multi.load_job is .Some(job_id) && job_id == id { s.multi.load_job = .None }
     if s.multi.install_job is .Some(job_id) && job_id == id { s.multi.install_job = .None }
-}
-
-priv fn map_job_id(map: Map<str, u64>, key: str) -> Option<u64> {
-    match map.lookup_str(key) {
-        .Some(id) => .Some(id)
-        .None => .None
-    }
 }
 
 priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEvent) needs { Jobs, std.sys.Env, std.sys.Fs } {

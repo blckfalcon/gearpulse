@@ -193,11 +193,25 @@ priv fn ae_write_failing_extract_tools(tools: ExtractTools, log_path: str) -> ()
     ae_write_fail_tool(tools.unsquashfs, "unsquashfs", log_path)?
 }
 
+priv fn ae_reload(move entry: AppEntry, settings: Settings, extraction_root: str, extract_tools: ExtractTools, paths: InstallPaths, install_tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { EditError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    reload_metadata_with_cancel(move entry, settings, extraction_root, extract_tools, paths, install_tools, flag)?
+}
+
+priv fn ae_hash(path: str, kind: HashKind) -> str needs { std.sys.Fs } fails { std.sys.IoError, CancelError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    hash_file_cancellable(path, kind, flag)?
+}
+
 priv fn ae_install_initial(root: str, paths: InstallPaths, settings: Settings, tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, InstallError } {
     let source = std.path.join(root, "Demo-1.AppImage")
     ae_write_appimage(source, 1u8)?
     let entry = ae_prepared(root, "initial", source, "Demo", "1.0.0", "env FOO=bar /opt/demo --old %F", "svg", "old-icon")?
-    install_app_with(move entry, settings, InstallOptions {}, paths, tools)?
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    install_app_with_cancel(move entry, settings, InstallOptions {}, paths, tools, flag)?
 }
 
 test "normalize_website accepts HTTP(S) URLs with hosts and rejects invalid ones" {
@@ -479,7 +493,7 @@ test "reload_metadata refreshes extracted fields and preserves path, config and 
         ae_write_fail_tool(extract_tools.get_appimage_offset, "get_appimage_offset", log)?
         ae_write_fail_tool(extract_tools.unsquashfs, "unsquashfs", log)?
         let extraction_root = std.path.join(root, "extract")
-        let reloaded = reload_metadata_with(installed, settings, extraction_root, extract_tools, paths, install_tools)?
+        let reloaded = ae_reload(installed, settings, extraction_root, extract_tools, paths, install_tools)?
 
         assert reloaded.file_path == dest_app
         assert reloaded.desktop_file_path == .Some(dest_desktop.clone())
@@ -535,7 +549,7 @@ test "reload_metadata refreshes extracted fields and preserves path, config and 
         for item in listing {
             assert !item.name.starts_with("reload-")
         }
-        let cache_dir = extraction_cache_dir(extraction_root, hash_file(dest_app, .Md5)?)
+        let cache_dir = extraction_cache_dir(extraction_root, ae_hash(dest_app, .Md5)?)
         assert !std.sys.Fs.exists(cache_dir)?
     }
 }
@@ -563,7 +577,7 @@ test "reload_metadata failure leaves the installed app and config untouched" {
         ae_write_failing_extract_tools(extract_tools, log)?
         let extraction_root = std.path.join(root, "extract")
         let failed = try {
-            let _ = reload_metadata_with(installed, settings, extraction_root, extract_tools, paths, install_tools)?
+            let _ = ae_reload(installed, settings, extraction_root, extract_tools, paths, install_tools)?
             false
         } catch {
             EditError { failure, .. } => failure == .ExtractFailed
@@ -578,7 +592,7 @@ test "reload_metadata failure leaves the installed app and config untouched" {
         for item in listing {
             assert !item.name.starts_with("reload-")
         }
-        let cache_dir = extraction_cache_dir(extraction_root, hash_file(dest_app, .Md5)?)
+        let cache_dir = extraction_cache_dir(extraction_root, ae_hash(dest_app, .Md5)?)
         assert !std.sys.Fs.exists(cache_dir)?
     }
 }
@@ -601,7 +615,7 @@ test "reload_metadata rejects non-installed entries without touching disk" {
         }
         let extraction_root = std.path.join(root, "extract")
         let rejected = try {
-            let _ = reload_metadata_with(entry, settings, extraction_root, ExtractTools {}, paths, InstallTools {})?
+            let _ = ae_reload(entry, settings, extraction_root, ExtractTools {}, paths, InstallTools {})?
             false
         } catch {
             EditError { failure, .. } => failure == .NotInstalled

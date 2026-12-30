@@ -156,7 +156,7 @@ test "PNG and SVG fixtures decode to RGBA and malformed input falls back without
     assert decode_icon_bytes(blank_svg.view_of(), svg_source("blank.svg"), 32u64) is .None
 }
 
-test "load_icon falls through unsupported SVG to theme PNG and caches by app version" {
+test "load_icon falls through unsupported SVG to theme PNG" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-icon-load")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -187,18 +187,5 @@ test "load_icon falls through unsupported SVG to theme PNG and caches by app ver
 
         let missing = AppEntry { name: "Missing", file_path: "/apps/missing.AppImage" }
         assert load_icon(missing, roots, 32u64) is .None
-
-        let key_v1 = icon_cache_key(entry, png_source(theme_png))
-        let entry_v2 = AppEntry {
-            name: "Demo"
-            file_path: "/apps/demo.AppImage"
-            desktop_file_path: .Some(std.path.join(root, "apps/demo.desktop"))
-            icon_path: .Some(extracted_svg)
-            version: .Some("2.0")
-        }
-        let key_v2 = icon_cache_key(entry_v2, png_source(theme_png))
-        assert key_v1 != key_v2
-        let key_other_path = icon_cache_key(entry, png_source("/other/icon.png"))
-        assert key_v1 != key_other_path
     }
 }

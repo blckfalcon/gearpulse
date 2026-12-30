@@ -205,12 +205,6 @@ priv fn reload_copy_path(extraction_root: str) -> str needs { std.sys.Fs } {
     std.path.join(extraction_root, name.finish())
 }
 
-pub fn reload_metadata(move entry: AppEntry, settings: Settings) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { EditError } {
-    let flag = CancelFlag.new()
-    defer CancelFlag.release(move flag)
-    reload_metadata_cancel(move entry, settings, flag)?
-}
-
 pub fn reload_metadata_cancel(move entry: AppEntry, settings: Settings, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { EditError } {
     let paths = InstallPaths {
         appimages_dir: expand_tilde(settings.appimages_default_folder)
@@ -218,12 +212,6 @@ pub fn reload_metadata_cancel(move entry: AppEntry, settings: Settings, flag: Ca
         apps_config_path: apps_config_path()
     }
     reload_metadata_with_cancel(move entry, settings, default_extraction_root(), ExtractTools {}, paths, InstallTools {}, flag)?
-}
-
-pub fn reload_metadata_with(move entry: AppEntry, settings: Settings, extraction_root: str, extract_tools: ExtractTools, paths: InstallPaths, install_tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { EditError } {
-    let flag = CancelFlag.new()
-    defer CancelFlag.release(move flag)
-    reload_metadata_with_cancel(move entry, settings, extraction_root, extract_tools, paths, install_tools, flag)?
 }
 
 pub fn reload_metadata_with_cancel(move entry: AppEntry, settings: Settings, extraction_root: str, extract_tools: ExtractTools, paths: InstallPaths, install_tools: InstallTools, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { EditError } {

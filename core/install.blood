@@ -45,12 +45,6 @@ pub fn install_app_cancel(move entry: AppEntry, settings: Settings, move options
     install_app_with_cancel(move entry, settings, move options, paths, InstallTools {}, flag)?
 }
 
-pub fn install_app_with(move entry: AppEntry, settings: Settings, move options: InstallOptions, paths: InstallPaths, tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { InstallError } {
-    let flag = CancelFlag.new()
-    defer CancelFlag.release(move flag)
-    install_app_with_cancel(move entry, settings, move options, paths, tools, flag)?
-}
-
 pub fn install_app_with_cancel(move entry: AppEntry, settings: Settings, move options: InstallOptions, paths: InstallPaths, tools: InstallTools, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { InstallError } {
     if flag.is_cancelled() {
         fail InstallError { failure: .Cancelled, message: "Cancelled" }
@@ -422,12 +416,6 @@ priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
-priv fn file_md5_or_empty(path: str) -> str needs { std.sys.Fs } {
-    hash_file(path, .Md5) catch {
-        std.sys.IoError { .. } => return ""
-    }
-}
-
 priv fn file_md5_cancellable(path: str, flag: CancelFlag) -> str needs { std.sys.Fs } fails { std.sys.IoError, CancelError } {
     hash_file_cancellable(path, .Md5, flag)?
 }
@@ -616,11 +604,6 @@ priv fn ensure_dir_ok(path: str) -> bool needs { std.sys.Fs } {
 
 priv fn remove_tree_ok(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => return false }
-    true
-}
-
-priv fn copy_file_ok(from: str, to: str) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.copy_file(from, to) catch { std.sys.IoError { .. } => return false }
     true
 }
 

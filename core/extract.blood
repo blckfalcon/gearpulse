@@ -55,21 +55,6 @@ priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
     std.sys.Fs.remove_tree(path) ?? ()
 }
 
-pub fn clear_extraction_cache(extraction_root: str) -> () needs { std.sys.Fs } {
-    remove_tree_quiet(extraction_root)
-}
-
-pub fn extract_metadata(appimage_path: str, block_unsafe_extractor: bool) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { ExtractError } {
-    let root = default_extraction_root()
-    extract_metadata_with_tools(appimage_path, root, block_unsafe_extractor, ExtractTools {})?
-}
-
-pub fn extract_metadata_with_tools(appimage_path: str, extraction_root: str, block_unsafe_extractor: bool, tools: ExtractTools) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ExtractError } {
-    let flag = CancelFlag.new()
-    defer CancelFlag.release(move flag)
-    extract_metadata_with_cancel(appimage_path, extraction_root, block_unsafe_extractor, tools, flag)?
-}
-
 pub fn extract_metadata_with_cancel(appimage_path: str, extraction_root: str, block_unsafe_extractor: bool, tools: ExtractTools, flag: CancelFlag) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ExtractError } {
     extract_check_cancel(flag)?
     let md5 = hash_file_cancellable(appimage_path, .Md5, flag) catch {

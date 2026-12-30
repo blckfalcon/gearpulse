@@ -36,6 +36,12 @@ priv fn ut_make_entry(paths: UninstallPaths, app_dir: str, name: str, external: 
     }
 }
 
+priv fn ut_uninstall(move entry: AppEntry, move options: UninstallOptions, paths: UninstallPaths, tools: UninstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UninstallError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    uninstall_app_with_cancel(move entry, move options, paths, tools, flag)?
+}
+
 priv fn ut_write_gio_stub(path: str, log_path: str, trash_dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     let template = r#"#!/bin/sh
 echo 'gio' >> '__LOG__'
@@ -92,7 +98,7 @@ test "uninstall trashes AppImage and removes desktop, copied icon, config and re
         let db = std.path.join(tools_dir, "update-desktop-database")
         ut_write_db_stub(db, db_log)?
         let tools = UninstallTools { gio, update_desktop_database: db }
-        let result = uninstall_app_with(move entry, UninstallOptions {}, paths, tools)?
+        let result = ut_uninstall(move entry, UninstallOptions {}, paths, tools)?
 
         assert result.status == .NotInstalled
         assert result.file_path == app_path
@@ -138,7 +144,7 @@ test "uninstall falls back to delete when gio fails or is missing" {
         let desktop_path = (entry.desktop_file_path ?? "").clone()
         let icon_path = (entry.icon_path ?? "").clone()
         let tools = UninstallTools { gio: failing_gio, update_desktop_database: missing_db.clone() }
-        let first = uninstall_app_with(move entry, UninstallOptions {}, paths, tools)?
+        let first = ut_uninstall(move entry, UninstallOptions {}, paths, tools)?
         assert first.status == .NotInstalled
         assert !std.sys.Fs.exists(app_path)?
         assert !std.sys.Fs.exists(desktop_path)?
@@ -151,7 +157,7 @@ test "uninstall falls back to delete when gio fails or is missing" {
         let desktop_path2 = (entry2.desktop_file_path ?? "").clone()
         let icon_path2 = (entry2.icon_path ?? "").clone()
         let tools2 = UninstallTools { gio: std.path.join(tools_dir, "no-such-gio"), update_desktop_database: missing_db }
-        let second = uninstall_app_with(move entry2, UninstallOptions {}, paths, tools2)?
+        let second = ut_uninstall(move entry2, UninstallOptions {}, paths, tools2)?
         assert second.status == .NotInstalled
         assert !std.sys.Fs.exists(app_path2)?
         assert !std.sys.Fs.exists(desktop_path2)?
@@ -178,7 +184,7 @@ test "force delete bypasses gio and allows Uninstalling entries" {
         let gio = std.path.join(tools_dir, "gio")
         ut_write_gio_stub(gio, log_path, std.path.join(root, "trash"))?
         let tools = UninstallTools { gio, update_desktop_database: std.path.join(root, "missing-tool") }
-        let result = uninstall_app_with(move entry, UninstallOptions { force_delete: true }, paths, tools)?
+        let result = ut_uninstall(move entry, UninstallOptions { force_delete: true }, paths, tools)?
 
         assert result.status == .NotInstalled
         assert !std.sys.Fs.exists(app_path)?
@@ -209,7 +215,7 @@ test "uninstall tolerates missing artifacts" {
         let gio = std.path.join(tools_dir, "gio")
         ut_write_gio_stub(gio, log_path, std.path.join(root, "trash"))?
         let tools = UninstallTools { gio, update_desktop_database: std.path.join(root, "missing-tool") }
-        let result = uninstall_app_with(move entry, UninstallOptions {}, paths, tools)?
+        let result = ut_uninstall(move entry, UninstallOptions {}, paths, tools)?
         assert result.status == .NotInstalled
         assert !std.sys.Fs.exists(app_path)?
         assert !std.sys.Fs.exists(log_path)?
@@ -239,7 +245,7 @@ test "uninstall rejects non-installed entries without touching disk" {
         ut_write_db_stub(db, db_log)?
         let tools = UninstallTools { gio, update_desktop_database: db }
         let rejected = try {
-            let _ = uninstall_app_with(move entry, UninstallOptions {}, paths, tools)?
+            let _ = ut_uninstall(move entry, UninstallOptions {}, paths, tools)?
             false
         } catch {
             UninstallError { failure, .. } => failure == .NotInstalled
@@ -272,7 +278,7 @@ test "external folder app is trashed and cleaned up" {
         let gio = std.path.join(tools_dir, "gio")
         ut_write_gio_stub(gio, std.path.join(root, "gio.log"), trash_dir)?
         let tools = UninstallTools { gio, update_desktop_database: std.path.join(root, "missing-tool") }
-        let result = uninstall_app_with(move entry, UninstallOptions {}, paths, tools)?
+        let result = ut_uninstall(move entry, UninstallOptions {}, paths, tools)?
 
         assert result.status == .NotInstalled
         assert !std.sys.Fs.exists(app_path)?
@@ -314,7 +320,7 @@ test "icons outside .icons directories and external desktop entries are left unt
             trusted: true
         }
         let tools = UninstallTools { gio: std.path.join(root, "missing-gio"), update_desktop_database: std.path.join(root, "missing-tool") }
-        let result = uninstall_app_with(move entry, UninstallOptions {}, paths, tools)?
+        let result = ut_uninstall(move entry, UninstallOptions {}, paths, tools)?
         assert result.status == .NotInstalled
         assert !std.sys.Fs.exists(app_path)?
         assert std.sys.Fs.exists(outside_desktop)?

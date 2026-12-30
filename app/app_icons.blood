@@ -89,7 +89,3 @@ pub fn upload_pending_icons(mut state: State, mut sh: ui.Window) needs { ui.Wind
         let _ = state.icons.remove(key)
     }
 }
-
-pub fn sync_app_icons(mut state: State, mut sh: ui.Window) needs { ui.WindowHost } {
-    upload_pending_icons(mut state, mut sh)
-}

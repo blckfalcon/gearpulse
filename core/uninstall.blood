@@ -44,12 +44,6 @@ pub fn uninstall_app_cancel(move entry: AppEntry, move options: UninstallOptions
     uninstall_app_with_cancel(move entry, move options, paths, UninstallTools {}, flag)?
 }
 
-pub fn uninstall_app_with(move entry: AppEntry, move options: UninstallOptions, paths: UninstallPaths, tools: UninstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UninstallError } {
-    let flag = CancelFlag.new()
-    defer CancelFlag.release(move flag)
-    uninstall_app_with_cancel(move entry, move options, paths, tools, flag)?
-}
-
 pub fn uninstall_app_with_cancel(move entry: AppEntry, move options: UninstallOptions, paths: UninstallPaths, tools: UninstallTools, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UninstallError } {
     if entry.status != .Installed && entry.status != .Uninstalling {
         fail UninstallError { failure: .NotInstalled, message: "App is not installed: ${entry.file_path}" }

@@ -206,16 +206,30 @@ test "apply_extracted_metadata fills preview fields and preserves entry state" {
     assert !out2.trusted
 }
 
-test "load_preview_metadata_with_tools populates lazy fields from extraction" {
+priv fn pv_hash(path: str, kind: HashKind) -> str needs { std.sys.Fs } fails { std.sys.IoError, CancelError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    hash_file_cancellable(path, kind, flag)?
+}
+
+priv fn pv_load_preview(move entry: AppEntry, root: str, block_unsafe_extractor: bool, tools: ExtractTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ExtractError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    let meta = extract_metadata_with_cancel(entry.file_path, root, block_unsafe_extractor, tools, flag)?
+    apply_extracted_metadata(move entry, move meta)
+}
+
+test "preview metadata extraction populates lazy fields" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-preview-meta")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let fixture = std.path.join(dir.path(), "fixture")
+        let root = dir.path()
+        let fixture = std.path.join(root, "fixture")
         std.sys.Fs.make_dir_all(fixture)?
-        pv_write_text(dir.path(), "fixture/app.desktop", "[Desktop Entry]\nType=Application\nName=Demo From Meta\nComment=Extracted description\nIcon=demo\nExec=/bin/true\nX-AppImage-Version=1.2.3\nTerminal=true\n")?
-        pv_write_text(dir.path(), "fixture/demo.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")?
+        pv_write_text(root, "fixture/app.desktop", "[Desktop Entry]\nType=Application\nName=Demo From Meta\nComment=Extracted description\nIcon=demo\nExec=/bin/true\nX-AppImage-Version=1.2.3\nTerminal=true\n")?
+        pv_write_text(root, "fixture/demo.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")?
 
-        let tools_dir = std.path.join(dir.path(), "tools")
+        let tools_dir = std.path.join(root, "tools")
         std.sys.Fs.make_dir_all(tools_dir)?
         let dwarfsck = std.path.join(tools_dir, "dwarfsck")
         let dwarfsextract = std.path.join(tools_dir, "dwarfsextract")
@@ -231,13 +245,13 @@ test "load_preview_metadata_with_tools populates lazy fields from extraction" {
             unsquashfs: fail_tool
         }
 
-        let default_folder = std.path.join(dir.path(), "AppImages")
+        let default_folder = std.path.join(root, "AppImages")
         std.sys.Fs.make_dir_all(default_folder)?
         let app = dir.join("Filename.AppImage")?
         pv_write_appimage(app, 2u8, [0x3eu8, 0x00u8])?
-        let root = std.path.join(dir.path(), "extract")
+        let extraction_root = std.path.join(root, "extract")
         let preview = preview_local_file(app, default_folder)?
-        let loaded = load_preview_metadata_with_tools(move preview.entry, root, true, tools)?
+        let loaded = pv_load_preview(move preview.entry, extraction_root, true, tools)?
         assert loaded.name == "Demo From Meta"
         assert loaded.description == "Extracted description"
         assert loaded.version == .Some("1.2.3")
@@ -247,7 +261,7 @@ test "load_preview_metadata_with_tools populates lazy fields from extraction" {
         assert loaded.size == 64u64
         assert loaded.arch == Arch.X86_64
         assert loaded.appimage_type == 2u8
-        let cache = extraction_cache_dir(root, hash_file(app, .Md5)?)
+        let cache = extraction_cache_dir(extraction_root, pv_hash(app, .Md5)?)
         assert loaded.desktop_file_path == .Some(std.path.join(cache, "app.desktop"))
         assert loaded.icon_path == .Some(std.path.join(cache, "icon.svg"))
         let icon_path = std.path.join(cache, "icon.svg")
@@ -255,11 +269,12 @@ test "load_preview_metadata_with_tools populates lazy fields from extraction" {
     }
 }
 
-test "load_preview_metadata_with_tools surfaces extractor errors" {
+test "preview metadata extraction surfaces extractor errors" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-preview-meta-fail")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let tools_dir = std.path.join(dir.path(), "tools")
+        let root = dir.path()
+        let tools_dir = std.path.join(root, "tools")
         std.sys.Fs.make_dir_all(tools_dir)?
         let fail_tool = std.path.join(tools_dir, "fail")
         pv_write_exec(fail_tool, "#!/bin/sh\nexit 1\n")?
@@ -270,14 +285,14 @@ test "load_preview_metadata_with_tools surfaces extractor errors" {
             get_appimage_offset: fail_tool.clone()
             unsquashfs: fail_tool
         }
-        let default_folder = std.path.join(dir.path(), "AppImages")
+        let default_folder = std.path.join(root, "AppImages")
         std.sys.Fs.make_dir_all(default_folder)?
         let app = dir.join("Fail.AppImage")?
         pv_write_appimage(app, 2u8, [0x3eu8, 0x00u8])?
         let preview = preview_local_file(app, default_folder)?
-        let root = std.path.join(dir.path(), "extract")
+        let extraction_root = std.path.join(root, "extract")
         let failed = try {
-            let _ = load_preview_metadata_with_tools(move preview.entry, root, true, tools)?
+            let _ = pv_load_preview(move preview.entry, extraction_root, true, tools)?
             false
         } catch {
             ExtractError { failure, .. } => failure == .BlockedUnsafeExtractor

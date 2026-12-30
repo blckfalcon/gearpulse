@@ -26,11 +26,6 @@ pub fn ProcessResult.timed_out(r: ProcessResult) -> bool {
     r.failure is .Some(.TimedOut)
 }
 
-pub fn ProcessResult.detail(r: ProcessResult) -> str {
-    let text = r.stderr.trim()
-    if text.is_empty() { r.stdout.trim() } else { text }
-}
-
 pub fn run_bounded(mut cmd: std.sys.Command, timeout_ns: u64) -> ProcessResult needs { std.sys.Process } {
     if timeout_ns > 0u64 {
         std.sys.timeout(mut cmd, timeout_ns)

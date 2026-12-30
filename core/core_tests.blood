@@ -98,15 +98,6 @@ test "AppImage type and arch read executable headers from disk" {
     }
 }
 
-test "AppImage MIME list" {
-    assert is_supported_mime("application/vnd.appimage")
-    assert is_supported_mime("application/x-appimage")
-    assert is_supported_mime("application/x-iso9660-appimage")
-    assert is_supported_mime("application/vnd.efi.iso")
-    assert !is_supported_mime("application/zip")
-    assert !is_supported_mime("")
-}
-
 test "ELF headers map known architectures" {
     let x86 = elf_header(1u8, [0x3eu8, 0x00u8])
     let arm = elf_header(1u8, [0xb7u8, 0x00u8])
@@ -251,7 +242,7 @@ Pattern=*.foo
     assert entry.actions[0] == "new-empty-window"
     assert entry.x_keys.get_str("X-AppImage-Version")? == "1.110.1"
     assert entry.x_keys.get_str("X-AppImage-Name")? == "VSCodium"
-    let argv = entry.exec_argv()
+    let argv = tokenize_desktop_exec(entry.exec)
     assert argv.len() == 2
     assert argv[0] == "/opt/VSCodium/codium"
     assert argv[1] == "%F"
@@ -355,7 +346,7 @@ Exec="/opt/My App/app" --name "a\\\\b" "say \"hi\"" %U
 "#
     let entry = parse_desktop_entry(text)
     assert entry.exec == r#""/opt/My App/app" --name "a\\b" "say \"hi\"" %U"#
-    let argv = entry.exec_argv()
+    let argv = tokenize_desktop_exec(entry.exec)
     assert argv.len() == 5
     assert argv[0] == "/opt/My App/app"
     assert argv[1] == "--name"
@@ -367,17 +358,17 @@ Exec="/opt/My App/app" --name "a\\\\b" "say \"hi\"" %U
     assert unterminated[1] == "unfinished"
 }
 
-test "load_desktop_file reads valid UTF-8 and rejects invalid bytes" {
+test "desktop file reading decodes valid UTF-8 and rejects invalid bytes" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-desktop")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("demo.desktop")?
         std.sys.write_text(path, "[Desktop Entry]\nName=Demo\n")?
-        let file = load_desktop_file(path)?
+        let file = parse_desktop_file(std.sys.Fs.read_text(path)?)
         assert file.desktop_entry().name == "Demo"
         let bad: Vec<u8> = [0xffu8]
         std.sys.Fs.write(path, bad)?
-        let rejected = try { load_desktop_file(path)?; false } catch { std.Malformed { .. } => true, std.sys.IoError { .. } => false }
+        let rejected = try { std.sys.Fs.read_text(path)?; false } catch { std.Malformed { .. } => true, std.sys.IoError { .. } => false }
         assert rejected
     }
 }
@@ -456,7 +447,7 @@ test "desktop exec extraction filters field codes and builds env prefixed comman
     assert no_env == "/opt/app"
 }
 
-test "desktop integration env helpers add once and remove all" {
+test "desktop integration env helper adds once" {
     let envs: Vec<str> = ["A=1"]
     assert add_desktop_integration_env(mut envs)
     assert envs.len() == 2u64
@@ -467,12 +458,6 @@ test "desktop integration env helpers add once and remove all" {
     let existing_desktop: Vec<str> = ["DESKTOPINTEGRATION=0"]
     assert !add_desktop_integration_env(mut existing_desktop)
     assert existing_desktop.len() == 1u64
-    let many: Vec<str> = ["A=1", "DESKTOPINTEGRATION=1", "B=2", "DESKTOPINTEGRATION=0"]
-    assert remove_desktop_integration_env(mut many)
-    assert many.len() == 2u64
-    assert many[0] == "A=1"
-    assert many[1] == "B=2"
-    assert !remove_desktop_integration_env(mut many)
 }
 
 test "desktop value encoding round-trips escaped strings and render" {
@@ -648,66 +633,74 @@ priv fn elf_header(data_encoding: u8, machine: [u8; 2]) -> [u8; 20] {
     header
 }
 
-test "hash_bytes matches known MD5, SHA-1 and SHA-256 vectors" {
-    let empty: Vec<u8> = []
-    assert hash_bytes(empty, .Md5) == "d41d8cd98f00b204e9800998ecf8427e"
-    assert hash_bytes(empty, .Sha1) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
-    assert hash_bytes(empty, .Sha256) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    let abc: Vec<u8> = [0x61u8, 0x62u8, 0x63u8]
-    assert hash_bytes(abc, .Md5) == "900150983cd24fb0d6963f7d28e17f72"
-    assert hash_bytes(abc, .Sha1) == "a9993e364706816aba3e25717850c26c9cd0d89d"
-    assert hash_bytes(abc, .Sha256) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    let b55 = repeated_a(55u64)
-    assert hash_bytes(b55, .Md5) == "ef1772b6dff9a122358552954ad0df65"
-    assert hash_bytes(b55, .Sha1) == "c1c8bbdc22796e28c0e15163d20899b65621d65a"
-    assert hash_bytes(b55, .Sha256) == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
-    let b56 = repeated_a(56u64)
-    assert hash_bytes(b56, .Md5) == "3b0c8ac703f828b04c6c197006d17218"
-    assert hash_bytes(b56, .Sha1) == "c2db330f6083854c99d4b5bfb6e8f29f201be699"
-    assert hash_bytes(b56, .Sha256) == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
-    let b63 = repeated_a(63u64)
-    assert hash_bytes(b63, .Md5) == "b06521f39153d618550606be297466d5"
-    assert hash_bytes(b63, .Sha1) == "03f09f5b158a7a8cdad920bddc29b81c18a551f5"
-    assert hash_bytes(b63, .Sha256) == "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
-    let b64 = repeated_a(64u64)
-    assert hash_bytes(b64, .Md5) == "014842d480b571495a4a0363793f7367"
-    assert hash_bytes(b64, .Sha1) == "0098ba824b5c16427bd7a1122a5a442a25ec644d"
-    assert hash_bytes(b64, .Sha256) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
-    let b65 = repeated_a(65u64)
-    assert hash_bytes(b65, .Md5) == "c743a45e0d2e6a95cb859adae0248435"
-    assert hash_bytes(b65, .Sha1) == "11655326c708d70319be2610e8a57d9a5b959d3b"
-    assert hash_bytes(b65, .Sha256) == "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"
+test "hashing matches known MD5, SHA-1 and SHA-256 vectors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-hash-vectors")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let empty: Vec<u8> = []
+        assert ct_hash_bytes(root, empty, .Md5)? == "d41d8cd98f00b204e9800998ecf8427e"
+        assert ct_hash_bytes(root, empty, .Sha1)? == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        assert ct_hash_bytes(root, empty, .Sha256)? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        let abc: Vec<u8> = [0x61u8, 0x62u8, 0x63u8]
+        assert ct_hash_bytes(root, abc, .Md5)? == "900150983cd24fb0d6963f7d28e17f72"
+        assert ct_hash_bytes(root, abc, .Sha1)? == "a9993e364706816aba3e25717850c26c9cd0d89d"
+        assert ct_hash_bytes(root, abc, .Sha256)? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let b55 = repeated_a(55u64)
+        assert ct_hash_bytes(root, b55, .Md5)? == "ef1772b6dff9a122358552954ad0df65"
+        assert ct_hash_bytes(root, b55, .Sha1)? == "c1c8bbdc22796e28c0e15163d20899b65621d65a"
+        assert ct_hash_bytes(root, b55, .Sha256)? == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        let b56 = repeated_a(56u64)
+        assert ct_hash_bytes(root, b56, .Md5)? == "3b0c8ac703f828b04c6c197006d17218"
+        assert ct_hash_bytes(root, b56, .Sha1)? == "c2db330f6083854c99d4b5bfb6e8f29f201be699"
+        assert ct_hash_bytes(root, b56, .Sha256)? == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        let b63 = repeated_a(63u64)
+        assert ct_hash_bytes(root, b63, .Md5)? == "b06521f39153d618550606be297466d5"
+        assert ct_hash_bytes(root, b63, .Sha1)? == "03f09f5b158a7a8cdad920bddc29b81c18a551f5"
+        assert ct_hash_bytes(root, b63, .Sha256)? == "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
+        let b64 = repeated_a(64u64)
+        assert ct_hash_bytes(root, b64, .Md5)? == "014842d480b571495a4a0363793f7367"
+        assert ct_hash_bytes(root, b64, .Sha1)? == "0098ba824b5c16427bd7a1122a5a442a25ec644d"
+        assert ct_hash_bytes(root, b64, .Sha256)? == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        let b65 = repeated_a(65u64)
+        assert ct_hash_bytes(root, b65, .Md5)? == "c743a45e0d2e6a95cb859adae0248435"
+        assert ct_hash_bytes(root, b65, .Sha1)? == "11655326c708d70319be2610e8a57d9a5b959d3b"
+        assert ct_hash_bytes(root, b65, .Sha256)? == "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"
+    }
 }
 
-test "hash_file streams large files in bounded chunks" {
+test "streaming hash handles large files in bounded chunks" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-hash")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("large.bin")?
         std.sys.Fs.write(path, repeated_a(100000u64))?
         assert HASH_CHUNK_SIZE <= 65536u64
-        assert hash_file(path, .Md5)? == "1af6d6f2f682f76f80e606aeaaee1680"
-        assert hash_file(path, .Sha1)? == "c4d4b30851182fc4eb8675494d42fd7f17e29c93"
-        assert hash_file(path, .Sha256)? == "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee"
+        assert ct_hash_file(path, .Md5)? == "1af6d6f2f682f76f80e606aeaaee1680"
+        assert ct_hash_file(path, .Sha1)? == "c4d4b30851182fc4eb8675494d42fd7f17e29c93"
+        assert ct_hash_file(path, .Sha256)? == "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee"
     }
 }
 
-test "inspect_appimage reports size, type, arch and optional hashes" {
+test "inspect_appimage_cancellable reports size, type, arch and optional hashes" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-inspect")?
         defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
         let path = dir.join("meta.AppImage")?
         write_appimage(path, 2u8, [0x3eu8, 0x00u8])?
         let payload = appimage_payload(2u8, [0x3eu8, 0x00u8])
-        let meta = inspect_appimage(path, true)?
+        let flag = CancelFlag.new()
+        defer CancelFlag.release(move flag)
+        let meta = inspect_appimage_cancellable(path, true, flag)?
         assert meta.file_path == path
         assert meta.size == 64u64
         assert meta.appimage_type == 2u8
         assert meta.arch == Arch.X86_64
-        assert meta.md5 == hash_bytes(payload, .Md5)
-        assert meta.sha1 == hash_bytes(payload, .Sha1)
-        assert meta.sha256 == hash_bytes(payload, .Sha256)
-        let bare = inspect_appimage(path, false)?
+        assert meta.md5 == ct_hash_bytes(root, payload, .Md5)?
+        assert meta.sha1 == ct_hash_bytes(root, payload, .Sha1)?
+        assert meta.sha256 == ct_hash_bytes(root, payload, .Sha256)?
+        let bare = inspect_appimage_cancellable(path, false, flag)?
         assert bare.md5 == ""
         assert bare.sha1 == ""
         assert bare.sha256 == ""
@@ -884,6 +877,18 @@ test "list_installed_for_settings uses XDG applications dir and settings" {
             assert applications_dir() == apps
         }
     }
+}
+
+priv fn ct_hash_file(path: str, kind: HashKind) -> str needs { std.sys.Fs } fails { std.sys.IoError, CancelError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    hash_file_cancellable(path, kind, flag)?
+}
+
+priv fn ct_hash_bytes(root: str, data: Vec<u8>, kind: HashKind) -> str needs { std.sys.Fs } fails { std.sys.IoError, CancelError } {
+    let path = std.path.join(root, "hash-bytes.bin")
+    std.sys.Fs.write(path, data)?
+    ct_hash_file(path, kind)?
 }
 
 priv fn repeated_a(count: u64) -> Vec<u8> {

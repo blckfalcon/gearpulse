@@ -95,6 +95,22 @@ priv fn check_updates_id() -> ui.Id {
     ui.key("root").child("main").child("installed").child("toolbar").child("check_updates")
 }
 
+priv fn open_button_id() -> ui.Id {
+    ui.key("root").child("main").child("header").child("bar").child("open_button")
+}
+
+priv fn menu_button_id() -> ui.Id {
+    ui.key("root").child("main").child("header").child("bar").child("menu_button")
+}
+
+priv fn search_button_id() -> ui.Id {
+    ui.key("root").child("main").child("header").child("bar").child("search_button")
+}
+
+priv fn back_button_id() -> ui.Id {
+    ui.key("root").child("main").child("header").child("bar").child("back_button")
+}
+
 priv fn send_key(mut w: ui.Scene<Msg>, mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, Jobs } {
     w.input_with(mut s, .Key { key, mods }, draw, scene_on)
     let sh = ui.FakeShell {}
@@ -416,7 +432,7 @@ test "icon cache signatures change when reloaded metadata changes version or ico
         s.apps[0].icon_path = .Some("/cache/new/icon.svg")
         s.apps[0].version = .Some("2.0")
         let sh = ui.Window.headless(.Dark)
-        sync_app_icons(mut s, mut sh)
+        upload_pending_icons(mut s, mut sh)
         assert s.icons.get_view_str("/a/demo.AppImage") is .None
     }
 }
@@ -888,7 +904,7 @@ test "window size settings clamp, update and persist on close" {
     }
 }
 
-test "refresh_installed loads sorted fixture apps and follows settings folder changes" {
+test "installed refresh loads sorted fixture apps and follows settings folder changes" {
     provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-refresh")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -921,7 +937,9 @@ test "refresh_installed loads sorted fixture apps and follows settings folder ch
                     manage_files_outside_default_folder: false
                 }
             }
-            refresh_installed(mut s)
+            let cmds_initial = ui.Cmds.new<Msg>()
+            on(mut s, .RefreshInstalled, mut cmds_initial)
+            pump_manual_jobs(mut s, mut cmds_initial)
             assert s.appimages_dir == folder_a
             assert s.apps.len() == 2u64
             assert s.apps[0].name == "Alpha"
@@ -1982,9 +2000,11 @@ test "local preview opens untrusted with spinner and computes hashes" {
             on(mut s, .LoadPreviewHashes, mut cmds)
             pump_manual_jobs(mut s, mut cmds)
             assert !s.preview.loading_hashes && s.preview.hashes_loaded
-            let expected_md5 = gearpulse.core.hash_file(app_path, .Md5)?
-            let expected_sha1 = gearpulse.core.hash_file(app_path, .Sha1)?
-            let expected_sha256 = gearpulse.core.hash_file(app_path, .Sha256)?
+            let hash_flag = gearpulse.core.CancelFlag.new()
+            defer gearpulse.core.CancelFlag.release(move hash_flag)
+            let expected_md5 = gearpulse.core.hash_file_cancellable(app_path, .Md5, hash_flag)?
+            let expected_sha1 = gearpulse.core.hash_file_cancellable(app_path, .Sha1, hash_flag)?
+            let expected_sha256 = gearpulse.core.hash_file_cancellable(app_path, .Sha256, hash_flag)?
             assert s.preview.hashes.md5 == expected_md5
             assert s.preview.hashes.sha1 == expected_sha1
             assert s.preview.hashes.sha256 == expected_sha256

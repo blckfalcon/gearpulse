@@ -36,17 +36,6 @@ pub fn load_app_configs(path: str) -> Map<str, AppConfig> needs { std.sys.Fs } {
     std.json.decode<Map<str, AppConfig>>(text) ?? Map.new()
 }
 
-pub fn save_app_configs(path: str, configs: Map<str, AppConfig>) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    save_app_configs_within(path, configs, CONFIG_LOCK_TIMEOUT_NS)?
-}
-
-pub fn save_app_configs_within(path: str, configs: Map<str, AppConfig>, timeout_ns: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    ensure_parent(path)?
-    let lock = std.sys.Fs.lock_path_within(path, std.time.nanos(timeout_ns))?
-    defer std.sys.Fs.Lock.release(move lock)
-    write_configs(path, configs)?
-}
-
 pub fn get_app_config(path: str, app_path: str) -> AppConfig needs { std.sys.Fs } {
     load_app_configs(path).lookup_str(app_config_key(app_path)) ?? AppConfig {}
 }

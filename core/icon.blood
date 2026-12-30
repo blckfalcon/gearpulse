@@ -34,14 +34,6 @@ pub fn default_icon_roots() -> Vec<str> needs { std.sys.Env } {
     roots
 }
 
-pub fn icon_cache_key(entry: AppEntry, source: IconSource) -> str {
-    let version = match entry.version {
-        .Some(found) => found.clone()
-        .None => ""
-    }
-    "${entry.file_path}|${version}|${source.path}"
-}
-
 priv fn icon_read_prefix(path: str, max_bytes: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => return .None }
     defer std.sys.Fs.close_quiet(fd)
