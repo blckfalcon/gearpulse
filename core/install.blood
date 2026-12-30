@@ -4,6 +4,7 @@ namespace gearpulse.core
 pub enum InstallFailure {
     Io
     UnsupportedFile
+    Cancelled
 }
 
 @derive(Eq, Show)
@@ -29,16 +30,31 @@ pub struct InstallOptions {
     pub updating_from: Option<AppEntry> = .None
 }
 
-pub fn install_app(move entry: AppEntry, settings: Settings, move options: InstallOptions) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { InstallError } {
+pub fn install_app(move entry: AppEntry, settings: Settings, move options: InstallOptions) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { InstallError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    install_app_cancel(move entry, settings, move options, flag)?
+}
+
+pub fn install_app_cancel(move entry: AppEntry, settings: Settings, move options: InstallOptions, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { InstallError } {
     let paths = InstallPaths {
         appimages_dir: expand_tilde(settings.appimages_default_folder)
         applications_dir: applications_dir()
         apps_config_path: apps_config_path()
     }
-    install_app_with(move entry, settings, move options, paths, InstallTools {})?
+    install_app_with_cancel(move entry, settings, move options, paths, InstallTools {}, flag)?
 }
 
-pub fn install_app_with(move entry: AppEntry, settings: Settings, move options: InstallOptions, paths: InstallPaths, tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process } fails { InstallError } {
+pub fn install_app_with(move entry: AppEntry, settings: Settings, move options: InstallOptions, paths: InstallPaths, tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { InstallError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    install_app_with_cancel(move entry, settings, move options, paths, tools, flag)?
+}
+
+pub fn install_app_with_cancel(move entry: AppEntry, settings: Settings, move options: InstallOptions, paths: InstallPaths, tools: InstallTools, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { InstallError } {
+    if flag.is_cancelled() {
+        fail InstallError { failure: .Cancelled, message: "Cancelled" }
+    }
     let source_path = entry.file_path.clone()
     if !can_install_file(source_path) {
         fail InstallError { failure: .UnsupportedFile, message: "Not a supported AppImage: ${source_path}" }
@@ -151,7 +167,13 @@ pub fn install_app_with(move entry: AppEntry, settings: Settings, move options: 
 
     let build_logic: UpdateLogic = if update_logic == .Keep && keep_conflict { UpdateLogic.Keep } else { UpdateLogic.Replace }
     let md5 = if build_logic == .Keep && version.is_empty() {
-        file_md5_or_empty(source_path)
+        let digest = try {
+            file_md5_cancellable(source_path, flag)?
+        } catch {
+            std.sys.IoError { .. } => fail InstallError { failure: .Io, message: "Cannot read AppImage: ${source_path}" }
+            CancelError { .. } => fail InstallError { failure: .Cancelled, message: "Cancelled" }
+        }
+        digest
     } else {
         ""
     }
@@ -217,7 +239,17 @@ pub fn install_app_with(move entry: AppEntry, settings: Settings, move options: 
 
     let temp_app = seeded_sibling(dest_appimage_path, "app")
     staged.push(temp_app.clone())
-    if !copy_file_ok(source_path, temp_app) {
+    let app_copied = try {
+        copy_file_cancellable(source_path, temp_app, flag)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        CancelError { .. } => {
+            rollback_install(installed, backups, staged, config_snapshot)
+            fail InstallError { failure: .Cancelled, message: "Cancelled" }
+        }
+    }
+    if !app_copied {
         rollback_install(installed, backups, staged, config_snapshot)
         fail InstallError { failure: .Io, message: "Cannot copy AppImage to destination: ${dest_appimage_path}" }
     }
@@ -230,7 +262,17 @@ pub fn install_app_with(move entry: AppEntry, settings: Settings, move options: 
     if has_icon_dest {
         temp_icon = seeded_sibling(icon_dest_path, "icon")
         staged.push(temp_icon.clone())
-        if !copy_file_ok(icon_source_path, temp_icon) {
+        let icon_copied = try {
+            copy_file_cancellable(icon_source_path, temp_icon, flag)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            CancelError { .. } => {
+                rollback_install(installed, backups, staged, config_snapshot)
+                fail InstallError { failure: .Cancelled, message: "Cancelled" }
+            }
+        }
+        if !icon_copied {
             rollback_install(installed, backups, staged, config_snapshot)
             fail InstallError { failure: .Io, message: "Cannot copy app icon: ${icon_dest_path}" }
         }
@@ -251,6 +293,10 @@ pub fn install_app_with(move entry: AppEntry, settings: Settings, move options: 
     }
     if old_icon_cleanup is .Some(old_icon) {
         push_unique_path(mut backup_targets, old_icon)
+    }
+    if flag.is_cancelled() {
+        rollback_install(installed, backups, staged, config_snapshot)
+        fail InstallError { failure: .Cancelled, message: "Cancelled" }
     }
     for target in backup_targets {
         if !backup_path_ok(target, mut backups) {
@@ -380,6 +426,10 @@ priv fn file_md5_or_empty(path: str) -> str needs { std.sys.Fs } {
     hash_file(path, .Md5) catch {
         std.sys.IoError { .. } => return ""
     }
+}
+
+priv fn file_md5_cancellable(path: str, flag: CancelFlag) -> str needs { std.sys.Fs } fails { std.sys.IoError, CancelError } {
+    hash_file_cancellable(path, .Md5, flag)?
 }
 
 priv fn install_base_name(path: str) -> str {
@@ -602,7 +652,7 @@ priv fn backup_path_ok(path: str, mut backups: Vec<Backup>) -> bool needs { std.
     true
 }
 
-priv fn set_app_config_ok(path: str, app_path: str, config: AppConfig) -> bool needs { std.sys.Fs } {
+priv fn set_app_config_ok(path: str, app_path: str, config: AppConfig) -> bool needs { std.sys.Fs, std.sys.Clock } {
     set_app_config(path, app_path, config) catch { std.sys.IoError { .. } => return false }
     true
 }

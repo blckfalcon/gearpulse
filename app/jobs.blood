@@ -1,0 +1,697 @@
+namespace gearpulse.app
+
+pub const JOB_POLL_MS: i64 = 30i64
+
+pub enum JobRequest {
+    RefreshInstalled { settings: gearpulse.core.Settings }
+    PreviewHashes { path: str }
+    PreviewMetadata { entry: gearpulse.core.AppEntry, settings: gearpulse.core.Settings }
+    PreviewFile { path: str, folder: str }
+    OpenLocalFile { path: str, folder: str, from_file: bool }
+    Install { entry: gearpulse.core.AppEntry, settings: gearpulse.core.Settings, options: gearpulse.core.InstallOptions }
+    ReloadMetadata { entry: gearpulse.core.AppEntry, settings: gearpulse.core.Settings }
+    Uninstall { entry: gearpulse.core.AppEntry, options: gearpulse.core.UninstallOptions }
+    Launch { entry: gearpulse.core.AppEntry }
+    OpenPath { path: str, opener: str, title: str }
+    OpenUrl { url: str, opener: str, title: str }
+    ValidateFolder { path: str }
+    PickFolder { tools: gearpulse.core.FolderPickerTools }
+    SaveArgs { entry: gearpulse.core.AppEntry, raw: str }
+    SaveWebsite { entry: gearpulse.core.AppEntry, raw: str }
+    SaveEnv { entry: gearpulse.core.AppEntry, variables: Vec<str> }
+    SaveSettings { settings: gearpulse.core.Settings }
+    LoadIcon { entry: gearpulse.core.AppEntry }
+}
+
+pub enum JobOutcome {
+    Noop
+    Refreshed {
+        apps: Vec<gearpulse.core.AppEntry>
+        appimages_dir: str
+        host_arch: gearpulse.core.Arch
+    }
+    PreviewHashes { path: str, meta: Option<gearpulse.core.AppImageMetadata> }
+    PreviewMetadata { path: str, entry: Option<gearpulse.core.AppEntry> }
+    PreviewFile { path: str, preview: Option<gearpulse.core.LocalFilePreview> }
+    LocalFileOpened { path: str, from_file: bool, preview: Option<gearpulse.core.LocalFilePreview> }
+    Installed { entry: Option<gearpulse.core.AppEntry> }
+    Reloaded { path: str, entry: Option<gearpulse.core.AppEntry> }
+    Uninstalled { path: str, entry: Option<gearpulse.core.AppEntry> }
+    Launched { path: str, outcome: Option<gearpulse.core.LaunchOutcome> }
+    OpenFinished { path: str, title: str }
+    FolderValidated { folder: Option<str> }
+    FolderPicked { pick: gearpulse.core.FolderPick }
+    ArgsSaved { path: str, entry: Option<gearpulse.core.AppEntry> }
+    WebsiteSaved { path: str, url: str }
+    EnvSaved { path: str, entry: Option<gearpulse.core.AppEntry> }
+    SettingsSaved { settings: gearpulse.core.Settings }
+    IconLoaded { path: str, signature: str, data: Option<gearpulse.core.IconData> }
+}
+
+pub struct JobEvent {
+    pub id: u64 = 0u64
+    pub ok: bool = true
+    pub cancelled: bool = false
+    pub error: str = ""
+    pub outcome: JobOutcome
+}
+
+pub service Jobs {
+    fn submit(request: JobRequest, env: std.sys.EnvMap) -> u64
+    fn cancel(id: u64) -> ()
+    fn cancel_all() -> ()
+    fn poll() -> Vec<JobEvent>
+    fn pending() -> u64
+    fn run_next() -> bool
+    fn shutdown() -> ()
+}
+
+priv fn ok_event(move outcome: JobOutcome) -> JobEvent {
+    JobEvent { outcome }
+}
+
+priv fn error_event(move outcome: JobOutcome, move message: str) -> JobEvent {
+    JobEvent { ok: false, error: message, outcome }
+}
+
+priv fn cancelled_event(move outcome: JobOutcome) -> JobEvent {
+    JobEvent { ok: false, cancelled: true, error: "Cancelled", outcome }
+}
+
+priv fn empty_refreshed() -> JobOutcome {
+    .Refreshed {
+        apps: []
+        appimages_dir: ""
+        host_arch: .Unknown
+    }
+}
+
+priv fn execute_job(move request: JobRequest, flag: gearpulse.core.CancelFlag) -> JobEvent needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if flag.is_cancelled() {
+        let empty: JobOutcome = match move request {
+            .RefreshInstalled { .. } => empty_refreshed()
+            .PreviewHashes { path } => .PreviewHashes { path, meta: .None }
+            .PreviewMetadata { entry, .. } => .PreviewMetadata { path: entry.file_path.clone(), entry: .None }
+            .PreviewFile { path, .. } => .PreviewFile { path, preview: .None }
+            .OpenLocalFile { path, from_file, .. } => .LocalFileOpened { path, from_file, preview: .None }
+            .Install { .. } => .Installed { entry: .None }
+            .ReloadMetadata { entry, .. } => .Reloaded { path: entry.file_path.clone(), entry: .None }
+            .Uninstall { entry, .. } => .Uninstalled { path: entry.file_path.clone(), entry: .None }
+            .Launch { entry } => .Launched { path: entry.file_path.clone(), outcome: .None }
+            .OpenPath { path, title, .. } => .OpenFinished { path, title }
+            .OpenUrl { url, title } => .OpenFinished { path: url, title }
+            .ValidateFolder { .. } => .FolderValidated { folder: .None }
+            .PickFolder { .. } => .FolderPicked { pick: .Cancelled }
+            .SaveArgs { entry, .. } => .ArgsSaved { path: entry.file_path.clone(), entry: .None }
+            .SaveWebsite { entry, .. } => .WebsiteSaved { path: entry.file_path.clone(), url: "" }
+            .SaveEnv { entry, .. } => .EnvSaved { path: entry.file_path.clone(), entry: .None }
+            .SaveSettings { settings } => .SettingsSaved { settings }
+            .LoadIcon { entry } => .IconLoaded { path: entry.file_path.clone(), signature: app_icon_signature(entry), data: .None }
+        }
+        return cancelled_event(empty)
+    }
+    match move request {
+        .RefreshInstalled { settings } => {
+            let dir = gearpulse.core.expand_tilde(settings.appimages_default_folder)
+            let arch = gearpulse.core.host_arch()
+            let apps = gearpulse.core.list_installed_for_settings(settings)
+            ok_event(.Refreshed { apps, appimages_dir: dir, host_arch: arch })
+        }
+        .PreviewHashes { path } => {
+            let meta = try {
+                Option.Some(gearpulse.core.inspect_appimage_cancellable(path, true, flag)?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    return error_event(.PreviewHashes { path: path.clone(), meta: .None }, "Cannot read ${path}: ${std.sys.IoKind.message(kind)}")
+                }
+                gearpulse.core.CancelError { .. } => {
+                    return cancelled_event(.PreviewHashes { path, meta: .None })
+                }
+            }
+            ok_event(.PreviewHashes { path, meta })
+        }
+        .PreviewMetadata { entry, settings } => {
+            let path = entry.file_path.clone()
+            let updated = try {
+                gearpulse.core.load_preview_metadata_cancel(entry, settings, flag)?
+            } catch {
+                gearpulse.core.ExtractError { failure, message } => {
+                    if failure is .Cancelled {
+                        return cancelled_event(.PreviewMetadata { path, entry: .None })
+                    }
+                    return error_event(.PreviewMetadata { path, entry: .None }, message)
+                }
+            }
+            ok_event(.PreviewMetadata { path, entry: .Some(updated) })
+        }
+        .PreviewFile { path, folder } => {
+            let preview = try {
+                Option.Some(gearpulse.core.preview_local_file(path, folder)?)
+            } catch {
+                gearpulse.core.UnsupportedFile { .. } => .None
+                std.sys.IoError { .. } => .None
+            }
+            ok_event(.PreviewFile { path, preview })
+        }
+        .OpenLocalFile { path, folder, from_file } => {
+            let preview = try {
+                Option.Some(gearpulse.core.preview_local_file(path, folder)?)
+            } catch {
+                gearpulse.core.UnsupportedFile { .. } => {
+                    return error_event(.LocalFileOpened { path: path.clone(), from_file, preview: .None }, "Not a supported AppImage: ${path}")
+                }
+                std.sys.IoError { kind, .. } => {
+                    return error_event(.LocalFileOpened { path: path.clone(), from_file, preview: .None }, "Cannot read file ${path}: ${std.sys.IoKind.message(kind)}")
+                }
+            }
+            ok_event(.LocalFileOpened { path, from_file, preview })
+        }
+        .Install { entry, settings, options } => {
+            let updated = try {
+                gearpulse.core.install_app_cancel(entry, settings, options, flag)?
+            } catch {
+                gearpulse.core.InstallError { failure, message } => {
+                    if failure is .Cancelled {
+                        return cancelled_event(.Installed { entry: .None })
+                    }
+                    return error_event(.Installed { entry: .None }, message)
+                }
+            }
+            ok_event(.Installed { entry: .Some(updated) })
+        }
+        .ReloadMetadata { entry, settings } => {
+            let path = entry.file_path.clone()
+            let updated = try {
+                gearpulse.core.reload_metadata_cancel(entry, settings, flag)?
+            } catch {
+                gearpulse.core.EditError { failure, message } => {
+                    if failure is .Cancelled {
+                        return cancelled_event(.Reloaded { path, entry: .None })
+                    }
+                    return error_event(.Reloaded { path, entry: .None }, message)
+                }
+            }
+            ok_event(.Reloaded { path, entry: .Some(updated) })
+        }
+        .Uninstall { entry, options } => {
+            let path = entry.file_path.clone()
+            let removed = try {
+                gearpulse.core.uninstall_app_cancel(entry, options, flag)?
+            } catch {
+                gearpulse.core.UninstallError { failure, message } => {
+                    if failure is .Cancelled {
+                        return cancelled_event(.Uninstalled { path, entry: .None })
+                    }
+                    return error_event(.Uninstalled { path, entry: .None }, message)
+                }
+            }
+            ok_event(.Uninstalled { path, entry: .Some(removed) })
+        }
+        .Launch { entry } => {
+            let path = entry.file_path.clone()
+            let outcome = try {
+                Option.Some(gearpulse.core.run_app(entry)?)
+            } catch {
+                gearpulse.core.LaunchError { message, .. } => {
+                    return error_event(.Launched { path, outcome: .None }, message)
+                }
+            }
+            if flag.is_cancelled() {
+                return cancelled_event(.Launched { path, outcome: .None })
+            }
+            ok_event(.Launched { path, outcome })
+        }
+        .OpenPath { path, opener, title } => {
+            try {
+                gearpulse.core.open_path_with(path, opener)?
+            } catch {
+                gearpulse.core.OpenError { message, .. } => {
+                    return error_event(.OpenFinished { path: path.clone(), title: title.clone() }, message)
+                }
+            }
+            ok_event(.OpenFinished { path, title })
+        }
+        .OpenUrl { url, opener, title } => {
+            try {
+                gearpulse.core.open_url_with(url, opener)?
+            } catch {
+                gearpulse.core.OpenError { message, .. } => {
+                    return error_event(.OpenFinished { path: url.clone(), title: title.clone() }, message)
+                }
+            }
+            ok_event(.OpenFinished { path: url, title })
+        }
+        .ValidateFolder { path } => {
+            let folder = try {
+                Option.Some(gearpulse.core.validate_folder(path)?)
+            } catch {
+                gearpulse.core.FolderError { message } => {
+                    return error_event(.FolderValidated { folder: .None }, message)
+                }
+            }
+            ok_event(.FolderValidated { folder })
+        }
+        .PickFolder { tools } => {
+            let pick = gearpulse.core.pick_folder_with_cancel(tools, flag)
+            if flag.is_cancelled() {
+                return cancelled_event(.FolderPicked { pick: .Cancelled })
+            }
+            ok_event(.FolderPicked { pick })
+        }
+        .SaveArgs { entry, raw } => {
+            let path = entry.file_path.clone()
+            let updated = try {
+                gearpulse.core.update_exec_arguments(entry, raw)?
+            } catch {
+                gearpulse.core.EditError { message, .. } => {
+                    return error_event(.ArgsSaved { path, entry: .None }, message)
+                }
+            }
+            ok_event(.ArgsSaved { path, entry: .Some(updated) })
+        }
+        .SaveWebsite { entry, raw } => {
+            let path = entry.file_path.clone()
+            let saved = try {
+                gearpulse.core.update_website(entry, raw)?
+            } catch {
+                gearpulse.core.EditError { message, .. } => {
+                    return error_event(.WebsiteSaved { path, url: "" }, message)
+                }
+            }
+            ok_event(.WebsiteSaved { path, url: saved.website })
+        }
+        .SaveEnv { entry, variables } => {
+            let path = entry.file_path.clone()
+            let updated = try {
+                gearpulse.core.update_env_variables(entry, variables)?
+            } catch {
+                gearpulse.core.EditError { message, .. } => {
+                    return error_event(.EnvSaved { path, entry: .None }, message)
+                }
+            }
+            ok_event(.EnvSaved { path, entry: .Some(updated) })
+        }
+        .SaveSettings { settings } => {
+            let path = gearpulse.core.settings_path()
+            try {
+                gearpulse.core.save_settings(path, settings)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    return error_event(.SettingsSaved { settings }, "Cannot write ${path}: ${std.sys.IoKind.message(kind)}")
+                }
+            }
+            ok_event(.SettingsSaved { settings })
+        }
+        .LoadIcon { entry } => {
+            let path = entry.file_path.clone()
+            let signature = app_icon_signature(entry)
+            if flag.is_cancelled() {
+                return cancelled_event(.IconLoaded { path, signature, data: .None })
+            }
+            let roots = gearpulse.core.default_icon_roots()
+            let data = gearpulse.core.load_icon(entry, roots, APP_ICON_PIXEL_SIZE)
+            if flag.is_cancelled() {
+                return cancelled_event(.IconLoaded { path, signature, data: .None })
+            }
+            ok_event(.IconLoaded { path, signature, data })
+        }
+    }
+}
+
+pub const LIVE_WORKER_COUNT: u64 = 4u64
+
+struct JobEnvelope {
+    id: u64
+    request: JobRequest
+    env: std.sys.EnvMap
+    cancel: gearpulse.core.CancelFlag
+}
+
+struct WorkerArg {
+    requests: std.sync.Channel<JobEnvelope>
+    events: std.sync.Sink<JobEvent>
+}
+
+struct ActiveJob {
+    id: u64
+    cancel: gearpulse.core.CancelFlag
+}
+
+pub struct LiveState {
+    priv next: u64
+    priv pending: u64
+    priv senders: Vec<std.sync.Sink<JobEnvelope>>
+    priv handles: Vec<std.sys.Thread<()>>
+    priv active: Vec<ActiveJob>
+    priv events: std.sync.Channel<JobEvent>
+    priv local_events: Vec<JobEvent>
+}
+
+priv fn drop_envelope(move item: JobEnvelope) {
+    gearpulse.core.CancelFlag.release(move item.cancel)
+}
+
+priv fn live_worker_loop(move arg: WorkerArg) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let requests = arg.requests
+    let events = arg.events
+    while true {
+        let envelope = std.sync.Channel.recv(requests) catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        let id = envelope.id
+        let cancel = envelope.cancel
+        let request = envelope.request
+        let env = envelope.env
+        let event = provide { std.sys.Env = std.sys.Env.Fixed(move env) } {
+            execute_job(request, cancel)
+        }
+        let out = event
+        out.id = id
+        match std.sync.Sink.send(events, out) {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+        gearpulse.core.CancelFlag.release(move cancel)
+    }
+    std.sync.Sink.release(move events)
+    std.sync.Channel.close_drain(move requests, |move item| { drop_envelope(item) })
+}
+
+pub fn start_live_jobs() -> std.sync.Mutex<LiveState> needs { std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let events = std.sync.Channel.new<JobEvent>(0u64)
+    let senders: Vec<std.sync.Sink<JobEnvelope>> = Vec.new_linear<std.sync.Sink<JobEnvelope>>()
+    let handles: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let active: Vec<ActiveJob> = Vec.new_linear<ActiveJob>()
+    let local_events: Vec<JobEvent> = []
+    let opts: std.sys.Thread.Options = std.sys.Thread.Options {}
+    let i = 0u64
+    while i < LIVE_WORKER_COUNT {
+        let requests = std.sync.Channel.new<JobEnvelope>(0u64)
+        let sender = std.sync.Channel.sink(requests)
+        let event_sink = std.sync.Channel.sink(events)
+        let arg = WorkerArg { requests, events: event_sink }
+        match std.sys.Thread.spawn(move arg, opts, { move a => live_worker_loop(a) }) {
+            .Ok(handle) => {
+                std.Vec.push_linear(mut senders, sender)
+                std.Vec.push_linear(mut handles, handle)
+            }
+            .Err(err) => {
+                let failed = err.arg
+                std.sync.Sink.release(move failed.events)
+                std.sync.Channel.close_drain(move failed.requests, |move item| { drop_envelope(item) })
+                std.sync.Sink.release(move sender)
+            }
+        }
+        i += 1u64
+    }
+    std.sync.Mutex.new(LiveState {
+        next: 0u64
+        pending: 0u64
+        senders
+        handles
+        active
+        events
+        local_events
+    })
+}
+
+priv fn shutdown_live_state(mut state: LiveState) {
+    for job in std.Vec.view_linear(state.active) {
+        gearpulse.core.CancelFlag.cancel(job.cancel)
+    }
+    while !std.Vec.is_empty_linear(state.senders) {
+        let sender = std.Vec.pop_linear(mut state.senders) catch { std.NotFound { .. } => break }
+        std.sync.Sink.release(move sender)
+    }
+    while !std.Vec.is_empty_linear(state.handles) {
+        let handle = std.Vec.pop_linear(mut state.handles) catch { std.NotFound { .. } => break }
+        std.sys.Thread.join(move handle)
+    }
+    while !std.Vec.is_empty_linear(state.active) {
+        let job = std.Vec.pop_linear(mut state.active) catch { std.NotFound { .. } => break }
+        let ActiveJob { cancel, .. } = job
+        gearpulse.core.CancelFlag.release(move cancel)
+    }
+    state.pending = 0u64
+}
+
+priv fn release_active_job(move job: ActiveJob) {
+    let ActiveJob { cancel, .. } = job
+    gearpulse.core.CancelFlag.release(move cancel)
+}
+
+priv fn release_sender(move sender: std.sync.Sink<JobEnvelope>) {
+    std.sync.Sink.release(move sender)
+}
+
+priv fn join_worker(move handle: std.sys.Thread<()>) {
+    std.sys.Thread.join(move handle)
+}
+
+priv fn live_state_cleanup(move state: std.sync.Mutex<LiveState>) {
+    let inner = std.sync.Mutex.into_inner(move state)
+    let LiveState { senders, handles, active, events, .. } = inner
+    for job in std.Vec.view_linear(active) {
+        gearpulse.core.CancelFlag.cancel(job.cancel)
+    }
+    std.Vec.drain_with(move senders, |move sender| { release_sender(sender) })
+    std.Vec.drain_with(move handles, |move handle| { join_worker(handle) })
+    std.Vec.drain_with(move active, |move job| { release_active_job(job) })
+    std.sync.Channel.release(move events)
+}
+
+pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
+    defer live_state_cleanup(move state)
+    fn submit(request: JobRequest, env: std.sys.EnvMap) -> u64 {
+        state.with { mut st =>
+            st.next += 1u64
+            let id = st.next
+            if std.Vec.is_empty_linear(st.senders) {
+                st.local_events.push(JobEvent {
+                    id
+                    ok: false
+                    error: "No background workers available"
+                    outcome: .Noop
+                })
+                return id
+            }
+            let cancel = gearpulse.core.CancelFlag.new()
+            let envelope = JobEnvelope {
+                id
+                request: request.clone()
+                env: env.clone()
+                cancel: cancel.share()
+            }
+            let popped: Option<std.sync.Sink<JobEnvelope>> = try {
+                Option.Some(std.Vec.pop_linear(mut st.senders)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            let sender = match popped {
+                .Some(found) => found
+                .None => {
+                    drop_envelope(envelope)
+                    gearpulse.core.CancelFlag.release(move cancel)
+                    return id
+                }
+            }
+            let sent = std.sync.Sink.try_send(sender, move envelope)
+            std.Vec.push_linear(mut st.senders, sender)
+            match sent {
+                .Ok(()) => {
+                    std.Vec.push_linear(mut st.active, ActiveJob { id, cancel })
+                    st.pending += 1u64
+                }
+                .Err(.Full { item }) => {
+                    let failed = item
+                    gearpulse.core.CancelFlag.release(move failed.cancel)
+                    gearpulse.core.CancelFlag.release(move cancel)
+                    st.local_events.push(JobEvent {
+                        id
+                        ok: false
+                        error: "Background job queue is full"
+                        outcome: .Noop
+                    })
+                }
+                .Err(.Closed { item }) => {
+                    let failed = item
+                    gearpulse.core.CancelFlag.release(move failed.cancel)
+                    gearpulse.core.CancelFlag.release(move cancel)
+                    st.local_events.push(JobEvent {
+                        id
+                        ok: false
+                        error: "Background workers are not running"
+                        outcome: .Noop
+                    })
+                }
+            }
+            id
+        }
+    }
+    fn cancel(id: u64) {
+        state.with { st =>
+            for job in std.Vec.view_linear(st.active) {
+                if job.id == id {
+                    gearpulse.core.CancelFlag.cancel(job.cancel)
+                }
+            }
+        }
+    }
+    fn cancel_all() {
+        state.with { st =>
+            for job in std.Vec.view_linear(st.active) {
+                gearpulse.core.CancelFlag.cancel(job.cancel)
+            }
+        }
+    }
+    fn poll() -> Vec<JobEvent> {
+        let out: Vec<JobEvent> = []
+        state.with { mut st =>
+            for i in 0..st.local_events.len() {
+                out.push(st.local_events[i].clone())
+            }
+            st.local_events.clear()
+            while true {
+                let next = std.sync.Channel.try_recv(st.events)
+                match move next {
+                    .Ok(event) => {
+                        if st.pending > 0u64 { st.pending -= 1u64 }
+                        out.push(event.clone())
+                    }
+                    .Err(.Empty) => break
+                    .Err(.Closed) => break
+                }
+            }
+            let keep = Vec.new_linear<ActiveJob>()
+            let count = std.Vec.len_linear(st.active)
+            let k = 0u64
+            while k < count {
+                let job = std.Vec.pop_linear(mut st.active) catch { std.NotFound { .. } => break }
+                let done = for event in out {
+                    if event.id == job.id { break true }
+                } else {
+                    false
+                }
+                if done {
+                    let ActiveJob { cancel, .. } = job
+                    gearpulse.core.CancelFlag.release(move cancel)
+                } else {
+                    std.Vec.push_linear(mut keep, job)
+                }
+                k += 1u64
+            }
+            let old_active = std.mem.replace(mut st.active, move keep)
+            std.Vec.drain_with(move old_active, |move job| { release_active_job(job) })
+        }
+        out
+    }
+    fn pending() -> u64 {
+        state.with { st => st.pending }
+    }
+    fn run_next() -> bool {
+        false
+    }
+    fn shutdown() {
+        state.with { mut st =>
+            shutdown_live_state(mut st)
+        }
+    }
+}
+
+struct ManualJob {
+    id: u64
+    request: JobRequest
+    env: std.sys.EnvMap
+}
+
+struct ManualState {
+    next: u64 = 0u64
+    queue: Vec<ManualJob> = []
+    events: Vec<JobEvent> = []
+    cancelled: Vec<u64> = []
+}
+
+priv fn manual_cleanup(move state: std.sync.Mutex<ManualState>) {
+    let _inner = std.sync.Mutex.into_inner(move state)
+}
+
+pub layer Jobs.Manual: Jobs needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let state: std.sync.Mutex<ManualState> = std.sync.Mutex.new(ManualState {})
+    defer manual_cleanup(move state)
+    fn submit(request: JobRequest, env: std.sys.EnvMap) -> u64 {
+        let id = state.with { mut st =>
+            st.next += 1u64
+            let found_id = st.next
+            st.queue.push(ManualJob { id: found_id, request: request.clone(), env: env.clone() })
+            found_id
+        }
+        id
+    }
+    fn cancel(id: u64) {
+        state.with { mut st =>
+            st.cancelled.push(id)
+        }
+    }
+    fn cancel_all() {
+        state.with { mut st =>
+            for job in st.queue {
+                st.cancelled.push(job.id)
+            }
+        }
+    }
+    fn poll() -> Vec<JobEvent> {
+        let out: Vec<JobEvent> = []
+        state.with { mut st =>
+            for i in 0..st.events.len() {
+                out.push(st.events[i].clone())
+            }
+            st.events.clear()
+        }
+        out
+    }
+    fn pending() -> u64 {
+        state.with { st => st.queue.len() }
+    }
+    fn run_next() -> bool {
+        let next_job: Option<ManualJob> = state.with { mut st =>
+            let maybe = try {
+                Option.Some(st.queue.remove(0u64)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            maybe
+        }
+        let job = match next_job {
+            .Some(found) => found
+            .None => return false
+        }
+        let is_cancelled = state.with { st =>
+            let found = false
+            for id in st.cancelled {
+                if id == job.id { found = true }
+            }
+            found
+        }
+        let flag = gearpulse.core.CancelFlag.new()
+        if is_cancelled {
+            gearpulse.core.CancelFlag.cancel(flag)
+        }
+        let job_id = job.id
+        let event = provide { std.sys.Env = std.sys.Env.Fixed(job.env) } {
+            execute_job(job.request, flag)
+        }
+        event.id = job_id
+        gearpulse.core.CancelFlag.release(move flag)
+        state.with { mut st =>
+            st.events.push(event)
+        }
+        true
+    }
+    fn shutdown() {
+        state.with { mut st =>
+            st.queue.clear()
+            st.events.clear()
+            st.cancelled.clear()
+        }
+    }
+}

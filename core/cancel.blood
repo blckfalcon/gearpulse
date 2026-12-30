@@ -1,0 +1,57 @@
+namespace gearpulse.core
+
+@derive(Eq, Show)
+pub struct CancelError {
+    pub message: str
+}
+
+pub linear struct CancelFlag {
+    priv cell: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn CancelFlag.new() -> CancelFlag {
+    CancelFlag { cell: std.sync.Shared.new_atomic<u64>(0u64) }
+}
+
+pub fn CancelFlag.share(flag: CancelFlag) -> CancelFlag {
+    CancelFlag { cell: std.sync.Shared.share(flag.cell) }
+}
+
+pub fn CancelFlag.cancel(flag: CancelFlag) {
+    flag.cell.with { a => a.store(1u64, std.sync.Ordering.Release) }
+}
+
+pub fn CancelFlag.is_cancelled(flag: CancelFlag) -> bool {
+    flag.cell.with { a => a.load(std.sync.Ordering.Acquire) != 0u64 }
+}
+
+pub fn CancelFlag.release(move flag: CancelFlag) {
+    let CancelFlag { cell } = flag
+    std.sync.Shared.release_atomic(move cell)
+}
+
+pub fn cancel_error() -> CancelError {
+    CancelError { message: "Cancelled" }
+}
+
+pub fn check_cancelled(flag: CancelFlag) -> () fails { CancelError } {
+    if flag.is_cancelled() { fail cancel_error() }
+}
+
+pub fn copy_file_cancellable(from: str, to: str, flag: CancelFlag) -> () needs { std.sys.Fs } fails { std.sys.IoError, CancelError } {
+    check_cancelled(flag)?
+    let src = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(src)
+    let dst = std.sys.Fs.open(to, .CreateNew)?
+    defer std.sys.Fs.close_quiet(dst)
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let offset = 0u64
+    while true {
+        check_cancelled(flag)?
+        chunk.clear()
+        let n = std.sys.Fs.read_at(src, offset, 65536u64, mut chunk)?
+        if n == 0u64 { break }
+        std.sys.Fs.write_all(dst, chunk.view_of())?
+        offset += n
+    }
+}

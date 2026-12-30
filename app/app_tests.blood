@@ -1,7 +1,48 @@
 namespace gearpulse.app
 
-priv fn scene_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } {
+priv fn pump_manual_jobs(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, Jobs } {
+    let progressed = true
+    while progressed {
+        let ran = false
+        while true {
+            if !Jobs.run_next() { break }
+            ran = true
+        }
+        if ran {
+            on(mut s, .PollJobs, mut cmds)
+        }
+        progressed = ran || Jobs.pending() > 0u64
+    }
+}
+
+priv fn pump_one_manual_job(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, Jobs } {
+    let ran = Jobs.run_next()
+    if ran {
+        on(mut s, .PollJobs, mut cmds)
+    }
+    ran
+}
+
+priv fn pump_until_multi_loaded(mut s: State, mut cmds: ui.Cmds<Msg>, target: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, Jobs } {
+    while s.multi.loaded < target {
+        if !pump_one_manual_job(mut s, mut cmds) { break }
+    }
+}
+
+priv fn pump_until_multi_installed(mut s: State, mut cmds: ui.Cmds<Msg>, target: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, Jobs } {
+    while s.multi.installing && s.multi.install_done < target {
+        if !pump_one_manual_job(mut s, mut cmds) { break }
+    }
+}
+
+priv fn scene_on_deferred(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, Jobs } {
     on(mut s, move msg, mut cmds)
+    move cmds
+}
+
+priv fn scene_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, Jobs } {
+    on(mut s, move msg, mut cmds)
+    pump_manual_jobs(mut s, mut cmds)
     move cmds
 }
 
@@ -54,7 +95,7 @@ priv fn check_updates_id() -> ui.Id {
     ui.key("root").child("main").child("installed").child("toolbar").child("check_updates")
 }
 
-priv fn send_key(mut w: ui.Scene<Msg>, mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } {
+priv fn send_key(mut w: ui.Scene<Msg>, mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, Jobs } {
     w.input_with(mut s, .Key { key, mods }, draw, scene_on)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
@@ -143,7 +184,7 @@ test "shell draws the installed heading, actions and empty state" {
 }
 
 test "menu opens, closes with Escape, and routes to preferences" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State {}
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -172,7 +213,7 @@ test "menu opens, closes with Escape, and routes to preferences" {
 }
 
 test "about dialog opens from the menu and closes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State {}
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -193,7 +234,7 @@ test "about dialog opens from the menu and closes" {
 }
 
 test "search button opens the filter bar" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State {}
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -256,7 +297,7 @@ test "default appearance is dark and blood-themed" {
 }
 
 test "button labels are optically centered with cap trim" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State {}
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -364,7 +405,7 @@ test "icon cache signatures change when reloaded metadata changes version or ico
     let new_signature = app_icon_signature(reloaded)
     assert old_signature != new_signature
 
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, Jobs = Jobs.Manual, ui.WindowHost } {
         let s = State { apps: [application] }
         s.icons.insert("/a/demo.AppImage", IconTexture {
             signature: old_signature
@@ -434,7 +475,7 @@ test "every route draws its header title and back control" {
 }
 
 test "selecting an app pushes details and back returns through the history stack" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State { apps: sample_apps() }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -475,7 +516,7 @@ test "selecting an app pushes details and back returns through the history stack
 }
 
 test "menu routes tutorial and disabled log action stays inert" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State {}
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -493,7 +534,7 @@ test "menu routes tutorial and disabled log action stays inert" {
 }
 
 test "shortcuts drive search, preferences, welcome, back and quit" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State {
             apps: sample_apps()
             screen: .Preferences
@@ -532,7 +573,7 @@ test "shortcuts drive search, preferences, welcome, back and quit" {
 }
 
 test "escape follows modal, menu, search, back priority" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State { modal: .Some(.About), menu_open: true, search_open: true }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -570,7 +611,7 @@ test "escape follows modal, menu, search, back priority" {
 }
 
 test "modal isolates background shortcuts and actions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State { apps: sample_apps(), modal: .Some(.About) }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -598,7 +639,7 @@ test "modal isolates background shortcuts and actions" {
 }
 
 test "unwired controls are disabled without placeholder toasts" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State { apps: sample_apps() }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -621,7 +662,7 @@ test "unwired controls are disabled without placeholder toasts" {
 
 
 test "open button and Ctrl+O choose files from the installed screen" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-open")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -725,9 +766,9 @@ printf '%s\n' '__OUT__'
             }
             send_key(mut w_multi, mut multi_mut, .Char { ch: 'o' }, ctrl)
             assert multi_mut.screen is .MultiInstall
-            assert multi_mut.pending_local_files.len() == 2u64
-            assert multi_mut.pending_local_files[0u64] == single
-            assert multi_mut.pending_local_files[1u64] == second
+            assert multi_mut.pending_local_files.is_empty()
+            assert multi_mut.multi.items.len() == 2u64
+            assert !multi_mut.multi.loading
 
             let cancel_tool = std.path.join(root, "pick-cancel")
             write_script(cancel_tool, "#!/bin/sh\nexit 1\n")?
@@ -785,7 +826,7 @@ printf '%s\n' '__OUT__'
 }
 
 test "toast queue shows one toast at a time and schedules timers" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State {}
         let cmds = ui.Cmds.new<Msg>()
         notify(mut s, mut cmds, "first")
@@ -823,7 +864,7 @@ test "toast queue shows one toast at a time and schedules timers" {
 }
 
 test "window size settings clamp, update and persist on close" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State { settings: gearpulse.core.Settings { window_width: 900u32, window_height: 650u32 } }
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .WindowChanged { width: 1000u32, height: 500u32 }, mut cmds)
@@ -848,7 +889,7 @@ test "window size settings clamp, update and persist on close" {
 }
 
 test "refresh_installed loads sorted fixture apps and follows settings folder changes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-refresh")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -896,6 +937,7 @@ test "refresh_installed loads sorted fixture apps and follows settings folder ch
             s.settings.appimages_default_folder = "~/AppsB"
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .RefreshInstalled, mut cmds)
+            pump_manual_jobs(mut s, mut cmds)
             assert s.appimages_dir == folder_b
             assert s.apps.len() == 1u64
             assert s.apps[0].name == "Beta"
@@ -905,7 +947,7 @@ test "refresh_installed loads sorted fixture apps and follows settings folder ch
 }
 
 test "long row text ellipsizes and narrow resize keeps controls inside the viewport" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let long_name = "Mozilla Firefox Developer Edition Nightly Build With A Very Long Name That Exceeds Row Space"
         let long_desc = "A privacy focused browser with many extensions and a description that keeps going well beyond the text column width of the installed apps list row"
         let apps: Vec<gearpulse.core.AppEntry> = [
@@ -956,7 +998,7 @@ test "update badge renders only for apps in the update set" {
 }
 
 test "search miss shows no-results state distinct from the empty state and focuses the field" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State { apps: sample_apps() }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -991,7 +1033,7 @@ test "search miss shows no-results state distinct from the empty state and focus
 }
 
 test "large installed list scrolls and keeps stable scene size across resize" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let apps: Vec<gearpulse.core.AppEntry> = []
         for i in 0..120u64 {
             apps.push(gearpulse.core.AppEntry {
@@ -1144,7 +1186,7 @@ priv fn write_script(path: str, content: str) -> () needs { std.sys.Fs } fails {
 }
 
 test "details screen renders identity pills actions and rows for installed app" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let app = gearpulse.core.AppEntry {
             name: "LibreWolf"
             description: "A privacy-focused browser"
@@ -1262,7 +1304,7 @@ test "details banners show arch mismatch and external folder states" {
 }
 
 test "details terminal app label disables launch and launch guard reports errors" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let app = gearpulse.core.AppEntry {
             name: "CliTool"
             file_path: "/opt/cli.AppImage"
@@ -1303,7 +1345,7 @@ test "details terminal app label disables launch and launch guard reports errors
 }
 
 test "details remove confirm dialog cancels and confirmed removal returns home" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-remove")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1379,7 +1421,7 @@ test "details remove confirm dialog cancels and confirmed removal returns home" 
 }
 
 test "details reload and open-folder failures surface error dialogs" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-details-errors")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1431,7 +1473,7 @@ test "details reload and open-folder failures surface error dialogs" {
 }
 
 test "details launch failure opens an error dialog with a close action" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-launch-error")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1476,7 +1518,7 @@ test "details launch failure opens an error dialog with a close action" {
 }
 
 test "details update button drives progress cancel finish and failure states" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let path = "/home/u/AppImages/librewolf.appimage"
         let s = State {
             apps: sample_apps()
@@ -1543,7 +1585,7 @@ test "details update button drives progress cancel finish and failure states" {
 }
 
 test "arguments editor saves explicitly on button or Enter and keeps invalid input off disk" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-args")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1615,7 +1657,7 @@ test "arguments editor saves explicitly on button or Enter and keeps invalid inp
 }
 
 test "website editor validates saves on button or Enter and opens the current URL" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-website")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1714,7 +1756,7 @@ exit 0
 }
 
 test "environment variables editor stages changes validates duplicates and saves atomically" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-env")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1830,6 +1872,7 @@ test "environment variables editor stages changes validates duplicates and saves
             on(mut s, .SetEnvValue { index: 0u64, row: 0u64, text: "2" }, mut cmds)
             assert s.env_rows.len() == 2u64
             on(mut s, .SaveEnv { index: 0u64 }, mut cmds)
+            pump_manual_jobs(mut s, mut cmds)
             assert s.env_rows.len() == 1u64
             assert s.apps[0u64].env_variables[0u64] == "BAR=2"
             let final_desktop = gearpulse.core.parse_desktop_entry(std.sys.Fs.read_text(desktop_path)?)
@@ -1891,7 +1934,7 @@ priv fn preview_state(name: str, path: str, trusted: bool) -> State {
 }
 
 test "local preview opens untrusted with spinner and computes hashes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1937,6 +1980,7 @@ test "local preview opens untrusted with spinner and computes hashes" {
 
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .LoadPreviewHashes, mut cmds)
+            pump_manual_jobs(mut s, mut cmds)
             assert !s.preview.loading_hashes && s.preview.hashes_loaded
             let expected_md5 = gearpulse.core.hash_file(app_path, .Md5)?
             let expected_sha1 = gearpulse.core.hash_file(app_path, .Sha1)?
@@ -1952,6 +1996,7 @@ test "local preview opens untrusted with spinner and computes hashes" {
             assert !s2.from_file && !s2.minimal_ui
             let cmds2 = ui.Cmds.new<Msg>()
             on(mut s2, .LoadPreviewHashes, mut cmds2)
+            pump_manual_jobs(mut s2, mut cmds2)
             let w2 = render(s2, 700.0, 700.0)
             let texts2 = painted_texts(w2)
             assert has_text(texts2, "Path")
@@ -1973,7 +2018,7 @@ test "local preview opens untrusted with spinner and computes hashes" {
 }
 
 test "preview unlock starts metadata load shows spinner and reports extractor failure" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-unlock")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1995,11 +2040,12 @@ test "preview unlock starts metadata load shows spinner and reports extractor fa
             assert open_local_file(mut s, app_path, false)
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .LoadPreviewHashes, mut cmds)
+            pump_manual_jobs(mut s, mut cmds)
             assert s.preview.hashes_loaded
 
             let w = render(s, 700.0, 700.0)
             assert has_text(painted_texts(w), "Unlock")
-            w.input_with(mut s, .Activate { id: preview_unlock_id() }, draw, scene_on)
+            w.input_with(mut s, .Activate { id: preview_unlock_id() }, draw, scene_on_deferred)
             assert s.preview.entry.trusted
             assert s.preview.loading_metadata
             assert s.modal is .None
@@ -2012,7 +2058,7 @@ test "preview unlock starts metadata load shows spinner and reports extractor fa
             w_load.input_with(mut s, .Activate { id: preview_install_id() }, draw, scene_on)
             assert s.preview.active && s.preview.entry.status is .NotInstalled && s.modal is .None
 
-            on(mut s, .LoadPreviewMetadata, mut cmds)
+            pump_manual_jobs(mut s, mut cmds)
             assert s.preview.metadata_loaded && !s.preview.loading_metadata
             assert s.modal is .Some(.Error)
             assert s.error_title == "Cannot load app metadata"
@@ -2031,7 +2077,7 @@ test "preview unlock starts metadata load shows spinner and reports extractor fa
 }
 
 test "trusted preview renders loaded metadata and enabled actions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = preview_state("Demo Desktop", "/home/u/AppImages/demo.AppImage", true)
         s.preview.entry.description = "Loaded comment"
         s.preview.entry.version = .Some("2.5.0")
@@ -2070,7 +2116,7 @@ test "trusted preview renders loaded metadata and enabled actions" {
 }
 
 test "preview launch guard rejects untrusted and terminal entries" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let path = "/tmp/Preview.AppImage"
         let s = preview_state("Preview", path, false)
         let cmds = ui.Cmds.new<Msg>()
@@ -2088,7 +2134,7 @@ test "preview launch guard rejects untrusted and terminal entries" {
 }
 
 test "preview conflict cancels keeps both and installs into compact installed details" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-conflict")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2206,7 +2252,7 @@ test "preview conflict cancels keeps both and installs into compact installed de
 }
 
 test "preview replace branch updates existing app in place" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-replace")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2275,7 +2321,7 @@ test "preview replace branch updates existing app in place" {
 }
 
 test "preview install failure restores state and reports the error" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-install-error")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2323,7 +2369,7 @@ test "positional args and local file open routing" {
     assert flagged.len() == 1u64 && flagged[0u64] == "a.AppImage"
     assert positional_file_args(["--"]).is_empty()
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-open")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2406,7 +2452,7 @@ priv fn multi_confirm_action_id(key: str) -> ui.Id {
 }
 
 test "multi-install loads files incrementally with progress and details route" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-load")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2455,6 +2501,7 @@ test "multi-install loads files incrementally with progress and details route" {
             assert s.modal is .None && !s.multi.installing
 
             on(mut s, .LoadNextMultiInstall, mut cmds)
+            assert pump_one_manual_job(mut s, mut cmds)
             assert s.multi.loaded == 1u64 && s.multi.items.len() == 1u64
             assert s.multi.items[0u64].installed
             assert s.multi.items[0u64].duplicate_path is .Some(_)
@@ -2466,7 +2513,7 @@ test "multi-install loads files incrementally with progress and details route" {
             assert !has_text(t1, "Some apps are already installed")
             assert w1.rect_of(multi_details_id(0u64)) is .Some(_)
 
-            on(mut s, .LoadNextMultiInstall, mut cmds)
+            pump_until_multi_loaded(mut s, mut cmds, 2u64)
             assert s.multi.loaded == 2u64 && s.multi.items.len() == 2u64
             assert !s.multi.items[1u64].installed
             assert multi_not_installed_count(s) == 1u64
@@ -2475,7 +2522,7 @@ test "multi-install loads files incrementally with progress and details route" {
             assert has_text(t2, "Loading 2 of 3...")
             assert has_text(t2, "Other")
 
-            on(mut s, .LoadNextMultiInstall, mut cmds)
+            pump_until_multi_loaded(mut s, mut cmds, 3u64)
             assert !s.multi.loading && s.multi.loaded == 3u64 && s.multi.skipped == 1u64
             assert s.multi.items.len() == 2u64 && s.pending_local_files.is_empty()
             assert s.multi.items[0u64].installed && !s.multi.items[1u64].installed
@@ -2511,7 +2558,7 @@ test "multi-install loads files incrementally with progress and details route" {
 }
 
 test "multi-install disables move all when every app is already installed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-all-installed")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2545,7 +2592,7 @@ test "multi-install disables move all when every app is already installed" {
             assert open_local_files(mut s, paths, false)
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .LoadNextMultiInstall, mut cmds)
-            on(mut s, .LoadNextMultiInstall, mut cmds)
+            pump_manual_jobs(mut s, mut cmds)
             assert !s.multi.loading && s.multi.items.len() == 2u64
             assert multi_not_installed_count(s) == 0u64
             assert !multi_ready_to_confirm(s)
@@ -2559,7 +2606,7 @@ test "multi-install disables move all when every app is already installed" {
 }
 
 test "multi-install checkbox-gated confirmation installs outstanding apps and returns home" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-install")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2595,7 +2642,7 @@ test "multi-install checkbox-gated confirmation installs outstanding apps and re
             assert open_local_files(mut s, paths, false)
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .LoadNextMultiInstall, mut cmds)
-            on(mut s, .LoadNextMultiInstall, mut cmds)
+            pump_manual_jobs(mut s, mut cmds)
             assert !s.multi.loading && s.multi.items.len() == 2u64
             assert multi_not_installed_count(s) == 2u64
             let w = render(s, 700.0, 700.0)
@@ -2621,14 +2668,14 @@ test "multi-install checkbox-gated confirmation installs outstanding apps and re
             wm.input_with(mut s, .Activate { id: multi_verify_id() }, draw, scene_on)
             assert s.multi.verified && s.modal is .Some(.ConfirmMultiInstall)
             let wm2 = render(s, 700.0, 700.0)
-            wm2.input_with(mut s, .Activate { id: multi_confirm_action_id("proceed_confirm") }, draw, scene_on)
+            wm2.input_with(mut s, .Activate { id: multi_confirm_action_id("proceed_confirm") }, draw, scene_on_deferred)
             assert s.modal is .None && s.multi.installing
             assert s.multi.install_total == 2u64 && s.multi.install_done == 0u64
             let wp = render(s, 700.0, 700.0)
             assert has_text(painted_texts(wp), "Installing 0 of 2...")
             assert wp.rect_of(multi_progress_id()) is .Some(_)
 
-            on(mut s, .InstallNextMultiInstall, mut cmds)
+            pump_until_multi_installed(mut s, mut cmds, 1u64)
             assert s.multi.installing && s.multi.install_done == 1u64
             assert s.multi.items[0u64].installed
             let first_dest = s.multi.items[0u64].entry.file_path.clone()
@@ -2638,7 +2685,7 @@ test "multi-install checkbox-gated confirmation installs outstanding apps and re
             let wmid = render(s, 700.0, 700.0)
             assert has_text(painted_texts(wmid), "Installing 1 of 2...")
 
-            on(mut s, .InstallNextMultiInstall, mut cmds)
+            pump_manual_jobs(mut s, mut cmds)
             assert !s.multi.installing && s.multi.items.is_empty()
             assert s.screen is .Installed && s.history.is_empty()
             assert s.pending_local_files.is_empty()
@@ -2658,7 +2705,7 @@ test "multi-install checkbox-gated confirmation installs outstanding apps and re
 }
 
 test "preferences screen renders groups, controls and narrow layout" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = State { screen: .Preferences }
         let w = render(s, 700.0, 700.0)
         let texts = painted_texts(w)
@@ -2681,6 +2728,7 @@ test "preferences screen renders groups, controls and narrow layout" {
         assert has_text(texts, "Enable debug logs")
         assert has_text(texts, "Requires a restart.")
         assert w.rect_of(pref_pick_folder_id()) is .Some(_)
+        assert w.rect_of(pref_pick_folder_id().child("icon")) is .Some(_)
         assert w.rect_of(pref_general_row_id("default_location")) is .Some(_)
         assert w.rect_of(pref_general_row_id("show_outside_row")) is .Some(_)
         assert w.rect_of(pref_general_row_id("preview_minimal_row")) is .Some(_)
@@ -2699,7 +2747,7 @@ test "preferences screen renders groups, controls and narrow layout" {
 }
 
 test "preference toggles save live to settings json" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-pref-save")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2762,7 +2810,7 @@ test "preference toggles save live to settings json" {
 }
 
 test "preference save failure reverts the setting and shows an error dialog" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-pref-fail")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2791,7 +2839,7 @@ test "preference save failure reverts the setting and shows an error dialog" {
 }
 
 test "preferences folder picker updates settings refreshes and handles cancel and errors" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-pref-folder")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2881,7 +2929,7 @@ exit 0
 }
 
 test "welcome tutorial navigates pages with bounded controls and closes to home" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-welcome")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2966,7 +3014,7 @@ test "welcome tutorial navigates pages with bounded controls and closes to home"
 }
 
 test "welcome location button links to preferences and back keeps the tutorial page" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-welcome-pref")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3004,7 +3052,7 @@ test "welcome location button links to preferences and back keeps the tutorial p
 }
 
 test "first-run trigger opens the tutorial and marks it done only on exit" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-first-run")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3057,7 +3105,7 @@ test "first-run trigger opens the tutorial and marks it done only on exit" {
 }
 
 test "multi-install failure keeps the list and reports the error" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-error")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3089,14 +3137,14 @@ test "multi-install failure keeps the list and reports the error" {
             assert open_local_files(mut s, paths, false)
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .LoadNextMultiInstall, mut cmds)
-            on(mut s, .LoadNextMultiInstall, mut cmds)
+            pump_manual_jobs(mut s, mut cmds)
             assert !s.multi.loading && s.multi.items.len() == 2u64
             on(mut s, .RequestMoveAll, mut cmds)
             assert s.modal is .Some(.ConfirmMultiInstall)
             on(mut s, .ToggleMultiInstallVerified, mut cmds)
             on(mut s, .ConfirmMoveAll, mut cmds)
             assert s.multi.installing
-            on(mut s, .InstallNextMultiInstall, mut cmds)
+            pump_manual_jobs(mut s, mut cmds)
             assert s.modal is .Some(.Error)
             assert s.error_title == "Cannot install app"
             assert s.error_message.contains("Cannot create AppImage folder")
@@ -3110,4 +3158,603 @@ test "multi-install failure keeps the list and reports the error" {
             assert multi_ready_to_confirm(s)
         }
     }
+}
+
+priv fn cancel_reload_id() -> ui.Id {
+    details_reload_id().child("cancel_reload_button")
+}
+
+priv fn cancel_preview_install_id() -> ui.Id {
+    details_content_id().child("actions").child("primary_actions").child("cancel_preview_install_button")
+}
+
+priv fn cancel_preview_load_id() -> ui.Id {
+    details_content_id().child("preview_spinner_row").child("cancel_preview_load")
+}
+
+priv fn multi_cancel_install_id() -> ui.Id {
+    multi_install_id().child("multi_cancel_row").child("cancel_multi_install_button")
+}
+
+test "reload metadata runs off-frame with busy state, responsiveness and cancel" {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-reload-async")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cache = std.path.join(root, "cache")
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let apps_dir = std.path.join(xdg, "applications")
+        let folder = std.path.join(root, "AppImages")
+        std.sys.Fs.make_dir_all(apps_dir)?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all(std.path.join(cfg, "gearpulse"))?
+        let app_path = std.path.join(folder, "LibreWolf.AppImage")
+        write_fixture_exec(app_path)?
+        let desktop_path = std.path.join(apps_dir, "librewolf.desktop")
+        write_fixture_desktop(desktop_path, "LibreWolf", app_path, "Browser", "128.0")?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache.clone()),
+            ("XDG_CONFIG_HOME", cfg.clone()),
+            ("XDG_DATA_HOME", xdg.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let app = gearpulse.core.AppEntry {
+                name: "LibreWolf"
+                file_path: app_path.clone()
+                desktop_file_path: .Some(desktop_path.clone())
+                version: .Some("128.0")
+                size: 64u64
+                status: .Installed
+                trusted: true
+                appimage_type: 2u8
+            }
+            let s = State {
+                apps: [app]
+                screen: .Details
+                selected_app: .Some(0u64)
+                host_arch: .X86_64
+            }
+            let w = render(s, 700.0, 700.0)
+            w.input_with(mut s, .Activate { id: details_reload_id() }, draw, scene_on_deferred)
+            let job_id = match s.reload_jobs.lookup_str(app_path) {
+                .Some(id) => id
+                .None => 0u64
+            }
+            assert job_id > 0u64
+            let w_busy = render(s, 700.0, 700.0)
+            let busy_texts = painted_texts(w_busy)
+            assert has_text(busy_texts, "Reloading...")
+            assert has_text(busy_texts, "Cancel")
+            assert w_busy.rect_of(cancel_reload_id()) is .Some(_)
+
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .ReloadMetadata { index: 0u64 }, mut cmds)
+            match s.reload_jobs.lookup_str(app_path) {
+                .Some(id) => assert id == job_id
+                .None => assert false
+            }
+            assert Jobs.pending() == 1u64
+
+            on(mut s, .SetSearch { query: "libre" }, mut cmds)
+            assert filtered_count(s) == 1u64
+            on(mut s, .ToggleMenu, mut cmds)
+            assert s.menu_open
+            on(mut s, .CloseMenu, mut cmds)
+            assert !s.menu_open
+            on(mut s, .WindowChanged { width: 420u32, height: 640u32 }, mut cmds)
+            assert s.settings.window_width == 420u32
+            let w_narrow = render(s, 420.0, 640.0)
+            assert has_text(painted_texts(w_narrow), "Reloading...")
+
+            let w_cancel = render(s, 700.0, 700.0)
+            w_cancel.input_with(mut s, .Activate { id: cancel_reload_id() }, draw, scene_on_deferred)
+            assert s.cancel_requested.contains(job_id)
+            assert has_text(painted_texts(render(s, 700.0, 700.0)), "Cancelling...")
+            pump_manual_jobs(mut s, mut cmds)
+            assert s.reload_jobs.lookup_str(app_path) is .None
+            assert s.apps.len() == 1u64 && s.apps[0u64].status is .Installed
+            assert s.apps[0u64].version is .Some("128.0")
+            assert s.modal is .None
+            assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Metadata reload cancelled"
+            assert !std.sys.Fs.exists(gearpulse.core.default_extraction_root())?
+            assert std.sys.Fs.exists(app_path)?
+            assert std.sys.Fs.read_text(desktop_path)?.contains("LibreWolf")
+        }
+    }
+}
+
+test "remove runs off-frame with busy state and cancellation leaves app intact" {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-remove-async")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let apps_dir = std.path.join(xdg, "applications")
+        let folder = std.path.join(root, "AppImages")
+        let tools_dir = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(apps_dir)?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all(std.path.join(cfg, "gearpulse"))?
+        std.sys.Fs.make_dir_all(tools_dir)?
+        let app_path = std.path.join(folder, "LibreWolf.AppImage")
+        write_fixture_exec(app_path)?
+        let desktop_path = std.path.join(apps_dir, "librewolf.desktop")
+        write_fixture_desktop(desktop_path, "LibreWolf", app_path, "Browser", "128.0")?
+        write_script(std.path.join(tools_dir, "gio"), "#!/bin/sh\nexit 1\n")?
+        write_script(std.path.join(tools_dir, "update-desktop-database"), "#!/bin/sh\nexit 0\n")?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_DATA_HOME", xdg.clone()),
+            ("XDG_CONFIG_HOME", cfg.clone()),
+            ("PATH", tools_dir.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let app = gearpulse.core.AppEntry {
+                name: "LibreWolf"
+                file_path: app_path.clone()
+                desktop_file_path: .Some(desktop_path.clone())
+                version: .Some("128.0")
+                size: 64u64
+                status: .Installed
+                trusted: true
+                appimage_type: 2u8
+            }
+            let s = State {
+                apps: [app]
+                screen: .Details
+                selected_app: .Some(0u64)
+                host_arch: .X86_64
+            }
+            let w = render(s, 700.0, 700.0)
+            w.input_with(mut s, .Activate { id: details_remove_id() }, draw, scene_on)
+            assert s.modal is .Some(.RemoveConfirm { index: 0u64 })
+            let w2 = render(s, 700.0, 700.0)
+            w2.input_with(mut s, .Activate { id: remove_modal_confirm_id() }, draw, scene_on_deferred)
+            let job_id = match s.remove_jobs.lookup_str(app_path) {
+                .Some(id) => id
+                .None => 0u64
+            }
+            assert job_id > 0u64
+            let w_busy = render(s, 700.0, 700.0)
+            let busy_texts = painted_texts(w_busy)
+            assert has_text(busy_texts, "Removing...")
+            assert has_text(busy_texts, "Cancel")
+            assert w_busy.rect_of(details_remove_id()) is .Some(_)
+
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .RequestRemove { index: 0u64 }, mut cmds)
+            assert s.modal is .None
+            assert Jobs.pending() == 1u64
+
+            let w_cancel = render(s, 700.0, 700.0)
+            w_cancel.input_with(mut s, .Activate { id: details_remove_id() }, draw, scene_on_deferred)
+            assert s.cancel_requested.contains(job_id)
+            assert has_text(painted_texts(render(s, 700.0, 700.0)), "Cancelling...")
+            pump_manual_jobs(mut s, mut cmds)
+            assert s.remove_jobs.lookup_str(app_path) is .None
+            assert s.apps.len() == 1u64 && s.apps[0u64].status is .Installed
+            assert std.sys.Fs.exists(app_path)?
+            assert std.sys.Fs.exists(desktop_path)?
+            assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Remove cancelled"
+
+            let w_again = render(s, 700.0, 700.0)
+            w_again.input_with(mut s, .Activate { id: details_remove_id() }, draw, scene_on)
+            let w_confirm = render(s, 700.0, 700.0)
+            w_confirm.input_with(mut s, .Activate { id: remove_modal_confirm_id() }, draw, scene_on)
+            assert s.apps.is_empty()
+            assert s.screen is .Installed
+            assert !std.sys.Fs.exists(app_path)?
+            assert !std.sys.Fs.exists(desktop_path)?
+        }
+    }
+}
+
+test "preview install shows busy state and can be cancelled without installing" {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
+        let s = preview_state("Demo", "/home/u/AppImages/demo.AppImage", true)
+        let w = render(s, 700.0, 700.0)
+        w.input_with(mut s, .Activate { id: preview_install_id() }, draw, scene_on_deferred)
+        let job_id = match s.preview.install_job {
+            .Some(id) => id
+            .None => 0u64
+        }
+        assert job_id > 0u64
+        assert s.preview.entry.status is .Installing
+        let w_busy = render(s, 700.0, 700.0)
+        let busy_texts = painted_texts(w_busy)
+        assert has_text(busy_texts, "Installing...")
+        assert has_text(busy_texts, "Cancel")
+        assert w_busy.rect_of(cancel_preview_install_id()) is .Some(_)
+
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .MoveToAppMenu, mut cmds)
+        assert Jobs.pending() == 1u64
+
+        let w_cancel = render(s, 700.0, 700.0)
+        w_cancel.input_with(mut s, .Activate { id: cancel_preview_install_id() }, draw, scene_on_deferred)
+        assert s.cancel_requested.contains(job_id)
+        assert has_text(painted_texts(render(s, 700.0, 700.0)), "Cancelling...")
+        pump_manual_jobs(mut s, mut cmds)
+        assert s.preview.install_job is .None
+        assert s.preview.active && s.preview.entry.status is .NotInstalled
+        assert s.apps.is_empty() && s.modal is .None
+        assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Install cancelled"
+    }
+}
+
+test "multi-install shows busy state and cancels outstanding installs" {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cache = std.path.join(root, "cache")
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let folder = std.path.join(root, "AppImages")
+        let downloads = std.path.join(root, "Downloads")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all(downloads)?
+        let source_a = std.path.join(downloads, "Demo.AppImage")
+        let source_b = std.path.join(downloads, "Other.AppImage")
+        write_preview_appimage(source_a, 7u8)?
+        write_preview_appimage(source_b, 8u8)?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache),
+            ("XDG_CONFIG_HOME", cfg),
+            ("XDG_DATA_HOME", xdg),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let s = State {
+                settings: gearpulse.core.Settings {
+                    appimages_default_folder: folder.clone()
+                    move_appimage_on_integration: false
+                }
+            }
+            let paths: Vec<str> = [source_a.clone(), source_b.clone()]
+            assert open_local_files(mut s, paths, false)
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .LoadNextMultiInstall, mut cmds)
+            pump_manual_jobs(mut s, mut cmds)
+            assert !s.multi.loading && s.multi.items.len() == 2u64
+            on(mut s, .RequestMoveAll, mut cmds)
+            on(mut s, .ToggleMultiInstallVerified, mut cmds)
+            on(mut s, .ConfirmMoveAll, mut cmds)
+            let job_id = match s.multi.install_job {
+                .Some(id) => id
+                .None => 0u64
+            }
+            assert job_id > 0u64 && s.multi.installing
+            let w_busy = render(s, 700.0, 700.0)
+            let busy_texts = painted_texts(w_busy)
+            assert has_text(busy_texts, "Installing 0 of 2...")
+            assert has_text(busy_texts, "Cancel")
+            assert w_busy.rect_of(multi_cancel_install_id()) is .Some(_)
+
+            let w_cancel = render(s, 700.0, 700.0)
+            w_cancel.input_with(mut s, .Activate { id: multi_cancel_install_id() }, draw, scene_on_deferred)
+            assert s.cancel_requested.contains(job_id)
+            assert has_text(painted_texts(render(s, 700.0, 700.0)), "Cancelling...")
+            pump_manual_jobs(mut s, mut cmds)
+            assert !s.multi.installing && !s.multi.verified
+            assert s.multi.items.len() == 2u64 && !s.multi.items[0u64].installed
+            assert s.modal is .None
+            assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Install cancelled"
+            assert read_preview_marker(source_a) == 7u8
+            assert read_preview_marker(source_b) == 8u8
+        }
+    }
+}
+
+test "preview hashing shows busy state and cancels cleanly" {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cache = std.path.join(root, "cache")
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let downloads = std.path.join(root, "Downloads")
+        std.sys.Fs.make_dir_all(downloads)?
+        let app_path = std.path.join(downloads, "Demo.AppImage")
+        write_preview_appimage(app_path, 9u8)?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache),
+            ("XDG_CONFIG_HOME", cfg),
+            ("XDG_DATA_HOME", xdg),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let s = State {}
+            assert open_local_file(mut s, app_path, false)
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .LoadPreviewHashes, mut cmds)
+            let job_id = match s.preview.hashes_job {
+                .Some(id) => id
+                .None => 0u64
+            }
+            assert job_id > 0u64
+            let w_busy = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(w_busy), "Reading file...")
+            assert has_text(painted_texts(w_busy), "Cancel")
+            assert w_busy.rect_of(cancel_preview_load_id()) is .Some(_)
+
+            let w_cancel = render(s, 700.0, 700.0)
+            w_cancel.input_with(mut s, .Activate { id: cancel_preview_load_id() }, draw, scene_on_deferred)
+            assert s.cancel_requested.contains(job_id)
+            let w_cancelling = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(w_cancelling), "Cancelling...")
+            pump_manual_jobs(mut s, mut cmds)
+            assert s.preview.hashes_job is .None
+            assert !s.preview.loading_hashes && s.preview.active
+            assert s.modal is .None
+            assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Reading file cancelled"
+        }
+    }
+}
+
+test "action busy labels disable duplicate triggers" {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-busy-actions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let apps_dir = std.path.join(xdg, "applications")
+        let folder = std.path.join(root, "AppImages")
+        let tools_dir = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(apps_dir)?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all(tools_dir)?
+        let folder_opener = std.path.join(tools_dir, "xdg-open")
+        let opener_log = std.path.join(root, "opener.log")
+        write_script(folder_opener, "#!/bin/sh\necho opened > '${opener_log}'\nexit 0\n")?
+        write_script(std.path.join(tools_dir, "gtk-launch"), "#!/bin/sh\nexit 0\n")?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg),
+            ("XDG_DATA_HOME", xdg),
+            ("PATH", tools_dir),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let app_path = std.path.join(folder, "Demo.AppImage")
+            write_fixture_exec(app_path)?
+            let desktop_path = std.path.join(apps_dir, "demo.desktop")
+            write_fixture_desktop(desktop_path, "Demo", app_path, "Comment", "1.0")?
+            let app = gearpulse.core.AppEntry {
+                name: "Demo"
+                file_path: app_path.clone()
+                desktop_file_path: .Some(desktop_path)
+                version: .Some("1.0")
+                size: 64u64
+                status: .Installed
+                trusted: true
+                appimage_type: 2u8
+                exec_arguments: "--old"
+            }
+            let s = State {
+                apps: [app]
+                screen: .Details
+                selected_app: .Some(0u64)
+                host_arch: .X86_64
+                args_draft: "--old"
+                folder_opener: folder_opener.clone()
+            }
+            let w = render(s, 700.0, 700.0)
+            w.input_with(mut s, .Activate { id: details_launch_id() }, draw, scene_on_deferred)
+            assert s.launch_jobs.lookup_str(app_path) is .Some(_)
+            let w_launch = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(w_launch), "Launching...")
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .LaunchApp { index: 0u64 }, mut cmds)
+            assert Jobs.pending() == 1u64
+            pump_manual_jobs(mut s, mut cmds)
+            assert s.launch_jobs.lookup_str(app_path) is .None
+            on(mut s, .CloseModal, mut cmds)
+
+            let w_open = render(s, 700.0, 700.0)
+            w_open.input_with(mut s, .Activate { id: details_open_folder_id() }, draw, scene_on_deferred)
+            assert s.open_jobs.lookup_str(app_path) is .Some(_)
+            let w_open_busy = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(w_open_busy), "Opening...")
+            on(mut s, .OpenFolder { index: 0u64 }, mut cmds)
+            assert Jobs.pending() == 1u64
+            pump_manual_jobs(mut s, mut cmds)
+            assert s.open_jobs.lookup_str(app_path) is .None
+            assert std.sys.Fs.exists(opener_log)?
+
+            on(mut s, .SetArgs { index: 0u64, text: "--new" }, mut cmds)
+            let w_args = render(s, 700.0, 700.0)
+            w_args.input_with(mut s, .Activate { id: details_save_arguments_id() }, draw, scene_on_deferred)
+            assert s.args_jobs.lookup_str(app_path) is .Some(_)
+            let w_saving = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(w_saving), "Saving...")
+            on(mut s, .SaveArgs { index: 0u64 }, mut cmds)
+            assert Jobs.pending() == 1u64
+            pump_manual_jobs(mut s, mut cmds)
+            assert s.args_jobs.lookup_str(app_path) is .None
+            assert s.apps[0u64].exec_arguments == "--new"
+        }
+    }
+}
+
+test "icons decode off-frame and upload outside draw" {
+    provide { std.sys.Host, Jobs = Jobs.Manual, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-icon-async")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cache = std.path.join(root, "cache")
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        std.sys.Fs.make_dir_all(xdg)?
+        let icon_path = std.path.join(root, "demo.svg")
+        std.sys.write_text(icon_path, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"#ff0000\"/></svg>")?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache),
+            ("XDG_CONFIG_HOME", cfg),
+            ("XDG_DATA_HOME", xdg),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let app_path = std.path.join(root, "Demo.AppImage")
+            let app = gearpulse.core.AppEntry {
+                name: "demo"
+                file_path: app_path.clone()
+                icon_path: .Some(icon_path.clone())
+                version: .Some("1.0")
+                size: 64u64
+            }
+            let s = State {
+                apps: [app]
+                host_arch: .X86_64
+            }
+            let cmds = ui.Cmds.new<Msg>()
+            request_icon_load(mut s, mut cmds, s.apps[0u64].clone())
+            assert Jobs.pending() == 1u64
+            let w_wait = render(s, 700.0, 700.0)
+            assert w_wait.slab.v.decl.images.len() == 0u64
+            assert has_text(painted_texts(w_wait), "D")
+            pump_manual_jobs(mut s, mut cmds)
+            assert s.pending_icons.contains(app_path)
+            let w_pending = render(s, 700.0, 700.0)
+            assert w_pending.slab.v.decl.images.len() == 0u64
+            let decoded_w = 0u64
+            let decoded_h = 0u64
+            let decoded_len = 0u64
+            let pending_sig = ""
+            if s.pending_icons.get_view_str(app_path) is .Some(item) {
+                decoded_w = item.data.width
+                decoded_h = item.data.height
+                decoded_len = item.data.rgba.len()
+                pending_sig = item.signature.clone()
+            }
+            assert decoded_w == APP_ICON_PIXEL_SIZE && decoded_h == APP_ICON_PIXEL_SIZE
+            assert decoded_len == APP_ICON_PIXEL_SIZE * APP_ICON_PIXEL_SIZE * 4u64
+            assert pending_sig == app_icon_signature(s.apps[0u64])
+
+            let sh = ui.Window.headless(.Dark)
+            upload_pending_icons(mut s, mut sh)
+            assert s.pending_icons.len() == 0u64
+
+            s.icons.insert(app_path.clone(), IconTexture {
+                signature: pending_sig
+                image: ui.ImageId { raw: 9u32 }
+                width: decoded_w
+                height: decoded_h
+            })
+            let w_loaded = render(s, 700.0, 700.0)
+            assert w_loaded.slab.v.decl.images.len() == 1u64
+            assert !has_text(painted_texts(w_loaded), "D")
+
+            s.apps[0u64].version = .Some("2.0")
+            let w_stale = render(s, 700.0, 700.0)
+            assert w_stale.slab.v.decl.images.len() == 0u64
+            assert has_text(painted_texts(w_stale), "D")
+            let stale_removed = false
+            upload_pending_icons(mut s, mut sh)
+            if s.icons.get_view_str(app_path) is .None { stale_removed = true }
+            assert stale_removed
+        }
+    }
+}
+
+test "single file open runs off-frame with an opening status" {
+    provide { std.sys.Host, Jobs = Jobs.Manual } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-open-async")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cache = std.path.join(root, "cache")
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let downloads = std.path.join(root, "Downloads")
+        std.sys.Fs.make_dir_all(downloads)?
+        let app_path = std.path.join(downloads, "Demo.AppImage")
+        write_preview_appimage(app_path, 21u8)?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache),
+            ("XDG_CONFIG_HOME", cfg),
+            ("XDG_DATA_HOME", xdg),
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            let picker = std.path.join(root, "pick-one")
+            write_script(picker, "#!/bin/sh\nprintf '%s\\n' '${app_path}'\n")?
+            let s = State {
+                settings: gearpulse.core.Settings { first_run: false }
+                file_picker: gearpulse.core.FilePickerTools {
+                    portal: false
+                    zenity: picker
+                    kdialog: std.path.join(root, "no-kdialog")
+                }
+            }
+            let w = render(s, 700.0, 700.0)
+            w.input_with(mut s, .Activate { id: open_button_id() }, draw, scene_on_deferred)
+            assert s.opening_file && s.open_file_job is .Some(_)
+            assert s.screen is .Installed
+            let w_busy = render(s, 700.0, 700.0)
+            assert has_text(painted_texts(w_busy), "Opening file...")
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .OpenFiles, mut cmds)
+            assert Jobs.pending() == 1u64
+            pump_manual_jobs(mut s, mut cmds)
+            assert !s.opening_file && s.open_file_job is .None
+            assert s.screen is .Details && s.preview.active
+            assert s.preview.entry.file_path == app_path
+            assert !s.preview.entry.trusted
+        }
+    }
+}
+
+test "live jobs use threads, report completion and cancel helper processes" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-live-jobs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg = std.path.join(root, "config")
+        let xdg = std.path.join(root, "xdg")
+        let tools = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(tools)?
+        let slow = std.path.join(tools, "slow-picker")
+        let started_marker = std.path.join(root, "picker-started")
+        write_script(slow, "#!/bin/sh\ntouch '${started_marker}'\nexec sleep 5\n")?
+        let env_map = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg.clone()),
+            ("XDG_DATA_HOME", xdg.clone()),
+        ]) ?? std.sys.EnvMap.empty()
+        let runtime = start_live_jobs()
+        provide { std.sys.Env = std.sys.Env.Fixed(env_map), Jobs = Jobs.Live(runtime) } {
+            let settings = gearpulse.core.Settings { appimages_default_folder: "~/Apps", first_run: false }
+            let id = Jobs.submit(.SaveSettings { settings }, std.sys.Env.snapshot())
+            assert id > 0u64
+            let got = poll_live_events(200u64)
+            assert got.ok && !got.cancelled
+            assert gearpulse.core.load_settings(gearpulse.core.settings_path()).appimages_default_folder == "~/Apps"
+
+            let folder_tools = gearpulse.core.FolderPickerTools { zenity: slow, kdialog: std.path.join(root, "no-kdialog") }
+            let cancel_id = Jobs.submit(.PickFolder { tools: folder_tools }, std.sys.Env.snapshot())
+            let wait_start = std.perf.now_ns()
+            while !std.sys.Fs.exists(started_marker)? && std.perf.now_ns() - wait_start < 500_000_000u64 {}
+            let started = std.perf.now_ns()
+            Jobs.cancel(cancel_id)
+            let cancelled = poll_live_events(2000u64)
+            assert cancelled.cancelled && !cancelled.ok
+            assert std.perf.now_ns() - started < 800_000_000u64
+            Jobs.shutdown()
+        }
+    }
+}
+
+priv fn poll_live_events(ticks: u64) -> JobEvent needs { Jobs } {
+    let deadline = std.perf.now_ns() + 1_500_000_000u64
+    while std.perf.now_ns() < deadline {
+        let events = Jobs.poll()
+        for event in move events {
+            if event.id > 0u64 { return event }
+        }
+    }
+    JobEvent { outcome: .Noop }
 }

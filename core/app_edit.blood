@@ -9,6 +9,7 @@ pub enum EditFailure {
     NotInstalled
     ExtractFailed
     InstallFailed
+    Cancelled
 }
 
 @derive(Eq, Show)
@@ -52,11 +53,11 @@ pub fn normalize_website(raw: str) -> str fails { EditError } {
     trimmed.clone()
 }
 
-pub fn update_website(entry: AppEntry, raw_website: str) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EditError } {
+pub fn update_website(entry: AppEntry, raw_website: str) -> AppConfig needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { EditError } {
     update_website_with(entry, raw_website, apps_config_path())?
 }
 
-pub fn update_website_with(entry: AppEntry, raw_website: str, config_path: str) -> AppConfig needs { std.sys.Fs } fails { EditError } {
+pub fn update_website_with(entry: AppEntry, raw_website: str, config_path: str) -> AppConfig needs { std.sys.Fs, std.sys.Clock } fails { EditError } {
     let website = normalize_website(raw_website)?
     if entry.file_path.is_empty() {
         fail EditError { failure: .NotInstalled, message: "App path is empty" }
@@ -204,31 +205,55 @@ priv fn reload_copy_path(extraction_root: str) -> str needs { std.sys.Fs } {
     std.path.join(extraction_root, name.finish())
 }
 
-pub fn reload_metadata(move entry: AppEntry, settings: Settings) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { EditError } {
+pub fn reload_metadata(move entry: AppEntry, settings: Settings) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { EditError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    reload_metadata_cancel(move entry, settings, flag)?
+}
+
+pub fn reload_metadata_cancel(move entry: AppEntry, settings: Settings, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { EditError } {
     let paths = InstallPaths {
         appimages_dir: expand_tilde(settings.appimages_default_folder)
         applications_dir: applications_dir()
         apps_config_path: apps_config_path()
     }
-    reload_metadata_with(move entry, settings, default_extraction_root(), ExtractTools {}, paths, InstallTools {})?
+    reload_metadata_with_cancel(move entry, settings, default_extraction_root(), ExtractTools {}, paths, InstallTools {}, flag)?
 }
 
-pub fn reload_metadata_with(move entry: AppEntry, settings: Settings, extraction_root: str, extract_tools: ExtractTools, paths: InstallPaths, install_tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process } fails { EditError } {
+pub fn reload_metadata_with(move entry: AppEntry, settings: Settings, extraction_root: str, extract_tools: ExtractTools, paths: InstallPaths, install_tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { EditError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    reload_metadata_with_cancel(move entry, settings, extraction_root, extract_tools, paths, install_tools, flag)?
+}
+
+pub fn reload_metadata_with_cancel(move entry: AppEntry, settings: Settings, extraction_root: str, extract_tools: ExtractTools, paths: InstallPaths, install_tools: InstallTools, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { EditError } {
     if entry.status != .Installed || entry.file_path.is_empty() {
         fail EditError { failure: .NotInstalled, message: "App is not installed: ${entry.file_path}" }
+    }
+    if flag.is_cancelled() {
+        fail EditError { failure: .Cancelled, message: "Cancelled" }
     }
     std.sys.Fs.make_dir_all(extraction_root) catch {
         std.sys.IoError { .. } => fail EditError { failure: .Io, message: "Cannot create extraction folder: ${extraction_root}" }
     }
     let copy_path = reload_copy_path(extraction_root)
-    std.sys.Fs.copy_file(entry.file_path, copy_path) catch {
+    copy_file_cancellable(entry.file_path, copy_path, flag) catch {
         std.sys.IoError { .. } => fail EditError { failure: .Io, message: "Cannot copy AppImage for metadata reload: ${entry.file_path}" }
+        CancelError { .. } => {
+            remove_path_quiet(copy_path)
+            fail EditError { failure: .Cancelled, message: "Cancelled" }
+        }
     }
     defer remove_path_quiet(copy_path)
     let meta = try {
-        extract_metadata_with_tools(copy_path, extraction_root, settings.block_unsafe_extractor, extract_tools)?
+        extract_metadata_with_cancel(copy_path, extraction_root, settings.block_unsafe_extractor, extract_tools, flag)?
     } catch {
-        ExtractError { message, .. } => fail EditError { failure: .ExtractFailed, message }
+        ExtractError { failure, message } => {
+            if failure is .Cancelled {
+                fail EditError { failure: .Cancelled, message: "Cancelled" }
+            }
+            fail EditError { failure: .ExtractFailed, message }
+        }
     }
     let cache_dir = meta.cache_dir.clone()
     defer remove_path_quiet(cache_dir)
@@ -263,7 +288,12 @@ pub fn reload_metadata_with(move entry: AppEntry, settings: Settings, extraction
         update_logic: .Replace
         updating_from: .Some(old)
     }
-    install_app_with(move prepared, settings, move options, paths, install_tools) catch {
-        InstallError { message, .. } => fail EditError { failure: .InstallFailed, message }
+    install_app_with_cancel(move prepared, settings, move options, paths, install_tools, flag) catch {
+        InstallError { failure, message } => {
+            if failure is .Cancelled {
+                fail EditError { failure: .Cancelled, message: "Cancelled" }
+            }
+            fail EditError { failure: .InstallFailed, message }
+        }
     }
 }

@@ -4,6 +4,7 @@ namespace gearpulse.core
 pub enum UninstallFailure {
     Io
     NotInstalled
+    Cancelled
 }
 
 @derive(Eq, Show)
@@ -29,17 +30,32 @@ pub struct UninstallOptions {
     pub force_delete: bool = false
 }
 
-pub fn uninstall_app(move entry: AppEntry, move options: UninstallOptions) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { UninstallError } {
+pub fn uninstall_app(move entry: AppEntry, move options: UninstallOptions) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UninstallError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    uninstall_app_cancel(move entry, move options, flag)?
+}
+
+pub fn uninstall_app_cancel(move entry: AppEntry, move options: UninstallOptions, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UninstallError } {
     let paths = UninstallPaths {
         applications_dir: applications_dir()
         apps_config_path: apps_config_path()
     }
-    uninstall_app_with(move entry, move options, paths, UninstallTools {})?
+    uninstall_app_with_cancel(move entry, move options, paths, UninstallTools {}, flag)?
 }
 
-pub fn uninstall_app_with(move entry: AppEntry, move options: UninstallOptions, paths: UninstallPaths, tools: UninstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process } fails { UninstallError } {
+pub fn uninstall_app_with(move entry: AppEntry, move options: UninstallOptions, paths: UninstallPaths, tools: UninstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UninstallError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    uninstall_app_with_cancel(move entry, move options, paths, tools, flag)?
+}
+
+pub fn uninstall_app_with_cancel(move entry: AppEntry, move options: UninstallOptions, paths: UninstallPaths, tools: UninstallTools, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UninstallError } {
     if entry.status != .Installed && entry.status != .Uninstalling {
         fail UninstallError { failure: .NotInstalled, message: "App is not installed: ${entry.file_path}" }
+    }
+    if flag.is_cancelled() {
+        fail UninstallError { failure: .Cancelled, message: "Cancelled" }
     }
 
     let app_path = entry.file_path.clone()
@@ -63,6 +79,9 @@ pub fn uninstall_app_with(move entry: AppEntry, move options: UninstallOptions, 
         }
     }
 
+    if flag.is_cancelled() {
+        fail UninstallError { failure: .Cancelled, message: "Cancelled" }
+    }
     if options.force_delete {
         remove_path(app_path, "AppImage")?
     } else {

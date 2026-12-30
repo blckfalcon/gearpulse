@@ -1,0 +1,118 @@
+namespace gearpulse.core
+
+@derive(Copy, Eq)
+pub enum ProcessFailure {
+    Io
+    Nonzero
+    TimedOut
+}
+
+@derive(Eq)
+pub struct ProcessResult {
+    pub failure: Option<ProcessFailure> = .None
+    pub io_kind: std.sys.IoKind = .Other { code: 0 }
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+pub const HELPER_TIMEOUT_NS: u64 = 1_000_000_000u64
+pub const PROCESS_POLL_NS: u64 = 10_000_000u64
+
+pub fn ProcessResult.ok(r: ProcessResult) -> bool {
+    r.failure is .None
+}
+
+pub fn ProcessResult.timed_out(r: ProcessResult) -> bool {
+    r.failure is .Some(.TimedOut)
+}
+
+pub fn ProcessResult.detail(r: ProcessResult) -> str {
+    let text = r.stderr.trim()
+    if text.is_empty() { r.stdout.trim() } else { text }
+}
+
+pub fn run_bounded(mut cmd: std.sys.Command, timeout_ns: u64) -> ProcessResult needs { std.sys.Process } {
+    if timeout_ns > 0u64 {
+        std.sys.timeout(mut cmd, timeout_ns)
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut {
+                return ProcessResult { failure: .Some(.TimedOut), io_kind: kind }
+            }
+            return ProcessResult { failure: .Some(.Io), io_kind: kind }
+        }
+    }
+    if out.timed_out {
+        return ProcessResult {
+            failure: .Some(.TimedOut)
+            stdout: out.stdout.clone()
+            stderr: out.stderr.clone()
+        }
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    ProcessResult {
+        failure: if ok { .None } else { .Some(.Nonzero) }
+        stdout: out.stdout.clone()
+        stderr: out.stderr.clone()
+    }
+}
+
+pub fn run_cancellable(mut cmd: std.sys.Command, flag: CancelFlag, timeout_ns: u64) -> ProcessResult needs { std.sys.Process, std.sys.Clock } {
+    if flag.is_cancelled() {
+        return ProcessResult { failure: .Some(.TimedOut) }
+    }
+    if timeout_ns > 0u64 {
+        std.sys.timeout(mut cmd, timeout_ns)
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, .. } => return ProcessResult { failure: .Some(.Io), io_kind: kind }
+    }
+    let deadline_ns = if timeout_ns > 0u64 {
+        std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
+    } else {
+        0u64
+    }
+    while true {
+        if flag.is_cancelled() {
+            std.sys.IoChild.abort(move child)
+            return ProcessResult { failure: .Some(.TimedOut) }
+        }
+        if timeout_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+            std.sys.IoChild.abort(move child)
+            return ProcessResult { failure: .Some(.TimedOut) }
+        }
+        let waited = std.sys.IoChild.wait_within(mut child, PROCESS_POLL_NS) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.IoChild.abort(move child)
+                if kind is .TimedOut {
+                    return ProcessResult { failure: .Some(.TimedOut), io_kind: kind }
+                }
+                return ProcessResult { failure: .Some(.Io), io_kind: kind }
+            }
+        }
+        match waited {
+            .Some(_) => {
+                break
+            }
+            .None => {
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+        }
+    }
+    let out = std.sys.IoChild.close(move child) catch {
+        std.sys.IoError { kind, .. } => return ProcessResult { failure: .Some(.Io), io_kind: kind }
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    ProcessResult {
+        failure: if ok { .None } else { .Some(.Nonzero) }
+        stdout: out.stdout.clone()
+        stderr: out.stderr.clone()
+    }
+}

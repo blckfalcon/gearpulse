@@ -38,6 +38,7 @@ pub struct LaunchTools {
     pub ps: str = "ps"
     pub appimage_run: str = "appimage-run"
     pub os_release_path: str = ""
+    pub helper_timeout_ns: u64 = HELPER_TIMEOUT_NS
 }
 
 @derive(Eq, Show)
@@ -67,11 +68,9 @@ pub fn is_app_running_with(entry: AppEntry, tools: LaunchTools) -> Option<bool> 
     let cmd = std.sys.command(tools.ps)
     std.sys.arg(mut cmd, "-eo")
     std.sys.arg(mut cmd, "exe")
-    let out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => return .None
-        std.sys.Nonzero { .. } => return .None
-    }
-    for line in out.stdout.lines() {
+    let result = run_bounded(mut cmd, tools.helper_timeout_ns)
+    if !result.ok() { return .None }
+    for line in result.stdout.lines() {
         if line.trim() == entry.file_path { return .Some(true) }
     }
     .Some(false)

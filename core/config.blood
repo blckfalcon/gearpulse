@@ -1,5 +1,7 @@
 namespace gearpulse.core
 
+pub const CONFIG_LOCK_TIMEOUT_NS: u64 = 1_000_000_000u64
+
 @derive(std.Json, Eq, Show, std.Default)
 pub struct UpdateManagerConfig {
     pub manager: str = ""
@@ -34,9 +36,13 @@ pub fn load_app_configs(path: str) -> Map<str, AppConfig> needs { std.sys.Fs } {
     std.json.decode<Map<str, AppConfig>>(text) ?? Map.new()
 }
 
-pub fn save_app_configs(path: str, configs: Map<str, AppConfig>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn save_app_configs(path: str, configs: Map<str, AppConfig>) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    save_app_configs_within(path, configs, CONFIG_LOCK_TIMEOUT_NS)?
+}
+
+pub fn save_app_configs_within(path: str, configs: Map<str, AppConfig>, timeout_ns: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     ensure_parent(path)?
-    let lock = std.sys.Fs.lock_path(path)?
+    let lock = std.sys.Fs.lock_path_within(path, std.time.nanos(timeout_ns))?
     defer std.sys.Fs.Lock.release(move lock)
     write_configs(path, configs)?
 }
@@ -45,18 +51,26 @@ pub fn get_app_config(path: str, app_path: str) -> AppConfig needs { std.sys.Fs 
     load_app_configs(path).lookup_str(app_config_key(app_path)) ?? AppConfig {}
 }
 
-pub fn set_app_config(path: str, app_path: str, config: AppConfig) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn set_app_config(path: str, app_path: str, config: AppConfig) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    set_app_config_within(path, app_path, config, CONFIG_LOCK_TIMEOUT_NS)?
+}
+
+pub fn set_app_config_within(path: str, app_path: str, config: AppConfig, timeout_ns: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     ensure_parent(path)?
-    let lock = std.sys.Fs.lock_path(path)?
+    let lock = std.sys.Fs.lock_path_within(path, std.time.nanos(timeout_ns))?
     defer std.sys.Fs.Lock.release(move lock)
     let configs = load_app_configs(path)
     configs.insert(app_config_key(app_path), config.clone())
     write_configs(path, configs)?
 }
 
-pub fn delete_app_config(path: str, app_path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn delete_app_config(path: str, app_path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    delete_app_config_within(path, app_path, CONFIG_LOCK_TIMEOUT_NS)?
+}
+
+pub fn delete_app_config_within(path: str, app_path: str, timeout_ns: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     if !std.sys.Fs.exists(path)? { return }
-    let lock = std.sys.Fs.lock_path(path)?
+    let lock = std.sys.Fs.lock_path_within(path, std.time.nanos(timeout_ns))?
     defer std.sys.Fs.Lock.release(move lock)
     let configs = load_app_configs(path)
     if configs.remove(app_config_key(app_path)) is .Some(_) {

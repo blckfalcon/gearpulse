@@ -10,6 +10,11 @@ pub struct IconTexture {
     pub height: u64
 }
 
+pub struct PendingIconUpload {
+    pub signature: str
+    pub data: gearpulse.core.IconData
+}
+
 pub fn app_icon_signature(entry: gearpulse.core.AppEntry) -> str {
     let version = match entry.version {
         .Some(found) => found.clone()
@@ -32,78 +37,48 @@ pub fn fit_icon_size(width: u64, height: u64, box_pt: f32) -> (f32, f32) {
     (width.to_f32() * scale, height.to_f32() * scale)
 }
 
-priv fn sync_entry_icon(mut state: State, mut sh: ui.Window, entry: gearpulse.core.AppEntry, mut roots: Vec<str>, roots_loaded: bool) -> bool needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
-    let signature = app_icon_signature(entry)
-    let existing_image = ui.ImageId.none()
-    let current = false
-    if state.icons.get_view_str(entry.file_path) is .Some(texture) {
-        if texture.signature == signature {
-            current = true
-        } else {
-            existing_image = texture.image
+pub fn upload_pending_icons(mut state: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    let keys: Vec<str> = []
+    for key in state.pending_icons.keys_view() {
+        keys.push(key.clone())
+    }
+    for key in keys {
+        let pending = state.pending_icons.remove(key.clone())
+        match pending {
+            .Some(item) => {
+                if !has_current_icon_signature(state, key, item.signature) { continue }
+                let existing_image = ui.ImageId.none()
+                if state.icons.get_view_str(key) is .Some(texture) {
+                    existing_image = texture.image
+                }
+                let data = item.data
+                let image = if existing_image.is_none() {
+                    sh.upload_image(data.rgba.view_of(), data.width, data.height)
+                } else {
+                    sh.replace_image(existing_image, data.rgba.view_of(), data.width, data.height)
+                }
+                if image.is_none() {
+                    if !existing_image.is_none() { sh.release_image(existing_image) }
+                    let _ = state.icons.remove(key.clone())
+                } else {
+                    state.icons.insert(key.clone(), IconTexture {
+                        signature: item.signature
+                        image
+                        width: data.width
+                        height: data.height
+                    })
+                }
+            }
+            .None => {}
         }
-    }
-    if current { return roots_loaded }
-    let have_roots = roots_loaded
-    if !have_roots {
-        let found = gearpulse.core.default_icon_roots()
-        for root in move found {
-            roots.push(root)
-        }
-        have_roots = true
-    }
-    let loaded = gearpulse.core.load_icon(entry, roots, APP_ICON_PIXEL_SIZE)
-    if loaded is .Some(data) {
-        let image = if existing_image.is_none() {
-            sh.upload_image(data.rgba.view_of(), data.width, data.height)
-        } else {
-            sh.replace_image(existing_image, data.rgba.view_of(), data.width, data.height)
-        }
-        if image.is_none() {
-            if !existing_image.is_none() { sh.release_image(existing_image) }
-            let _ = state.icons.remove(entry.file_path.clone())
-        } else {
-            state.icons.insert(entry.file_path.clone(), IconTexture {
-                signature: signature.clone()
-                image
-                width: data.width
-                height: data.height
-            })
-        }
-    } else {
-        if !existing_image.is_none() { sh.release_image(existing_image) }
-        let _ = state.icons.remove(entry.file_path.clone())
-    }
-    have_roots
-}
-
-pub fn sync_app_icons(mut state: State, mut sh: ui.Window) needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
-    let roots: Vec<str> = []
-    let roots_loaded = false
-    let index = 0u64
-    while index < state.apps.len() {
-        let entry = state.apps[index].clone()
-        roots_loaded = sync_entry_icon(mut state, mut sh, entry, mut roots, roots_loaded)
-        index += 1u64
-    }
-    if state.preview.active {
-        let preview_entry = state.preview.entry.clone()
-        roots_loaded = sync_entry_icon(mut state, mut sh, preview_entry, mut roots, roots_loaded)
-    }
-    for item in state.multi.items {
-        let multi_entry = item.entry.clone()
-        roots_loaded = sync_entry_icon(mut state, mut sh, multi_entry, mut roots, roots_loaded)
     }
 
     let stale: Vec<str> = []
     for key in state.icons.keys_view() {
         let present = false
-        for entry in state.apps {
-            if entry.file_path == key { present = true }
-        }
-        if state.preview.active && state.preview.entry.file_path == key { present = true }
-        for item in state.multi.items {
-            if item.entry.file_path == key { present = true }
+        if state.icons.get_view_str(key) is .Some(texture) {
+            let sig = texture.signature.clone()
+            present = has_current_icon_signature(state, key, sig)
         }
         if !present { stale.push(key.clone()) }
     }
@@ -113,4 +88,8 @@ pub fn sync_app_icons(mut state: State, mut sh: ui.Window) needs { std.sys.Fs, s
         }
         let _ = state.icons.remove(key)
     }
+}
+
+pub fn sync_app_icons(mut state: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    upload_pending_icons(mut state, mut sh)
 }

@@ -13,6 +13,7 @@ pub enum ExtractFailure {
     Io
     BlockedUnsafeExtractor
     BackendFailed
+    Cancelled
 }
 
 @derive(Eq, Show)
@@ -58,14 +59,22 @@ pub fn clear_extraction_cache(extraction_root: str) -> () needs { std.sys.Fs } {
     remove_tree_quiet(extraction_root)
 }
 
-pub fn extract_metadata(appimage_path: str, block_unsafe_extractor: bool) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ExtractError } {
+pub fn extract_metadata(appimage_path: str, block_unsafe_extractor: bool) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { ExtractError } {
     let root = default_extraction_root()
     extract_metadata_with_tools(appimage_path, root, block_unsafe_extractor, ExtractTools {})?
 }
 
-pub fn extract_metadata_with_tools(appimage_path: str, extraction_root: str, block_unsafe_extractor: bool, tools: ExtractTools) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process } fails { ExtractError } {
-    let md5 = hash_file(appimage_path, .Md5) catch {
+pub fn extract_metadata_with_tools(appimage_path: str, extraction_root: str, block_unsafe_extractor: bool, tools: ExtractTools) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ExtractError } {
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    extract_metadata_with_cancel(appimage_path, extraction_root, block_unsafe_extractor, tools, flag)?
+}
+
+pub fn extract_metadata_with_cancel(appimage_path: str, extraction_root: str, block_unsafe_extractor: bool, tools: ExtractTools, flag: CancelFlag) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ExtractError } {
+    extract_check_cancel(flag)?
+    let md5 = hash_file_cancellable(appimage_path, .Md5, flag) catch {
         std.sys.IoError { .. } => fail ExtractError { failure: .Io, message: "Cannot read AppImage: ${appimage_path}" }
+        CancelError { .. } => fail ExtractError { failure: .Cancelled, message: "Cancelled" }
     }
     let cache_dir = extraction_cache_dir(extraction_root, md5)
     std.sys.Fs.remove_tree(cache_dir) catch {
@@ -76,15 +85,17 @@ pub fn extract_metadata_with_tools(appimage_path: str, extraction_root: str, blo
     }
     errdefer remove_tree_quiet(cache_dir)
     let squashfs_root = std.path.join(cache_dir, "squashfs-root")
-    let backend = extract_with_backends(appimage_path, cache_dir, squashfs_root, block_unsafe_extractor, tools)?
+    extract_check_cancel(flag)?
+    let backend = extract_with_backends(appimage_path, cache_dir, squashfs_root, block_unsafe_extractor, tools, flag)?
     let desktop_entry: Option<DesktopEntry> = .None
     let desktop_file_path: Option<str> = .None
     let icon_name = ""
     if find_desktop_file(squashfs_root) is .Some(found) {
         icon_name = found.entry.icon.clone()
         let desktop_dest = std.path.join(cache_dir, "app.desktop")
-        std.sys.Fs.copy_file(found.source, desktop_dest) catch {
+        copy_file_cancellable(found.source, desktop_dest, flag) catch {
             std.sys.IoError { .. } => fail ExtractError { failure: .Io, message: "Cannot cache desktop metadata for ${appimage_path}" }
+            CancelError { .. } => fail ExtractError { failure: .Cancelled, message: "Cancelled" }
         }
         desktop_entry = .Some(found.entry)
         desktop_file_path = .Some(desktop_dest)
@@ -101,8 +112,9 @@ pub fn extract_metadata_with_tools(appimage_path: str, extraction_root: str, blo
     let icon_path: Option<str> = .None
     if icon_choice is .Some(choice) {
         let icon_dest = std.path.join(cache_dir, "icon.${choice.kind}")
-        std.sys.Fs.copy_file(choice.source, icon_dest) catch {
+        copy_file_cancellable(choice.source, icon_dest, flag) catch {
             std.sys.IoError { .. } => fail ExtractError { failure: .Io, message: "Cannot cache icon for ${appimage_path}" }
+            CancelError { .. } => fail ExtractError { failure: .Cancelled, message: "Cancelled" }
         }
         icon_path = .Some(icon_dest)
     }
@@ -118,12 +130,19 @@ pub fn extract_metadata_with_tools(appimage_path: str, extraction_root: str, blo
     }
 }
 
+priv fn extract_check_cancel(flag: CancelFlag) -> () fails { ExtractError } {
+    if flag.is_cancelled() {
+        fail ExtractError { failure: .Cancelled, message: "Cancelled" }
+    }
+}
+
 priv struct ToolResult {
     ok: bool
     stdout: str
+    cancelled: bool = false
 }
 
-priv fn run_tool(program: str, args: Vec<str>, cwd: str) -> ToolResult needs { std.sys.Process } {
+priv fn run_tool(program: str, args: Vec<str>, cwd: str, flag: CancelFlag) -> ToolResult needs { std.sys.Process, std.sys.Clock } {
     let cmd = std.sys.command(program)
     let i = 0u64
     while i < args.len() {
@@ -133,31 +152,39 @@ priv fn run_tool(program: str, args: Vec<str>, cwd: str) -> ToolResult needs { s
     if !cwd.is_empty() {
         std.sys.in_dir(mut cmd, cwd)
     }
-    let out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => return ToolResult { ok: false, stdout: "" }
-        std.sys.Nonzero { .. } => return ToolResult { ok: false, stdout: "" }
+    let result = run_cancellable(mut cmd, flag, 0u64)
+    if result.timed_out() {
+        return ToolResult { ok: false, stdout: "", cancelled: flag.is_cancelled() }
     }
-    ToolResult { ok: true, stdout: out.stdout }
+    if !result.ok() {
+        return ToolResult { ok: false, stdout: "" }
+    }
+    ToolResult { ok: true, stdout: result.stdout }
 }
 
-priv fn extract_with_backends(appimage_path: str, cache_dir: str, squashfs_root: str, block_unsafe_extractor: bool, tools: ExtractTools) -> ExtractBackend needs { std.sys.Fs, std.sys.Process } fails { ExtractError } {
-    if try_dwarfs(appimage_path, squashfs_root, tools) { return .Dwarfs }
-    if try_sevenzip(appimage_path, cache_dir, squashfs_root, tools) { return .SevenZip }
-    if try_unsquashfs(appimage_path, squashfs_root, tools) { return .Unsquashfs }
+priv fn extract_with_backends(appimage_path: str, cache_dir: str, squashfs_root: str, block_unsafe_extractor: bool, tools: ExtractTools, flag: CancelFlag) -> ExtractBackend needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ExtractError } {
+    extract_check_cancel(flag)?
+    if try_dwarfs(appimage_path, squashfs_root, tools, flag) { return .Dwarfs }
+    extract_check_cancel(flag)?
+    if try_sevenzip(appimage_path, cache_dir, squashfs_root, tools, flag) { return .SevenZip }
+    extract_check_cancel(flag)?
+    if try_unsquashfs(appimage_path, squashfs_root, tools, flag) { return .Unsquashfs }
+    extract_check_cancel(flag)?
     if block_unsafe_extractor {
         fail ExtractError { failure: .BlockedUnsafeExtractor, message: BLOCKED_UNSAFE_MESSAGE }
     }
-    if try_appimage_extract(appimage_path, cache_dir, squashfs_root) { return .AppImageExtract }
+    if try_appimage_extract(appimage_path, cache_dir, squashfs_root, flag) { return .AppImageExtract }
+    extract_check_cancel(flag)?
     fail ExtractError { failure: .BackendFailed, message: "Failed to extract metadata from AppImage: ${appimage_path}" }
 }
 
-priv fn try_dwarfs(appimage_path: str, squashfs_root: str, tools: ExtractTools) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn try_dwarfs(appimage_path: str, squashfs_root: str, tools: ExtractTools, flag: CancelFlag) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let check_args: Vec<str> = []
     check_args.push("--input=${appimage_path}")
     check_args.push("-q")
     check_args.push("-detail=0")
     check_args.push("--no-check")
-    if !run_tool(tools.dwarfsck, check_args, "").ok { return false }
+    if !run_tool(tools.dwarfsck, check_args, "", flag).ok { return false }
     std.sys.Fs.remove_tree(squashfs_root) ?? ()
     std.sys.Fs.make_dir_all(squashfs_root) ?? ()
     let args: Vec<str> = []
@@ -167,19 +194,19 @@ priv fn try_dwarfs(appimage_path: str, squashfs_root: str, tools: ExtractTools) 
     args.push("--pattern=**.svg")
     args.push("--pattern=**.desktop")
     args.push("--pattern=.DirIcon")
-    if run_tool(tools.dwarfsextract, args, "").ok { return true }
+    if run_tool(tools.dwarfsextract, args, "", flag).ok { return true }
     std.sys.Fs.remove_tree(squashfs_root) ?? ()
     false
 }
 
-priv fn try_sevenzip(appimage_path: str, cache_dir: str, squashfs_root: str, tools: ExtractTools) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn try_sevenzip(appimage_path: str, cache_dir: str, squashfs_root: str, tools: ExtractTools, flag: CancelFlag) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let test_args: Vec<str> = []
     test_args.push("t")
     test_args.push(appimage_path.clone())
     test_args.push("-y")
     test_args.push("-bso0")
     test_args.push("-bsp0")
-    if !run_tool(tools.sevenzip, test_args, "").ok {
+    if !run_tool(tools.sevenzip, test_args, "", flag).ok {
         std.sys.Fs.remove_tree(squashfs_root) ?? ()
         return false
     }
@@ -197,7 +224,9 @@ priv fn try_sevenzip(appimage_path: str, cache_dir: str, squashfs_root: str, too
     args.push("-xr!*.svg*/")
     args.push("-xr!*.png*/")
     args.push("-ir0!.DirIcon")
-    if run_tool(tools.sevenzip, args, cache_dir).ok { return true }
+    let extracted = run_tool(tools.sevenzip, args, cache_dir, flag)
+    if extracted.ok { return true }
+    if extracted.cancelled { return false }
     if has_root_desktop(squashfs_root) { return true }
     std.sys.Fs.remove_tree(squashfs_root) ?? ()
     false
@@ -221,10 +250,10 @@ priv fn is_decimal_offset(text: str) -> bool {
     true
 }
 
-priv fn try_unsquashfs(appimage_path: str, squashfs_root: str, tools: ExtractTools) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn try_unsquashfs(appimage_path: str, squashfs_root: str, tools: ExtractTools, flag: CancelFlag) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let offset_args: Vec<str> = []
     offset_args.push(appimage_path.clone())
-    let offset_result = run_tool(tools.get_appimage_offset, offset_args, "")
+    let offset_result = run_tool(tools.get_appimage_offset, offset_args, "", flag)
     if !offset_result.ok { return false }
     let offset = std.text.trim(offset_result.stdout)
     if !is_decimal_offset(offset) { return false }
@@ -233,7 +262,7 @@ priv fn try_unsquashfs(appimage_path: str, squashfs_root: str, tools: ExtractToo
     list_args.push(offset.clone())
     list_args.push("-l")
     list_args.push(appimage_path.clone())
-    if !run_tool(tools.unsquashfs, list_args, "").ok { return false }
+    if !run_tool(tools.unsquashfs, list_args, "", flag).ok { return false }
     std.sys.Fs.remove_tree(squashfs_root) ?? ()
     let extract_args: Vec<str> = []
     extract_args.push("-o")
@@ -241,7 +270,7 @@ priv fn try_unsquashfs(appimage_path: str, squashfs_root: str, tools: ExtractToo
     extract_args.push("-d")
     extract_args.push(squashfs_root.clone())
     extract_args.push(appimage_path.clone())
-    if run_tool(tools.unsquashfs, extract_args, "").ok { return true }
+    if run_tool(tools.unsquashfs, extract_args, "", flag).ok { return true }
     std.sys.Fs.remove_tree(squashfs_root) ?? ()
     false
 }
@@ -253,10 +282,17 @@ priv fn make_executable(path: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv fn try_appimage_extract(appimage_path: str, cache_dir: str, squashfs_root: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn try_appimage_extract(appimage_path: str, cache_dir: str, squashfs_root: str, flag: CancelFlag) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let copy_path = std.path.join(cache_dir, "app.appimage")
     std.sys.Fs.remove_tree(copy_path) ?? ()
-    std.sys.Fs.copy_file(appimage_path, copy_path) catch { std.sys.IoError { .. } => return false }
+    let copied = try {
+        copy_file_cancellable(appimage_path, copy_path, flag)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        CancelError { .. } => false
+    }
+    if !copied { return false }
     if !make_executable(copy_path) {
         std.sys.Fs.remove_tree(copy_path) ?? ()
         return false
@@ -264,7 +300,7 @@ priv fn try_appimage_extract(appimage_path: str, cache_dir: str, squashfs_root: 
     std.sys.Fs.remove_tree(squashfs_root) ?? ()
     let args: Vec<str> = []
     args.push("--appimage-extract")
-    let result = run_tool(copy_path, args, cache_dir)
+    let result = run_tool(copy_path, args, cache_dir, flag)
     std.sys.Fs.remove_tree(copy_path) ?? ()
     if result.ok { return true }
     std.sys.Fs.remove_tree(squashfs_root) ?? ()

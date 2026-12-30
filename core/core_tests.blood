@@ -936,3 +936,53 @@ test "arch_mismatch only flags two known different architectures" {
     assert !arch_mismatch(.Arm64, .Unknown)
     assert !arch_mismatch(.Unknown, .Unknown)
 }
+
+test "app config locks time out instead of hanging" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-config-lock")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let path = std.path.join(root, "config/gearpulse/apps.json")
+        std.sys.Fs.make_dir_all(std.path.join(root, "config/gearpulse"))?
+        let held = std.sys.Fs.lock_path(path)?
+        defer std.sys.Fs.Lock.release(move held)
+        let timed_out = try {
+            set_app_config_within(path, "/x/App.AppImage", AppConfig { website: "https://example.com" }, 30_000_000u64)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut
+        }
+        assert timed_out
+        assert load_app_configs(path).len() == 0u64
+    }
+}
+
+test "cancellable copy and hash helpers stop before writing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cancel-io")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let source = std.path.join(root, "source.bin")
+        let dest = std.path.join(root, "dest.bin")
+        std.sys.write_text(source, "payload")?
+        let flag = CancelFlag.new()
+        CancelFlag.cancel(flag)
+        defer CancelFlag.release(move flag)
+        let copy_cancelled = try {
+            copy_file_cancellable(source, dest, flag)?
+            false
+        } catch {
+            std.sys.IoError { .. } => false
+            CancelError { .. } => true
+        }
+        assert copy_cancelled && !std.sys.Fs.exists(dest)?
+        let hash_cancelled = try {
+            let _ = hash_file_cancellable(source, .Md5, flag)?
+            false
+        } catch {
+            std.sys.IoError { .. } => false
+            CancelError { .. } => true
+        }
+        assert hash_cancelled
+    }
+}

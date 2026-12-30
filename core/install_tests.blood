@@ -593,3 +593,38 @@ test "install_app resolves default folder and XDG paths from the environment" {
         }
     }
 }
+
+test "cancelled install leaves no partial artifacts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-install-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = it_paths(root)
+        let tools_dir = std.path.join(root, "tools")
+        std.sys.Fs.make_dir_all(tools_dir)?
+        let log_path = std.path.join(root, "db.log")
+        let db = std.path.join(tools_dir, "update-desktop-database")
+        it_write_db_stub(db, log_path, "0")?
+        let tools = InstallTools { update_desktop_database: db }
+        let source = std.path.join(root, "Demo-1.AppImage")
+        it_write_appimage(source, 1u8)?
+        let entry = it_prepared(root, "cancel", source, "Demo", "1.0", false, "/opt/demo", "svg")
+        let settings = it_settings(paths)
+        let flag = CancelFlag.new()
+        CancelFlag.cancel(flag)
+        defer CancelFlag.release(move flag)
+        let cancelled = try {
+            let _ = install_app_with_cancel(move entry, settings, InstallOptions {}, paths, tools, flag)?
+            false
+        } catch {
+            InstallError { failure, .. } => failure == .Cancelled
+        }
+        assert cancelled
+        assert std.sys.Fs.exists(source)?
+        assert it_marker(source) == 1u8
+        assert !std.sys.Fs.exists(paths.appimages_dir)?
+        assert !std.sys.Fs.exists(paths.applications_dir)?
+        assert !it_has_temp_file(root)
+        assert load_app_configs(paths.apps_config_path).len() == 0u64
+    }
+}

@@ -750,3 +750,70 @@ test "portal picker encodes filters and decodes result URIs" {
         _ => assert false
     }
 }
+
+test "bounded process helper reports timeout and pre-cancelled runs skip work" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-bounded-proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let slow = std.path.join(root, "slow")
+        let marker = std.path.join(root, "ran.marker")
+        let script = "#!/bin/sh\ntouch '${marker}'\nexec sleep 5\n"
+        st_write_exec(slow, script)?
+        let cmd = std.sys.command(slow)
+        let res = run_bounded(mut cmd, 40_000_000u64)
+        assert res.timed_out() && !res.ok()
+
+        let flag = CancelFlag.new()
+        CancelFlag.cancel(flag)
+        defer CancelFlag.release(move flag)
+        let cmd2 = std.sys.command(slow)
+        let res2 = run_cancellable(mut cmd2, flag, 0u64)
+        assert res2.timed_out()
+    }
+}
+
+test "bounded helper commands time out with explicit errors or fallback" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-helper-timeouts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let folder = std.path.join(root, "folder")
+        std.sys.Fs.make_dir_all(folder)?
+        let slow = std.path.join(root, "slow-helper")
+        st_write_exec(slow, "#!/bin/sh\nexec sleep 5\n")?
+
+        let path_timed_out = try {
+            open_path_with_timeout(folder, slow, 40_000_000u64)?
+            false
+        } catch {
+            OpenError { failure, message } => failure == .Io && message.contains("Timed out")
+        }
+        assert path_timed_out
+
+        let url_timed_out = try {
+            open_url_with_timeout("https://example.com", slow, 40_000_000u64)?
+            false
+        } catch {
+            OpenError { failure, message } => failure == .Io && message.contains("Timed out")
+        }
+        assert url_timed_out
+
+        let db_timed_out = try {
+            update_desktop_database_with_timeout(slow, folder, 40_000_000u64)?
+            false
+        } catch {
+            SystemError { message } => message.contains("timed out")
+        }
+        assert db_timed_out
+
+        let doomed = std.path.join(folder, "Doomed.AppImage")
+        std.sys.write_text(doomed, "appimage")?
+        trash_path_within(doomed, slow, 40_000_000u64)?
+        assert !std.sys.Fs.exists(doomed)?
+
+        let ps_tools = LaunchTools { ps: slow.clone(), helper_timeout_ns: 40_000_000u64 }
+        let entry = AppEntry { name: "Demo", file_path: "/x/Demo.AppImage" }
+        assert is_app_running_with(entry, ps_tools) is .None
+    }
+}

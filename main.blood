@@ -15,7 +15,7 @@ pub fn early_response(args: Vec<str>) -> Option<str> {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, std.sys.Threads.Live, ui.WindowHost } {
         if early_response(std.os.args()) is .Some(text) {
             let _ = std.sys.Stdio.write_out(text) ?? ()
             return 0
@@ -25,8 +25,12 @@ pub fn main() -> u8 {
         core.prepare_log() ?? ()
         core.log_line(settings, "Starting Gear Pulse", false) ?? ()
         let folder = core.expand_tilde(settings.appimages_default_folder)
-        let state = app.State { settings, appimages_dir: folder }
-        app.refresh_installed(mut state)
+        let state = app.State {
+            settings: settings.clone()
+            settings_persisted: settings
+            appimages_dir: folder
+            initial_refresh: true
+        }
         let files = app.positional_file_args(std.os.args())
         if app.should_show_welcome(state.settings, files.len() > 0u64) {
             state.screen = .Welcome
@@ -34,8 +38,11 @@ pub fn main() -> u8 {
         if files.len() > 0u64 {
             let _ = app.open_local_files(mut state, files, true)
         }
-        let status = app.run(move state)
-        core.cleanup_run_temp() ?? ()
-        status
+        let runtime = app.start_live_jobs()
+        provide { app.Jobs = app.Jobs.Live(runtime) } {
+            let status = app.run(move state)
+            core.cleanup_run_temp() ?? ()
+            status
+        }
     }
 }

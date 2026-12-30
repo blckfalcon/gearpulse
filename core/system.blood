@@ -69,6 +69,10 @@ pub fn open_path(path: str) -> () needs { std.sys.Fs, std.sys.Process } fails { 
 }
 
 pub fn open_path_with(path: str, opener: str) -> () needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
+    open_path_with_timeout(path, opener, HELPER_TIMEOUT_NS)?
+}
+
+pub fn open_path_with_timeout(path: str, opener: str, timeout_ns: u64) -> () needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
     if path.is_empty() {
         fail OpenError { failure: .Failed, message: "Cannot open an empty path" }
     }
@@ -80,9 +84,12 @@ pub fn open_path_with(path: str, opener: str) -> () needs { std.sys.Fs, std.sys.
     }
     let cmd = std.sys.command(opener)
     std.sys.arg(mut cmd, path)
-    let _out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => fail OpenError { failure: .Io, message: "Cannot launch ${opener}" }
-        std.sys.Nonzero { .. } => fail OpenError { failure: .Failed, message: "Cannot open path: ${path}" }
+    let result = run_bounded(mut cmd, timeout_ns)
+    match result.failure {
+        .Some(.TimedOut) => fail OpenError { failure: .Io, message: "Timed out launching ${opener}" }
+        .Some(.Io) => fail OpenError { failure: .Io, message: "Cannot launch ${opener}: ${std.sys.IoKind.message(result.io_kind)}" }
+        .Some(.Nonzero) => fail OpenError { failure: .Failed, message: "Cannot open path: ${path}" }
+        .None => {}
     }
 }
 
@@ -91,6 +98,10 @@ pub fn open_url(url: str) -> () needs { std.sys.Process } fails { OpenError } {
 }
 
 pub fn open_url_with(raw_url: str, opener: str) -> () needs { std.sys.Process } fails { OpenError } {
+    open_url_with_timeout(raw_url, opener, HELPER_TIMEOUT_NS)?
+}
+
+pub fn open_url_with_timeout(raw_url: str, opener: str, timeout_ns: u64) -> () needs { std.sys.Process } fails { OpenError } {
     let url = normalize_website(raw_url) catch {
         EditError { message, .. } => fail OpenError { failure: .Failed, message }
     }
@@ -99,9 +110,12 @@ pub fn open_url_with(raw_url: str, opener: str) -> () needs { std.sys.Process } 
     }
     let cmd = std.sys.command(opener)
     std.sys.arg(mut cmd, url)
-    let _out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => fail OpenError { failure: .Io, message: "Cannot launch ${opener}" }
-        std.sys.Nonzero { .. } => fail OpenError { failure: .Failed, message: "Cannot open URL: ${url}" }
+    let result = run_bounded(mut cmd, timeout_ns)
+    match result.failure {
+        .Some(.TimedOut) => fail OpenError { failure: .Io, message: "Timed out launching ${opener}" }
+        .Some(.Io) => fail OpenError { failure: .Io, message: "Cannot launch ${opener}: ${std.sys.IoKind.message(result.io_kind)}" }
+        .Some(.Nonzero) => fail OpenError { failure: .Failed, message: "Cannot open URL: ${url}" }
+        .None => {}
     }
 }
 
@@ -214,21 +228,28 @@ pub fn update_desktop_database(applications_dir: str) -> () needs { std.sys.Proc
 }
 
 pub fn update_desktop_database_with(tool: str, applications_dir: str) -> () needs { std.sys.Process } fails { SystemError } {
+    update_desktop_database_with_timeout(tool, applications_dir, HELPER_TIMEOUT_NS)?
+}
+
+pub fn update_desktop_database_with_timeout(tool: str, applications_dir: str, timeout_ns: u64) -> () needs { std.sys.Process } fails { SystemError } {
     if tool.is_empty() {
         fail SystemError { message: "No desktop database tool configured" }
     }
     let cmd = std.sys.command(tool)
     std.sys.arg(mut cmd, applications_dir)
     std.sys.arg(mut cmd, "-q")
-    let _out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { kind, .. } => fail SystemError { message: "Cannot launch ${tool}: ${std.sys.IoKind.message(kind)}" }
-        std.sys.Nonzero { output } => {
-            let detail = output.stderr.trim()
+    let result = run_bounded(mut cmd, timeout_ns)
+    match result.failure {
+        .Some(.TimedOut) => fail SystemError { message: "${tool} timed out for ${applications_dir}" }
+        .Some(.Io) => fail SystemError { message: "Cannot launch ${tool}: ${std.sys.IoKind.message(result.io_kind)}" }
+        .Some(.Nonzero) => {
+            let detail = result.stderr.trim()
             if detail.is_empty() {
                 fail SystemError { message: "${tool} failed for ${applications_dir}" }
             }
             fail SystemError { message: "${tool} failed: ${detail}" }
         }
+        .None => {}
     }
 }
 
@@ -300,6 +321,49 @@ pub fn pick_folder_with(tools: FolderPickerTools) -> FolderPick needs { std.sys.
     }
 }
 
+
+priv fn run_folder_picker_cancel(program: str, zenity: bool, flag: CancelFlag) -> PickerAttempt needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    if zenity {
+        std.sys.arg(mut cmd, "--file-selection")
+        std.sys.arg(mut cmd, "--directory")
+    } else {
+        std.sys.arg(mut cmd, "--getexistingdirectory")
+    }
+    let result = run_cancellable(mut cmd, flag, 0u64)
+    if result.timed_out() { return .Cancelled }
+    match result.failure {
+        .Some(.Io) => {
+            if result.io_kind is .NotFound { return .Unavailable }
+            return .Failed { message: "Cannot launch folder picker: ${std.sys.IoKind.message(result.io_kind)}" }
+        }
+        .Some(.Nonzero) => {
+            let detail = result.stderr.trim()
+            if detail.is_empty() { return .Cancelled }
+            return .Failed { message: "Folder picker failed: ${detail}" }
+        }
+        .Some(.TimedOut) => return .Cancelled
+        .None => {}
+    }
+    let path = result.stdout.trim()
+    if path.is_empty() { return .Cancelled }
+    .Picked { path: path.clone() }
+}
+
+pub fn pick_folder_with_cancel(tools: FolderPickerTools, flag: CancelFlag) -> FolderPick needs { std.sys.Process, std.sys.Clock } {
+    match run_folder_picker_cancel(tools.zenity, true, flag) {
+        .Picked { path } => .Picked { path }
+        .Cancelled => .Cancelled
+        .Failed { message } => .Failed { message }
+        .Unavailable => match run_folder_picker_cancel(tools.kdialog, false, flag) {
+            .Picked { path } => .Picked { path }
+            .Cancelled => .Cancelled
+            .Failed { message } => .Failed { message }
+            .Unavailable => .Failed { message: "No folder picker is available. Install zenity or kdialog." }
+        }
+    }
+}
+
 pub fn validate_folder(raw_path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { FolderError } {
     let trimmed = raw_path.trim()
     if trimmed.is_empty() { fail FolderError { message: "The folder path cannot be empty." } }
@@ -329,23 +393,22 @@ pub fn validate_folder(raw_path: str) -> str needs { std.sys.Fs, std.sys.Env } f
 }
 
 pub fn trash_path(path: str, gio_tool: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    trash_path_within(path, gio_tool, HELPER_TIMEOUT_NS)?
+}
+
+pub fn trash_path_within(path: str, gio_tool: str, timeout_ns: u64) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let exists = std.sys.Fs.exists(path)?
     if !exists { return }
     let cmd = std.sys.command(gio_tool)
     std.sys.arg(mut cmd, "trash")
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, path)
-    let trashed = try {
-        let _out = std.sys.Process.run(cmd)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-        std.sys.Nonzero { .. } => false
-    }
+    let trashed = run_bounded(mut cmd, timeout_ns).ok()
     if trashed {
         let still_exists = std.sys.Fs.exists(path)?
         if !still_exists { return }
     }
+    if !std.sys.Fs.exists(path)? { return }
     std.sys.Fs.remove_tree(path)?
 }
 

@@ -166,7 +166,7 @@ priv fn write_all_failing_tools(tools: ExtractTools, log_path: str) -> () needs 
     write_fail_tool(tools.unsquashfs, "unsquashfs", log_path)?
 }
 
-priv fn extract_fixture_with_dwarfs(dir: str, tag: str, fixture: str) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ExtractError } {
+priv fn extract_fixture_with_dwarfs(dir: str, tag: str, fixture: str) -> ExtractedMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, ExtractError } {
     let tools_dir = std.path.join(dir, "tools-${tag}")
     std.sys.Fs.make_dir_all(tools_dir)?
     let tools = tools_in(tools_dir)

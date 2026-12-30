@@ -193,7 +193,7 @@ priv fn ae_write_failing_extract_tools(tools: ExtractTools, log_path: str) -> ()
     ae_write_fail_tool(tools.unsquashfs, "unsquashfs", log_path)?
 }
 
-priv fn ae_install_initial(root: str, paths: InstallPaths, settings: Settings, tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, InstallError } {
+priv fn ae_install_initial(root: str, paths: InstallPaths, settings: Settings, tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, InstallError } {
     let source = std.path.join(root, "Demo-1.AppImage")
     ae_write_appimage(source, 1u8)?
     let entry = ae_prepared(root, "initial", source, "Demo", "1.0.0", "env FOO=bar /opt/demo --old %F", "svg", "old-icon")?
@@ -607,6 +607,41 @@ test "reload_metadata rejects non-installed entries without touching disk" {
             EditError { failure, .. } => failure == .NotInstalled
         }
         assert rejected
+        assert !std.sys.Fs.exists(extraction_root)?
+    }
+}
+
+test "cancelled reload metadata leaves the app, config and temp files intact" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-reload-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = ae_paths(root)
+        let settings = ae_settings(paths)
+        let install_tools = InstallTools { update_desktop_database: std.path.join(root, "missing-tool") }
+        let installed = ae_install_initial(root, paths, settings, install_tools)?
+        let dest_app = installed.file_path.clone()
+        let dest_desktop = (installed.desktop_file_path ?? "").clone()
+        let dest_icon = (installed.icon_path ?? "").clone()
+        let _ = update_website_with(installed, "https://example.com/keep", paths.apps_config_path)?
+        let desktop_before = std.sys.Fs.read_text(dest_desktop)?
+        let icon_before = std.sys.Fs.read_text(dest_icon)?
+        let config_before = get_app_config(paths.apps_config_path, dest_app)
+        let extraction_root = std.path.join(root, "extract-cancel")
+        let flag = CancelFlag.new()
+        CancelFlag.cancel(flag)
+        defer CancelFlag.release(move flag)
+        let cancelled = try {
+            let _ = reload_metadata_with_cancel(installed, settings, extraction_root, ExtractTools {}, paths, install_tools, flag)?
+            false
+        } catch {
+            EditError { failure, .. } => failure == .Cancelled
+        }
+        assert cancelled
+        assert ae_marker(dest_app) == 1u8
+        assert std.sys.Fs.read_text(dest_desktop)? == desktop_before
+        assert std.sys.Fs.read_text(dest_icon)? == icon_before
+        assert get_app_config(paths.apps_config_path, dest_app) == config_before
         assert !std.sys.Fs.exists(extraction_root)?
     }
 }

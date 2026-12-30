@@ -13,7 +13,7 @@ priv fn ut_paths(root: str) -> UninstallPaths {
     }
 }
 
-priv fn ut_make_entry(paths: UninstallPaths, app_dir: str, name: str, external: bool) -> AppEntry needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn ut_make_entry(paths: UninstallPaths, app_dir: str, name: str, external: bool) -> AppEntry needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let icons_dir = std.path.join(app_dir, ".icons")
     std.sys.Fs.make_dir_all(icons_dir)?
     std.sys.Fs.make_dir_all(paths.applications_dir)?
@@ -321,5 +321,33 @@ test "icons outside .icons directories and external desktop entries are left unt
         assert std.sys.Fs.exists(desktop_icon)?
         assert std.sys.Fs.exists(entry_icon)?
         assert load_app_configs(paths.apps_config_path).len() == 0u64
+    }
+}
+
+test "cancelled uninstall leaves app, desktop, icon and config intact" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-uninstall-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let paths = ut_paths(root)
+        let app_dir = std.path.join(root, "AppImages")
+        let entry = ut_make_entry(paths, app_dir, "Demo", false)?
+        let app_path = entry.file_path.clone()
+        let desktop_path = (entry.desktop_file_path ?? "").clone()
+        let icon_path = (entry.icon_path ?? "").clone()
+        let flag = CancelFlag.new()
+        CancelFlag.cancel(flag)
+        defer CancelFlag.release(move flag)
+        let cancelled = try {
+            let _ = uninstall_app_with_cancel(move entry, UninstallOptions {}, paths, UninstallTools {}, flag)?
+            false
+        } catch {
+            UninstallError { failure, .. } => failure == .Cancelled
+        }
+        assert cancelled
+        assert std.sys.Fs.exists(app_path)?
+        assert std.sys.Fs.exists(desktop_path)?
+        assert std.sys.Fs.exists(icon_path)?
+        assert load_app_configs(paths.apps_config_path).len() == 1u64
     }
 }
