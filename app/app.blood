@@ -4621,8 +4621,8 @@ priv fn draw_notice(mut v: ui.View<Msg>, s: State, p: Palette) {
 priv fn declare_window(mut r: ui.app.Runner<ui.app.Main, Msg>, window_w: f32, window_h: f32) {
     let spec = ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(window_w, window_h)
-            min: .Some(ui.app.Size.new(MIN_WINDOW_SIZE.to_f32(), MIN_WINDOW_SIZE.to_f32()))
+            initial_size: ui.Size.new(window_w, window_h)
+            min: .Some(ui.Size.new(MIN_WINDOW_SIZE.to_f32(), MIN_WINDOW_SIZE.to_f32()))
         }
     }
     r.sh.window_with(ui.app.MAIN, "Gear Pulse", spec)

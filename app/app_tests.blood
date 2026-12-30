@@ -1719,7 +1719,7 @@ exit 0
             assert w_edit.edit_field_with(mut s, details_website_field_id(), ui.FieldChange {
                 operation: .Paste
                 text: "https://example.com/app"
-                selection: ui.FieldSelection { anchor: 0u64, caret: invalid_len }
+                selection: ui.doc.Selection { anchor: 0u64, caret: invalid_len }
             }, draw, scene_on)
             assert s.website_draft == "https://example.com/app"
             assert s.website_error.is_empty()
@@ -1808,14 +1808,14 @@ test "environment variables editor stages changes validates duplicates and saves
             assert w1.edit_field_with(mut s, key_id, ui.FieldChange {
                 operation: .Paste
                 text: "BAR"
-                selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+                selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 }
             }, draw, scene_on)
             assert s.env_rows[1u64].key == "BAR"
             w1.input_with(mut s, .Focus { id: value_id }, draw, scene_on)
             assert w1.edit_field_with(mut s, value_id, ui.FieldChange {
                 operation: .Paste
                 text: "1"
-                selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+                selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 }
             }, draw, scene_on)
             assert s.env_rows[1u64].value == "1"
             assert s.env_error.is_empty()
