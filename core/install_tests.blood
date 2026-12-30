@@ -152,7 +152,7 @@ test "fresh install copies AppImage, icon, desktop entry and config" {
         it_write_appimage(source, 1u8)?
         let entry = it_prepared(root, "fresh", source, "My App 2.0!", "1.2.3", false, "/opt/demo --flag %F %u", "svg")
         let settings = it_settings(paths)
-        let result = it_install(move entry, settings, InstallOptions { update_logic: .Keep, updating_from: .None }, paths, tools)?
+        let result = it_install(move entry, settings, InstallOptions { source: .Fresh { update_logic: .Keep } }, paths, tools)?
 
         let dest_app = std.path.join(paths.appimages_dir, "my_app_2.0.AppImage")
         let dest_desktop = std.path.join(paths.applications_dir, "my_app_2.0.desktop")
@@ -272,7 +272,7 @@ test "keep duplicate creates separate artifacts and suffixed display name" {
         let source2 = std.path.join(root, "Demo-2.AppImage")
         it_write_appimage(source2, 2u8)?
         let entry2 = it_prepared(root, "keep2", source2, "Demo", "2.0.0", false, "/opt/demo --two %U", "png")
-        let second = it_install(move entry2, settings, InstallOptions { update_logic: .Keep, updating_from: .None }, paths, tools)?
+        let second = it_install(move entry2, settings, InstallOptions { source: .Fresh { update_logic: .Keep } }, paths, tools)?
         let second_app = std.path.join(paths.appimages_dir, "demo_2_0_0.AppImage")
         let second_desktop = std.path.join(paths.applications_dir, "demo_2_0_0.desktop")
         let second_icon = std.path.join(std.path.join(paths.appimages_dir, ".icons"), "demo_2_0_0.png")
@@ -300,7 +300,7 @@ test "keep duplicate creates separate artifacts and suffixed display name" {
         let source4 = std.path.join(root, "HashApp-2.AppImage")
         it_write_appimage(source4, 5u8)?
         let hash_entry2 = it_prepared(root, "hash2", source4, "HashApp", "", false, "/opt/hash", "svg")
-        let hash_second = it_install(move hash_entry2, settings, InstallOptions { update_logic: .Keep, updating_from: .None }, paths, tools)?
+        let hash_second = it_install(move hash_entry2, settings, InstallOptions { source: .Fresh { update_logic: .Keep } }, paths, tools)?
         let expected_md5 = it_hash(source4, .Md5)?
         assert hash_second.name == "HashApp (${expected_md5[0..6]})"
         assert hash_second.file_path == std.path.join(paths.appimages_dir, "hashapp_0.AppImage")
@@ -338,7 +338,7 @@ test "replace reuses paths, honors customized args/env and updates new defaults"
         let entry2 = it_prepared(root, "rep2", source2, "Demo", "2.0.0", false, "env NEW=1 /opt/demo --new %U", "svg")
         let old1_list = list_installed(paths.applications_dir, paths.appimages_dir, true)
         let .Some(old1) = old1_list.get_cloned(0) else { assert false; return }
-        let installed2 = it_install(move entry2, settings, InstallOptions { update_logic: .Replace, updating_from: .Some(old1) }, paths, tools)?
+        let installed2 = it_install(move entry2, settings, InstallOptions { source: .Update { previous: old1 } }, paths, tools)?
         assert installed2.file_path == dest_app
         assert installed2.desktop_file_path == .Some(dest_desktop.clone())
         assert installed2.name == "Demo"
@@ -375,7 +375,7 @@ test "replace reuses paths, honors customized args/env and updates new defaults"
         let source3 = std.path.join(root, "Demo-3.AppImage")
         it_write_appimage(source3, 3u8)?
         let entry3 = it_prepared(root, "rep3", source3, "Demo", "3.0.0", false, "/opt/demo --newer %F", "png")
-        let installed3 = it_install(move entry3, settings, InstallOptions { update_logic: .Replace, updating_from: .Some(old2) }, paths, tools)?
+        let installed3 = it_install(move entry3, settings, InstallOptions { source: .Update { previous: old2 } }, paths, tools)?
         let new_icon = std.path.join(std.path.join(paths.appimages_dir, ".icons"), "demo.png")
         assert installed3.file_path == dest_app
         assert installed3.name == "Demo"
@@ -473,7 +473,7 @@ test "install rollback restores old version when replace config save fails" {
         let old_list = list_installed(paths.applications_dir, paths.appimages_dir, true)
         let .Some(old) = old_list.get_cloned(0) else { assert false; return }
         let failed = try {
-            let _ = it_install(move entry2, settings, InstallOptions { update_logic: .Replace, updating_from: .Some(old) }, broken_paths, tools)?
+            let _ = it_install(move entry2, settings, InstallOptions { source: .Update { previous: old } }, broken_paths, tools)?
             false
         } catch {
             InstallError { failure, .. } => failure == .Io

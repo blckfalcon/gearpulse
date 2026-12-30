@@ -25,9 +25,13 @@ pub struct InstallTools {
     pub update_desktop_database: str = "update-desktop-database"
 }
 
+pub enum InstallSource {
+    Fresh { update_logic: UpdateLogic = .Replace }
+    Update { previous: AppEntry }
+}
+
 pub struct InstallOptions {
-    pub update_logic: UpdateLogic = .Replace
-    pub updating_from: Option<AppEntry> = .None
+    pub source: InstallSource = .Fresh { update_logic: .Replace }
 }
 
 pub fn install_app(move entry: AppEntry, settings: Settings, move options: InstallOptions) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { InstallError } {
@@ -53,8 +57,14 @@ pub fn install_app_with_cancel(move entry: AppEntry, settings: Settings, move op
     if !can_install_file(source_path) {
         fail InstallError { failure: .UnsupportedFile, message: "Not a supported AppImage: ${source_path}" }
     }
-    let update_logic = options.update_logic
-    let replacing = options.updating_from
+    let replacing: Option<AppEntry> = .None
+    let update_logic = match move options.source {
+        .Fresh { update_logic } => update_logic
+        .Update { previous } => {
+            replacing = .Some(previous)
+            UpdateLogic.Replace
+        }
+    }
 
     let has_updating = false
     let replacing_path = ""

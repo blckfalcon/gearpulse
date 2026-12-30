@@ -48,11 +48,16 @@ pub enum JobOutcome {
     IconLoaded { path: str, signature: str, data: Option<gearpulse.core.IconData> }
 }
 
+@derive(Eq, Show)
+pub enum JobStatus {
+    Ok
+    Cancelled
+    Failed { message: str }
+}
+
 pub struct JobEvent {
     pub id: u64 = 0u64
-    pub ok: bool = true
-    pub cancelled: bool = false
-    pub error: str = ""
+    pub status: JobStatus = .Ok
     pub outcome: JobOutcome
 }
 
@@ -71,11 +76,11 @@ priv fn ok_event(move outcome: JobOutcome) -> JobEvent {
 }
 
 priv fn error_event(move outcome: JobOutcome, move message: str) -> JobEvent {
-    JobEvent { ok: false, error: message, outcome }
+    JobEvent { status: .Failed { message }, outcome }
 }
 
 priv fn cancelled_event(move outcome: JobOutcome) -> JobEvent {
-    JobEvent { ok: false, cancelled: true, error: "Cancelled", outcome }
+    JobEvent { status: .Cancelled, outcome }
 }
 
 priv fn empty_refreshed() -> JobOutcome {
@@ -339,7 +344,6 @@ struct ActiveJob {
 
 pub struct LiveState {
     priv next: u64
-    priv pending: u64
     priv senders: Vec<std.sync.Sink<JobEnvelope>>
     priv handles: Vec<std.sys.Thread<()>>
     priv active: Vec<ActiveJob>
@@ -406,7 +410,6 @@ pub fn start_live_jobs() -> std.sync.Mutex<LiveState> needs { std.sys.Threads, s
     }
     std.sync.Mutex.new(LiveState {
         next: 0u64
-        pending: 0u64
         senders
         handles
         active
@@ -432,7 +435,6 @@ priv fn shutdown_live_state(mut state: LiveState) {
         let ActiveJob { cancel, .. } = job
         gearpulse.core.CancelFlag.release(move cancel)
     }
-    state.pending = 0u64
 }
 
 priv fn release_active_job(move job: ActiveJob) {
@@ -469,8 +471,7 @@ pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
             if std.Vec.is_empty_linear(st.senders) {
                 st.local_events.push(JobEvent {
                     id
-                    ok: false
-                    error: "No background workers available"
+                    status: .Failed { message: "No background workers available" }
                     outcome: .Noop
                 })
                 return id
@@ -500,7 +501,6 @@ pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
             match sent {
                 .Ok(()) => {
                     std.Vec.push_linear(mut st.active, ActiveJob { id, cancel })
-                    st.pending += 1u64
                 }
                 .Err(.Full { item }) => {
                     let failed = item
@@ -508,8 +508,7 @@ pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
                     gearpulse.core.CancelFlag.release(move cancel)
                     st.local_events.push(JobEvent {
                         id
-                        ok: false
-                        error: "Background job queue is full"
+                        status: .Failed { message: "Background job queue is full" }
                         outcome: .Noop
                     })
                 }
@@ -519,8 +518,7 @@ pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
                     gearpulse.core.CancelFlag.release(move cancel)
                     st.local_events.push(JobEvent {
                         id
-                        ok: false
-                        error: "Background workers are not running"
+                        status: .Failed { message: "Background workers are not running" }
                         outcome: .Noop
                     })
                 }
@@ -555,7 +553,6 @@ pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
                 let next = std.sync.Channel.try_recv(st.events)
                 match move next {
                     .Ok(event) => {
-                        if st.pending > 0u64 { st.pending -= 1u64 }
                         out.push(event.clone())
                     }
                     .Err(.Empty) => break
@@ -586,7 +583,7 @@ pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
         out
     }
     fn pending() -> u64 {
-        state.with { st => st.pending }
+        state.with { st => std.Vec.len_linear(st.active) }
     }
     fn run_next() -> bool {
         false
@@ -602,13 +599,13 @@ struct ManualJob {
     id: u64
     request: JobRequest
     env: std.sys.EnvMap
+    cancelled: bool = false
 }
 
 struct ManualState {
     next: u64 = 0u64
     queue: Vec<ManualJob> = []
     events: Vec<JobEvent> = []
-    cancelled: Vec<u64> = []
 }
 
 priv fn manual_cleanup(move state: std.sync.Mutex<ManualState>) {
@@ -629,13 +626,15 @@ pub layer Jobs.Manual: Jobs needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
     }
     fn cancel(id: u64) {
         state.with { mut st =>
-            st.cancelled.push(id)
+            for job in mut st.queue {
+                if job.id == id { job.cancelled = true }
+            }
         }
     }
     fn cancel_all() {
         state.with { mut st =>
-            for job in st.queue {
-                st.cancelled.push(job.id)
+            for job in mut st.queue {
+                job.cancelled = true
             }
         }
     }
@@ -665,15 +664,8 @@ pub layer Jobs.Manual: Jobs needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
             .Some(found) => found
             .None => return false
         }
-        let is_cancelled = state.with { st =>
-            let found = false
-            for id in st.cancelled {
-                if id == job.id { found = true }
-            }
-            found
-        }
         let flag = gearpulse.core.CancelFlag.new()
-        if is_cancelled {
+        if job.cancelled {
             gearpulse.core.CancelFlag.cancel(flag)
         }
         let job_id = job.id
@@ -691,7 +683,6 @@ pub layer Jobs.Manual: Jobs needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
         state.with { mut st =>
             st.queue.clear()
             st.events.clear()
-            st.cancelled.clear()
         }
     }
 }

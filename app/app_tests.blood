@@ -24,13 +24,13 @@ priv fn pump_one_manual_job(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs 
 }
 
 priv fn pump_until_multi_loaded(mut s: State, mut cmds: ui.Cmds<Msg>, target: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, Jobs } {
-    while s.multi.loaded < target {
+    while multi_loaded_count(s) < target {
         if !pump_one_manual_job(mut s, mut cmds) { break }
     }
 }
 
 priv fn pump_until_multi_installed(mut s: State, mut cmds: ui.Cmds<Msg>, target: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, Jobs } {
-    while s.multi.installing && s.multi.install_done < target {
+    while multi_installing(s) && multi_install_done_count(s) < target {
         if !pump_one_manual_job(mut s, mut cmds) { break }
     }
 }
@@ -181,6 +181,275 @@ priv fn render(s: State, vw: f32, vh: f32) -> ui.Scene<Msg> {
     w
 }
 
+priv fn preview_of(s: State) -> PreviewState {
+    match s.details {
+        .Preview { preview } => preview.clone()
+        _ => PreviewState {}
+    }
+}
+
+priv fn has_preview(s: State) -> bool {
+    s.details is .Preview { .. }
+}
+
+priv fn preview_entry(s: State) -> gearpulse.core.AppEntry {
+    preview_of(s).entry
+}
+
+priv fn preview_hashes(s: State) -> PreviewHashes {
+    preview_of(s).hashes
+}
+
+priv fn preview_hashes_meta(s: State) -> gearpulse.core.AppImageMetadata {
+    match preview_hashes(s) {
+        .Loaded { meta } => meta
+        _ => gearpulse.core.AppImageMetadata {}
+    }
+}
+
+priv fn preview_metadata(s: State) -> PreviewMetadata {
+    preview_of(s).metadata
+}
+
+priv fn preview_install(s: State) -> PreviewInstall {
+    preview_of(s).install
+}
+
+priv fn preview_hashes_job_id(s: State) -> u64 {
+    match preview_hashes(s) {
+        .Loading { job } => job.id()
+        _ => 0u64
+    }
+}
+
+priv fn preview_install_job_id(s: State) -> u64 {
+    match preview_install(s) {
+        .Installing { job } => job.id()
+        _ => 0u64
+    }
+}
+
+priv fn preview_install_cancelling(s: State) -> bool {
+    match preview_install(s) {
+        .Installing { job } => job.is_cancelling()
+        .Idle => false
+    }
+}
+
+priv fn preview_hashes_cancelling(s: State) -> bool {
+    match preview_hashes(s) {
+        .Loading { job } => job.is_cancelling()
+        _ => false
+    }
+}
+
+priv fn set_preview_entry(mut s: State, move entry: gearpulse.core.AppEntry) {
+    match s.details {
+        .Preview { preview } => {
+            let updated = preview.clone()
+            updated.entry = entry
+            s.details = .Preview { preview: updated }
+        }
+        _ => {}
+    }
+}
+
+priv fn set_preview_hashes_meta(mut s: State, move meta: gearpulse.core.AppImageMetadata) {
+    match s.details {
+        .Preview { preview } => {
+            let updated = preview.clone()
+            updated.hashes = .Loaded { meta }
+            s.details = .Preview { preview: updated }
+        }
+        _ => {}
+    }
+}
+
+priv fn set_preview_metadata(mut s: State, metadata: PreviewMetadata) {
+    match s.details {
+        .Preview { preview } => {
+            let updated = preview.clone()
+            updated.metadata = metadata
+            s.details = .Preview { preview: updated }
+        }
+        _ => {}
+    }
+}
+
+priv fn set_preview_duplicate(mut s: State, duplicate_path: str) {
+    match s.details {
+        .Preview { preview } => {
+            let updated = preview.clone()
+            updated.duplicate_path = .Some(duplicate_path.clone())
+            s.details = .Preview { preview: updated }
+        }
+        _ => {}
+    }
+}
+
+priv fn set_preview_install(mut s: State, install: PreviewInstall) {
+    match s.details {
+        .Preview { preview } => {
+            let updated = preview.clone()
+            updated.install = install
+            s.details = .Preview { preview: updated }
+        }
+        _ => {}
+    }
+}
+
+priv fn drafts_of(s: State) -> DetailsDrafts {
+    match s.details {
+        .Installed { drafts, .. } => drafts.clone()
+        _ => DetailsDrafts {}
+    }
+}
+
+priv fn selected_index(s: State) -> Option<u64> {
+    match s.details {
+        .Installed { index, .. } => .Some(index)
+        _ => .None
+    }
+}
+
+priv fn modal_error_title(s: State) -> str {
+    match s.modal {
+        .Some(.Error { title, .. }) => title.clone()
+        _ => ""
+    }
+}
+
+priv fn modal_error_message(s: State) -> str {
+    match s.modal {
+        .Some(.Error { message, .. }) => message.clone()
+        _ => ""
+    }
+}
+
+priv fn update_percent_of(s: State) -> u8 {
+    match s.update {
+        .Some(progress) => progress.percent
+        .None => 0u8
+    }
+}
+
+priv fn multi_loading(s: State) -> bool {
+    s.multi.stage is .Loading { .. }
+}
+
+priv fn multi_installing(s: State) -> bool {
+    s.multi.stage is .Installing { .. }
+}
+
+priv fn multi_loaded_count(s: State) -> u64 {
+    match s.multi.stage {
+        .Loading { load } => load.loaded
+        .Ready { load } => load.loaded
+        _ => 0u64
+    }
+}
+
+priv fn multi_total_count(s: State) -> u64 {
+    match s.multi.stage {
+        .Loading { load } => load.total
+        .Ready { load } => load.total
+        _ => 0u64
+    }
+}
+
+priv fn multi_skipped_count(s: State) -> u64 {
+    match s.multi.stage {
+        .Loading { load } => load.skipped
+        .Ready { load } => load.skipped
+        _ => 0u64
+    }
+}
+
+priv fn multi_load_job_id(s: State) -> u64 {
+    match s.multi.stage {
+        .Loading { load } => match load.job {
+            .Some(job) => job.id()
+            .None => 0u64
+        }
+        _ => 0u64
+    }
+}
+
+priv fn multi_install_job_id(s: State) -> u64 {
+    match s.multi.stage {
+        .Installing { install } => match install.job {
+            .Some(job) => job.id()
+            .None => 0u64
+        }
+        _ => 0u64
+    }
+}
+
+priv fn multi_install_cancelling(s: State) -> bool {
+    match s.multi.stage {
+        .Installing { install } => match install.job {
+            .Some(job) => job.is_cancelling()
+            .None => false
+        }
+        _ => false
+    }
+}
+
+priv fn multi_install_done_count(s: State) -> u64 {
+    match s.multi.stage {
+        .Installing { install } => install.done
+        _ => 0u64
+    }
+}
+
+priv fn multi_install_total_count(s: State) -> u64 {
+    match s.multi.stage {
+        .Installing { install } => install.total
+        _ => 0u64
+    }
+}
+
+priv fn multi_pending_files(s: State) -> Vec<str> {
+    match s.multi.stage {
+        .Loading { load } => load.pending.clone()
+        _ => []
+    }
+}
+
+priv fn multi_item_installed(s: State, index: u64) -> bool {
+    if index >= s.multi.items.len() { return false }
+    s.multi.items[index].state is .Installed { .. }
+}
+
+priv fn lookup_job_id(map: Map<str, PendingJob>, key: str) -> u64 {
+    match map.lookup_str(key) {
+        .Some(job) => job.id()
+        .None => 0u64
+    }
+}
+
+priv fn lookup_job_cancelling(map: Map<str, PendingJob>, key: str) -> bool {
+    match map.lookup_str(key) {
+        .Some(job) => job.is_cancelling()
+        .None => false
+    }
+}
+
+priv fn decoded_icon_count(s: State) -> u64 {
+    let count = 0u64
+    for key in s.icon_loads.keys_view() {
+        if s.icon_loads.lookup_str(key) is .Some(.Decoded { .. }) { count += 1u64 }
+    }
+    count
+}
+
+priv fn decoded_icon(s: State, path: str) -> Option<gearpulse.core.IconData> {
+    match s.icon_loads.lookup_str(path) {
+        .Some(.Decoded { data, .. }) => .Some(data.clone())
+        _ => .None
+    }
+}
+
 test "shell draws the installed heading, actions and empty state" {
     let s = State {}
     let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
@@ -258,14 +527,14 @@ test "search button opens the filter bar" {
         let text = ui.OutlineText {}
         let _ = w.step_with(s, mut sh, text, draw)
         w.input_with(mut s, .Activate { id: search_button_id() }, draw, scene_on)
-        assert s.search_open
+        assert s.search is .Open { .. }
         let _ = w.step_with(s, mut sh, text, draw)
         assert w.rect_of(search_field_id()) is .Some(_)
     }
 }
 
 test "installed list renders app rows and filters by query" {
-    let s = State { apps: sample_apps(), search_query: "vsc" }
+    let s = State { apps: sample_apps(), search: .Open { query: "vsc" } }
     assert filtered_count(s) == 1u64
     let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
     w.prefer(.Instant)
@@ -465,7 +734,7 @@ test "every route draws its header title and back control" {
     let screens: Vec<Screen> = [.Details, .MultiInstall, .MultiUpdate, .Preferences, .Welcome]
     let titles: Vec<str> = ["LibreWolf", "Install AppImages", "Updates", "Preferences", "Welcome"]
     for i in 0..screens.len() {
-        let s = State { screen: screens[i], apps: sample_apps(), selected_app: .Some(0u64) }
+        let s = State { screen: screens[i], apps: sample_apps(), details: .Installed { index: 0u64, drafts: DetailsDrafts {} } }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
@@ -501,7 +770,7 @@ test "selecting an app pushes details and back returns through the history stack
 
         w.input_with(mut s, .Activate { id: app_row_id(1u64) }, draw, scene_on)
         assert s.screen is .Details
-        assert s.selected_app == .Some(1u64)
+        assert selected_index(s) == .Some(1u64)
         assert s.history.len() == 1u64 && s.history[0u64] is .Installed
         let _ = w.step_with(s, mut sh, text, draw)
         assert has_text(painted_texts(w), "VSCodium")
@@ -564,13 +833,13 @@ test "shortcuts drive search, preferences, welcome, back and quit" {
         let ctrl = ui.Mods { cmd: true }
 
         send_key(mut w, mut s, .Char { ch: 'f' }, ctrl)
-        assert s.screen is .Installed && s.search_open && s.history.len() == 0u64
+        assert s.screen is .Installed && s.search is .Open { .. } && s.history.len() == 0u64
         assert w.rect_of(search_field_id()) is .Some(_)
         assert w.focused() == search_field_id()
 
-        s.search_query = "wolf"
+        s.search = .Open { query: "wolf" }
         send_key(mut w, mut s, .Escape, ui.Mods {})
-        assert !s.search_open && s.search_query.is_empty()
+        assert s.search is .Closed
 
         send_key(mut w, mut s, .Char { ch: ',' }, ctrl)
         assert s.screen is .Preferences
@@ -590,7 +859,7 @@ test "shortcuts drive search, preferences, welcome, back and quit" {
 
 test "escape follows modal, menu, search, back priority" {
     provide { std.sys.Host, Jobs = Jobs.Manual } {
-        let s = State { modal: .Some(.About), menu_open: true, search_open: true }
+        let s = State { modal: .Some(.About), menu_open: true, search: .Open { query: "" } }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
@@ -598,13 +867,13 @@ test "escape follows modal, menu, search, back priority" {
         let _ = w.step_with(s, mut sh, text, draw)
 
         send_key(mut w, mut s, .Escape, ui.Mods {})
-        assert s.modal is .None && s.menu_open && s.search_open && s.screen is .Installed
+        assert s.modal is .None && s.menu_open && s.search is .Open { .. } && s.screen is .Installed
 
         send_key(mut w, mut s, .Escape, ui.Mods {})
-        assert !s.menu_open && s.search_open && s.screen is .Installed
+        assert !s.menu_open && s.search is .Open { .. } && s.screen is .Installed
 
         send_key(mut w, mut s, .Escape, ui.Mods {})
-        assert !s.search_open && s.screen is .Installed
+        assert s.search is .Closed && s.screen is .Installed
 
         let back = State { screen: .Installed }
         navigate(mut back, .Preferences)
@@ -622,7 +891,7 @@ test "escape follows modal, menu, search, back priority" {
         let _ = w3.step_with(plain, mut sh3, ui.OutlineText {}, draw)
         let plain_mut = State {}
         send_key(mut w3, mut plain_mut, .Escape, ui.Mods {})
-        assert plain_mut.screen is .Installed && !plain_mut.search_open && !plain_mut.menu_open && plain_mut.modal is .None
+        assert plain_mut.screen is .Installed && plain_mut.search is .Closed && !plain_mut.menu_open && plain_mut.modal is .None
     }
 }
 
@@ -637,7 +906,7 @@ test "modal isolates background shortcuts and actions" {
         let ctrl = ui.Mods { cmd: true }
 
         send_key(mut w, mut s, .Char { ch: 'f' }, ctrl)
-        assert s.modal is .Some(.About) && !s.search_open && s.screen is .Installed
+        assert s.modal is .Some(.About) && s.search is .Closed && s.screen is .Installed
         send_key(mut w, mut s, .Char { ch: ',' }, ctrl)
         assert s.modal is .Some(.About) && s.screen is .Installed
         send_key(mut w, mut s, .F { n: 1u8 }, ui.Mods {})
@@ -719,9 +988,9 @@ printf '%s\n' '__OUT__'
             }
             let w = render(s, 700.0, 700.0)
             w.input_with(mut s, .Activate { id: open_button_id() }, draw, scene_on)
-            assert s.screen is .Details && s.preview.active
-            assert s.preview.entry.file_path == single
-            assert !s.from_file
+            assert s.screen is .Details && has_preview(s)
+            assert preview_entry(s).file_path == single
+            assert s.detail_mode is .Standard
             let log_text = std.sys.Fs.read_text(log_path)?
             assert log_text.contains("arg=--file-selection")
             assert log_text.contains("arg=--multiple")
@@ -782,9 +1051,9 @@ printf '%s\n' '__OUT__'
             }
             send_key(mut w_multi, mut multi_mut, .Char { ch: 'o' }, ctrl)
             assert multi_mut.screen is .MultiInstall
-            assert multi_mut.pending_local_files.is_empty()
+            assert multi_pending_files(multi_mut).is_empty()
             assert multi_mut.multi.items.len() == 2u64
-            assert !multi_mut.multi.loading
+            assert !multi_loading(multi_mut)
 
             let cancel_tool = std.path.join(root, "pick-cancel")
             write_script(cancel_tool, "#!/bin/sh\nexit 1\n")?
@@ -829,10 +1098,10 @@ printf '%s\n' '__OUT__'
             }
             w_missing.input_with(mut missing_mut, .Activate { id: open_button_id() }, draw, scene_on)
             assert missing_mut.screen is .Installed
-            assert missing_mut.modal is .Some(.Error)
-            assert missing_mut.error_title == "Cannot choose files"
-            assert missing_mut.error_message.contains("No file picker is available")
-            assert missing_mut.error_message.contains("Install zenity or kdialog")
+            assert missing_mut.modal is .Some(.Error { .. })
+            assert modal_error_title(missing_mut) == "Cannot choose files"
+            assert modal_error_message(missing_mut).contains("No file picker is available")
+            assert modal_error_message(missing_mut).contains("Install zenity or kdialog")
             let w_error = render(missing_mut, 700.0, 700.0)
             let error_texts = painted_texts(w_error)
             assert has_text(error_texts, "Cannot choose files")
@@ -1025,7 +1294,7 @@ test "search miss shows no-results state distinct from the empty state and focus
         let _ = w.step_with(s, mut sh, text, draw)
         w.input_with(mut s, .Activate { id: search_button_id() }, draw, scene_on)
         let _ = w.step_with(s, mut sh, text, draw)
-        assert s.search_open
+        assert s.search is .Open { .. }
         assert w.focused() == search_field_id()
         assert w.rect_of(search_field_id()) is .Some(_)
 
@@ -1219,7 +1488,7 @@ test "details screen renders identity pills actions and rows for installed app" 
         let s = State {
             apps: [app]
             screen: .Details
-            selected_app: .Some(0u64)
+            details: .Installed { index: 0u64, drafts: DetailsDrafts {} }
             host_arch: .X86_64
         }
         let w = render(s, 700.0, 700.0)
@@ -1265,7 +1534,7 @@ test "details icon renders the cached texture at 128pt" {
         status: .Installed
         trusted: true
     }
-    let s = State { apps: [app], screen: .Details, selected_app: .Some(0u64) }
+    let s = State { apps: [app], screen: .Details, details: .Installed { index: 0u64, drafts: DetailsDrafts {} } }
     let signature = app_icon_signature(s.apps[0])
     s.icons.insert("/a/demo.AppImage", IconTexture {
         signature: signature.clone()
@@ -1292,7 +1561,7 @@ test "details banners show arch mismatch and external folder states" {
     let s = State {
         apps: [mismatched]
         screen: .Details
-        selected_app: .Some(0u64)
+        details: .Installed { index: 0u64, drafts: DetailsDrafts {} }
         host_arch: .X86_64
     }
     let w = render(s, 700.0, 700.0)
@@ -1311,7 +1580,7 @@ test "details banners show arch mismatch and external folder states" {
     let s2 = State {
         apps: [external]
         screen: .Details
-        selected_app: .Some(0u64)
+        details: .Installed { index: 0u64, drafts: DetailsDrafts {} }
         host_arch: .X86_64
     }
     let w2 = render(s2, 700.0, 700.0)
@@ -1334,7 +1603,7 @@ test "details terminal app label disables launch and launch guard reports errors
         let s = State {
             apps: [app]
             screen: .Details
-            selected_app: .Some(0u64)
+            details: .Installed { index: 0u64, drafts: DetailsDrafts {} }
             host_arch: .X86_64
         }
         let w = render(s, 700.0, 700.0)
@@ -1344,9 +1613,9 @@ test "details terminal app label disables launch and launch guard reports errors
 
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .LaunchApp { index: 0u64 }, mut cmds)
-        assert s.modal is .Some(.Error)
-        assert s.error_title == "Cannot launch app"
-        assert s.error_message == gearpulse.core.TERMINAL_APP_MESSAGE
+        assert s.modal is .Some(.Error { .. })
+        assert modal_error_title(s) == "Cannot launch app"
+        assert modal_error_message(s) == gearpulse.core.TERMINAL_APP_MESSAGE
         let w2 = render(s, 700.0, 700.0)
         let texts = painted_texts(w2)
         assert has_text(texts, "Cannot launch app")
@@ -1357,8 +1626,8 @@ test "details terminal app label disables launch and launch guard reports errors
         s.apps[0u64].terminal = false
         s.apps[0u64].trusted = false
         on(mut s, .LaunchApp { index: 0u64 }, mut cmds)
-        assert s.modal is .Some(.Error)
-        assert s.error_message == "This app is not trusted."
+        assert s.modal is .Some(.Error { .. })
+        assert modal_error_message(s) == "This app is not trusted."
     }
 }
 
@@ -1402,7 +1671,7 @@ test "details remove confirm dialog cancels and confirmed removal returns home" 
             let s = State {
                 apps: [app]
                 screen: .Details
-                selected_app: .Some(0u64)
+                details: .Installed { index: 0u64, drafts: DetailsDrafts {} }
             }
             let w = render(s, 700.0, 700.0)
             let sh = ui.FakeShell {}
@@ -1464,12 +1733,12 @@ test "details reload and open-folder failures surface error dialogs" {
             let s = State {
                 apps: [app]
                 screen: .Details
-                selected_app: .Some(0u64)
+                details: .Installed { index: 0u64, drafts: DetailsDrafts {} }
             }
             let w = render(s, 700.0, 700.0)
             w.input_with(mut s, .Activate { id: details_reload_id() }, draw, scene_on)
-            assert s.modal is .Some(.Error)
-            assert s.error_title == "Cannot reload metadata"
+            assert s.modal is .Some(.Error { .. })
+            assert modal_error_title(s) == "Cannot reload metadata"
             let w2 = render(s, 700.0, 700.0)
             let texts = painted_texts(w2)
             assert has_text(texts, "Cannot reload metadata")
@@ -1479,9 +1748,9 @@ test "details reload and open-folder failures surface error dialogs" {
 
             let w3 = render(s, 700.0, 700.0)
             w3.input_with(mut s, .Activate { id: details_open_folder_id() }, draw, scene_on)
-            assert s.modal is .Some(.Error)
-            assert s.error_title == "Cannot open folder"
-            assert s.error_message.contains("Path does not exist")
+            assert s.modal is .Some(.Error { .. })
+            assert modal_error_title(s) == "Cannot open folder"
+            assert modal_error_message(s).contains("Path does not exist")
             let w4 = render(s, 700.0, 700.0)
             assert has_text(painted_texts(w4), "Path does not exist")
             send_key(mut w4, mut s, .Escape, ui.Mods {})
@@ -1517,14 +1786,14 @@ test "details launch failure opens an error dialog with a close action" {
             let s = State {
                 apps: [app]
                 screen: .Details
-                selected_app: .Some(0u64)
+                details: .Installed { index: 0u64, drafts: DetailsDrafts {} }
                 host_arch: .X86_64
             }
             let w = render(s, 700.0, 700.0)
             w.input_with(mut s, .Activate { id: details_launch_id() }, draw, scene_on)
-            assert s.modal is .Some(.Error)
-            assert s.error_title == "Cannot launch app"
-            assert !s.error_message.is_empty()
+            assert s.modal is .Some(.Error { .. })
+            assert modal_error_title(s) == "Cannot launch app"
+            assert !modal_error_message(s).is_empty()
             let w2 = render(s, 700.0, 700.0)
             let texts = painted_texts(w2)
             assert has_text(texts, "Cannot launch app")
@@ -1541,7 +1810,7 @@ test "details update button drives progress cancel finish and failure states" {
         let s = State {
             apps: sample_apps()
             screen: .Details
-            selected_app: .Some(0u64)
+            details: .Installed { index: 0u64, drafts: DetailsDrafts {} }
             host_arch: .X86_64
         }
         s.updates.insert(path.clone())
@@ -1552,7 +1821,7 @@ test "details update button drives progress cancel finish and failure states" {
         let text = ui.OutlineText {}
         w.input_with(mut s, .Activate { id: details_update_id() }, draw, scene_on)
         assert s.apps[0u64].status is .Updating
-        assert s.update_percent == 0u8
+        assert update_percent_of(s) == 0u8
         let _ = w.step_with(s, mut sh, text, draw)
         let updating = painted_texts(w)
         assert has_text(updating, "0 %")
@@ -1564,14 +1833,14 @@ test "details update button drives progress cancel finish and failure states" {
         let _ = w.step_with(s, mut sh, text, draw)
         assert has_text(painted_texts(w), "42 %")
         on(mut s, .UpdateProgress { index: 0u64, percent: 250u8 }, mut cmds)
-        assert s.update_percent == 100u8
+        assert update_percent_of(s) == 100u8
         w.invalidate()
         let _ = w.step_with(s, mut sh, text, draw)
         assert has_text(painted_texts(w), "100 %")
 
         w.input_with(mut s, .Activate { id: details_launch_id() }, draw, scene_on)
         assert s.apps[0u64].status is .Installed
-        assert s.update_percent == 0u8
+        assert update_percent_of(s) == 0u8
         assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Update cancelled"
         w.invalidate()
         let _ = w.step_with(s, mut sh, text, draw)
@@ -1593,8 +1862,8 @@ test "details update button drives progress cancel finish and failure states" {
         assert s.apps[0u64].status is .Updating
         on(mut s, .UpdateFailed { index: 0u64, message: "network down" }, mut cmds)
         assert s.apps[0u64].status is .Installed
-        assert s.modal is .Some(.Error)
-        assert s.error_title == "Update error" && s.error_message == "network down"
+        assert s.modal is .Some(.Error { .. })
+        assert modal_error_title(s) == "Update error" && modal_error_message(s) == "network down"
         let w2 = render(s, 700.0, 700.0)
         let err_texts = painted_texts(w2)
         assert has_text(err_texts, "Update error")
@@ -1623,8 +1892,9 @@ test "arguments editor saves explicitly on button or Enter and keeps invalid inp
         let s = State {
             apps: [app]
             screen: .Details
-            selected_app: .Some(0u64)
-            args_draft: "--old"
+            details: .Installed { index: 0u64, drafts: DetailsDrafts {
+                args: FieldDraft { text: "--old" }
+            } }
         }
         let w = render(s, 700.0, 700.0)
         assert has_text(painted_texts(w), "Command-line arguments")
@@ -1633,15 +1903,15 @@ test "arguments editor saves explicitly on button or Enter and keeps invalid inp
 
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .SetArgs { index: 0u64, text: "--new \"two words\" %F" }, mut cmds)
-        assert s.args_error.is_empty()
-        assert s.args_draft == "--new \"two words\" %F"
+        assert drafts_of(s).args.error.is_empty()
+        assert drafts_of(s).args.text == "--new \"two words\" %F"
         assert std.sys.Fs.read_text(desktop_path)? == original
         assert s.apps[0u64].exec_arguments == "--old"
 
         let w_save = render(s, 700.0, 700.0)
         w_save.input_with(mut s, .Activate { id: details_save_arguments_id() }, draw, scene_on)
-        assert s.args_error.is_empty()
-        assert s.args_draft == "--new \"two words\""
+        assert drafts_of(s).args.error.is_empty()
+        assert drafts_of(s).args.text == "--new \"two words\""
         assert s.apps[0u64].exec_arguments == "--new \"two words\""
         let saved_text = std.sys.Fs.read_text(desktop_path)?
         let saved_desktop = gearpulse.core.parse_desktop_entry(saved_text)
@@ -1653,20 +1923,20 @@ test "arguments editor saves explicitly on button or Enter and keeps invalid inp
         assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Command-line arguments saved"
 
         on(mut s, .SetArgs { index: 0u64, text: "--flag \"unterminated" }, mut cmds)
-        assert s.args_error.contains("unmatched quote")
+        assert drafts_of(s).args.error.contains("unmatched quote")
         let w_bad = render(s, 700.0, 700.0)
         assert has_text(painted_texts(w_bad), "unmatched quote")
         w_bad.input_with(mut s, .Activate { id: details_save_arguments_id() }, draw, scene_on)
-        assert s.args_error.contains("unmatched quote")
+        assert drafts_of(s).args.error.contains("unmatched quote")
         assert std.sys.Fs.read_text(desktop_path)? == saved_text
 
         on(mut s, .SetArgs { index: 0u64, text: "  --other 'two words' %U  " }, mut cmds)
-        assert s.args_error.is_empty()
+        assert drafts_of(s).args.error.is_empty()
         let w_enter = render(s, 700.0, 700.0)
         w_enter.input_with(mut s, .Focus { id: details_arguments_field_id() }, draw, scene_on)
         send_key(mut w_enter, mut s, .Enter, ui.Mods {})
-        assert s.args_error.is_empty()
-        assert s.args_draft == "--other \"two words\""
+        assert drafts_of(s).args.error.is_empty()
+        assert drafts_of(s).args.text == "--other \"two words\""
         assert s.apps[0u64].exec_arguments == "--other \"two words\""
         let entered = gearpulse.core.parse_desktop_entry(std.sys.Fs.read_text(desktop_path)?)
         assert entered.exec == "env FOO=bar \"${app_path}\" --other \"two words\""
@@ -1713,39 +1983,39 @@ exit 0
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .SelectApp { index: 0u64 }, mut cmds)
             assert s.screen is .Details
-            assert s.website_draft == "https://old.example/demo"
-            assert s.website_error.is_empty()
+            assert drafts_of(s).website.text == "https://old.example/demo"
+            assert drafts_of(s).website.error.is_empty()
 
             let w = render(s, 700.0, 700.0)
             assert has_text(painted_texts(w), "Website")
             assert w.rect_of(details_website_field_id()) is .Some(_)
 
             on(mut s, .SetWebsite { index: 0u64, text: "ftp://bad.example" }, mut cmds)
-            assert !s.website_error.is_empty()
+            assert !drafts_of(s).website.error.is_empty()
             assert gearpulse.core.get_app_config(config_path, app_path).website == "https://old.example/demo"
             let w_bad = render(s, 700.0, 700.0)
             assert has_text(painted_texts(w_bad), "Website URL must start")
             w_bad.input_with(mut s, .Activate { id: details_open_website_id() }, draw, scene_on)
             assert !std.sys.Fs.exists(log_path)?
             on(mut s, .SaveWebsite { index: 0u64 }, mut cmds)
-            assert !s.website_error.is_empty()
+            assert !drafts_of(s).website.error.is_empty()
             assert gearpulse.core.get_app_config(config_path, app_path).website == "https://old.example/demo"
 
             let w_edit = render(s, 700.0, 700.0)
-            let invalid_len = s.website_draft.len()
+            let invalid_len = drafts_of(s).website.text.len()
             w_edit.input_with(mut s, .Focus { id: details_website_field_id() }, draw, scene_on)
             assert w_edit.edit_field_with(mut s, details_website_field_id(), ui.FieldChange {
                 operation: .Paste
                 text: "https://example.com/app"
                 selection: ui.doc.Selection { anchor: 0u64, caret: invalid_len }
             }, draw, scene_on)
-            assert s.website_draft == "https://example.com/app"
-            assert s.website_error.is_empty()
+            assert drafts_of(s).website.text == "https://example.com/app"
+            assert drafts_of(s).website.error.is_empty()
             assert gearpulse.core.get_app_config(config_path, app_path).website == "https://old.example/demo"
 
             let w_save = render(s, 700.0, 700.0)
             w_save.input_with(mut s, .Activate { id: details_save_website_id() }, draw, scene_on)
-            assert s.website_error.is_empty()
+            assert drafts_of(s).website.error.is_empty()
             assert gearpulse.core.get_app_config(config_path, app_path).website == "https://example.com/app"
             assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Website saved"
 
@@ -1755,20 +2025,20 @@ exit 0
             assert opened.contains("arg=https://example.com/app")
 
             on(mut s, .SetWebsite { index: 0u64, text: "  https://example.org/enter  " }, mut cmds)
-            assert s.website_error.is_empty()
+            assert drafts_of(s).website.error.is_empty()
             let w_enter = render(s, 700.0, 700.0)
             w_enter.input_with(mut s, .Focus { id: details_website_field_id() }, draw, scene_on)
             send_key(mut w_enter, mut s, .Enter, ui.Mods {})
-            assert s.website_error.is_empty()
-            assert s.website_draft == "https://example.org/enter"
+            assert drafts_of(s).website.error.is_empty()
+            assert drafts_of(s).website.text == "https://example.org/enter"
             assert gearpulse.core.get_app_config(config_path, app_path).website == "https://example.org/enter"
             assert s.toasts.len() == 2u64 && s.toasts[1u64].text == "Website saved"
 
             std.sys.write_text(stub, "#!/bin/sh\nexit 1\n")?
             let w_fail = render(s, 700.0, 700.0)
             w_fail.input_with(mut s, .Activate { id: details_open_website_id() }, draw, scene_on)
-            assert s.modal is .Some(.Error)
-            assert s.error_title == "Cannot open website"
+            assert s.modal is .Some(.Error { .. })
+            assert modal_error_title(s) == "Cannot open website"
         }
     }
 }
@@ -1802,9 +2072,9 @@ test "environment variables editor stages changes validates duplicates and saves
             let s = State { apps: [app], host_arch: .X86_64 }
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .SelectApp { index: 0u64 }, mut cmds)
-            assert s.env_rows.len() == 1u64
-            assert s.env_rows[0u64].key == "FOO" && s.env_rows[0u64].value == "bar"
-            assert s.env_error.is_empty()
+            assert drafts_of(s).env.rows.len() == 1u64
+            assert drafts_of(s).env.rows[0u64].key == "FOO" && drafts_of(s).env.rows[0u64].value == "bar"
+            assert drafts_of(s).env.error.is_empty()
 
             let w0 = render(s, 700.0, 1100.0)
             let texts = painted_texts(w0)
@@ -1817,8 +2087,8 @@ test "environment variables editor stages changes validates duplicates and saves
             assert w0.rect_of(details_env_row_id(0u64).child("delete_env_var")) is .Some(_)
 
             w0.input_with(mut s, .Activate { id: details_env_add_id() }, draw, scene_on)
-            assert s.env_rows.len() == 2u64
-            assert s.env_rows[1u64].key.is_empty() && s.env_rows[1u64].value.is_empty()
+            assert drafts_of(s).env.rows.len() == 2u64
+            assert drafts_of(s).env.rows[1u64].key.is_empty() && drafts_of(s).env.rows[1u64].value.is_empty()
             let w1 = render(s, 700.0, 1100.0)
             let key_id = details_env_row_id(1u64).child("env_key")
             let value_id = details_env_row_id(1u64).child("env_value")
@@ -1828,21 +2098,21 @@ test "environment variables editor stages changes validates duplicates and saves
                 text: "BAR"
                 selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 }
             }, draw, scene_on)
-            assert s.env_rows[1u64].key == "BAR"
+            assert drafts_of(s).env.rows[1u64].key == "BAR"
             w1.input_with(mut s, .Focus { id: value_id }, draw, scene_on)
             assert w1.edit_field_with(mut s, value_id, ui.FieldChange {
                 operation: .Paste
                 text: "1"
                 selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 }
             }, draw, scene_on)
-            assert s.env_rows[1u64].value == "1"
-            assert s.env_error.is_empty()
+            assert drafts_of(s).env.rows[1u64].value == "1"
+            assert drafts_of(s).env.error.is_empty()
             assert std.sys.Fs.read_text(desktop_path)? == original
             assert s.apps[0u64].env_variables.len() == 1u64
 
             let w2 = render(s, 700.0, 1100.0)
             w2.input_with(mut s, .Activate { id: details_env_save_id() }, draw, scene_on)
-            assert s.env_error.is_empty()
+            assert drafts_of(s).env.error.is_empty()
             assert s.apps[0u64].env_variables.len() == 2u64
             assert s.apps[0u64].env_variables[0u64] == "FOO=bar"
             assert s.apps[0u64].env_variables[1u64] == "BAR=1"
@@ -1856,7 +2126,7 @@ test "environment variables editor stages changes validates duplicates and saves
 
             let w3 = render(s, 700.0, 1100.0)
             w3.input_with(mut s, .Activate { id: details_env_row_id(0u64).child("delete_env_var") }, draw, scene_on)
-            assert s.env_rows.len() == 1u64 && s.env_rows[0u64].key == "BAR"
+            assert drafts_of(s).env.rows.len() == 1u64 && drafts_of(s).env.rows[0u64].key == "BAR"
             assert std.sys.Fs.read_text(desktop_path)? == saved_text
             assert s.apps[0u64].env_variables.len() == 2u64
             let w4 = render(s, 700.0, 1100.0)
@@ -1867,10 +2137,10 @@ test "environment variables editor stages changes validates duplicates and saves
             assert !after_delete.contains("FOO=bar")
 
             w4.input_with(mut s, .Activate { id: details_env_add_id() }, draw, scene_on)
-            assert s.env_rows.len() == 2u64
+            assert drafts_of(s).env.rows.len() == 2u64
             on(mut s, .SetEnvKey { index: 0u64, row: 1u64, text: "BAR" }, mut cmds)
             on(mut s, .SetEnvValue { index: 0u64, row: 1u64, text: "2" }, mut cmds)
-            assert s.env_error.contains("Duplicate environment variable name: BAR")
+            assert drafts_of(s).env.error.contains("Duplicate environment variable name: BAR")
             let w_dup = render(s, 700.0, 1100.0)
             assert has_text(painted_texts(w_dup), "Duplicate environment variable name: BAR")
             on(mut s, .SaveEnv { index: 0u64 }, mut cmds)
@@ -1878,20 +2148,20 @@ test "environment variables editor stages changes validates duplicates and saves
             assert s.apps[0u64].env_variables.len() == 1u64
 
             on(mut s, .RemoveEnvRow { index: 0u64, row: 1u64 }, mut cmds)
-            assert s.env_error.is_empty()
-            assert s.env_rows.len() == 1u64
+            assert drafts_of(s).env.error.is_empty()
+            assert drafts_of(s).env.rows.len() == 1u64
             on(mut s, .SetEnvKey { index: 0u64, row: 0u64, text: "1BAD" }, mut cmds)
-            assert s.env_error.contains("Invalid environment variable name: 1BAD")
+            assert drafts_of(s).env.error.contains("Invalid environment variable name: 1BAD")
             on(mut s, .SaveEnv { index: 0u64 }, mut cmds)
             assert std.sys.Fs.read_text(desktop_path)? == after_delete
             on(mut s, .SetEnvKey { index: 0u64, row: 0u64, text: "BAR" }, mut cmds)
-            assert s.env_error.is_empty()
+            assert drafts_of(s).env.error.is_empty()
             on(mut s, .AddEnvRow { index: 0u64 }, mut cmds)
             on(mut s, .SetEnvValue { index: 0u64, row: 0u64, text: "2" }, mut cmds)
-            assert s.env_rows.len() == 2u64
+            assert drafts_of(s).env.rows.len() == 2u64
             on(mut s, .SaveEnv { index: 0u64 }, mut cmds)
             pump_manual_jobs(mut s, mut cmds)
-            assert s.env_rows.len() == 1u64
+            assert drafts_of(s).env.rows.len() == 1u64
             assert s.apps[0u64].env_variables[0u64] == "BAR=2"
             let final_desktop = gearpulse.core.parse_desktop_entry(std.sys.Fs.read_text(desktop_path)?)
             let final_parts = gearpulse.core.extract_exec_parts(final_desktop.exec)
@@ -1931,9 +2201,9 @@ priv fn conflict_action_id(key: str) -> ui.Id {
 }
 
 priv fn preview_state(name: str, path: str, trusted: bool) -> State {
+    let metadata = if trusted { PreviewMetadata.Loaded } else { PreviewMetadata.Pending }
     State {
-        preview: PreviewState {
-            active: true
+        details: .Preview { preview: PreviewState {
             entry: gearpulse.core.AppEntry {
                 name: name.clone()
                 file_path: path.clone()
@@ -1943,9 +2213,9 @@ priv fn preview_state(name: str, path: str, trusted: bool) -> State {
                 trusted
                 appimage_type: 2u8
             }
-            hashes_loaded: true
-            metadata_loaded: trusted
-        }
+            hashes: PreviewHashes.Loaded { meta: gearpulse.core.AppImageMetadata {} }
+            metadata
+        } }
         screen: .Details
         host_arch: .X86_64
     }
@@ -1972,12 +2242,12 @@ test "local preview opens untrusted with spinner and computes hashes" {
         provide { std.sys.Env = std.sys.Env.Fixed(env) } {
             let s = State {}
             assert open_local_file(mut s, app_path, true)
-            assert s.screen is .Details && s.preview.active
-            assert !s.preview.entry.trusted
-            assert s.preview.loading_hashes && !s.preview.hashes_loaded
-            assert s.from_file && s.minimal_ui
-            assert s.preview.entry.name == "Demo"
-            assert s.preview.entry.status is .NotInstalled
+            assert s.screen is .Details && has_preview(s)
+            assert !preview_entry(s).trusted
+            assert preview_hashes(s) is .Pending
+            assert s.detail_mode is .Minimal
+            assert preview_entry(s).name == "Demo"
+            assert preview_entry(s).status is .NotInstalled
 
             let w = render(s, 700.0, 700.0)
             let texts = painted_texts(w)
@@ -1992,28 +2262,28 @@ test "local preview opens untrusted with spinner and computes hashes" {
             assert !has_text(texts, "Path")
             assert !has_text(texts, "AppImage Type 2")
             w.input_with(mut s, .Activate { id: preview_install_id() }, draw, scene_on)
-            assert s.preview.active && !s.preview.entry.trusted && s.modal is .None
+            assert has_preview(s) && !preview_entry(s).trusted && s.modal is .None
             w.input_with(mut s, .Activate { id: details_launch_id() }, draw, scene_on)
             assert s.modal is .None
 
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .LoadPreviewHashes, mut cmds)
             pump_manual_jobs(mut s, mut cmds)
-            assert !s.preview.loading_hashes && s.preview.hashes_loaded
+            assert preview_hashes(s) is .Loaded { .. }
             let hash_flag = gearpulse.core.CancelFlag.new()
             defer gearpulse.core.CancelFlag.release(move hash_flag)
             let expected_md5 = gearpulse.core.hash_file_cancellable(app_path, .Md5, hash_flag)?
             let expected_sha1 = gearpulse.core.hash_file_cancellable(app_path, .Sha1, hash_flag)?
             let expected_sha256 = gearpulse.core.hash_file_cancellable(app_path, .Sha256, hash_flag)?
-            assert s.preview.hashes.md5 == expected_md5
-            assert s.preview.hashes.sha1 == expected_sha1
-            assert s.preview.hashes.sha256 == expected_sha256
-            assert s.preview.entry.size == 64u64
-            assert s.preview.entry.appimage_type == 2u8
+            assert preview_hashes_meta(s).md5 == expected_md5
+            assert preview_hashes_meta(s).sha1 == expected_sha1
+            assert preview_hashes_meta(s).sha256 == expected_sha256
+            assert preview_entry(s).size == 64u64
+            assert preview_entry(s).appimage_type == 2u8
 
             let s2 = State {}
             assert open_local_file(mut s2, app_path, false)
-            assert !s2.from_file && !s2.minimal_ui
+            assert s2.detail_mode is .Standard
             let cmds2 = ui.Cmds.new<Msg>()
             on(mut s2, .LoadPreviewHashes, mut cmds2)
             pump_manual_jobs(mut s2, mut cmds2)
@@ -2061,13 +2331,13 @@ test "preview unlock starts metadata load shows spinner and reports extractor fa
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .LoadPreviewHashes, mut cmds)
             pump_manual_jobs(mut s, mut cmds)
-            assert s.preview.hashes_loaded
+            assert preview_hashes(s) is .Loaded { .. }
 
             let w = render(s, 700.0, 700.0)
             assert has_text(painted_texts(w), "Unlock")
             w.input_with(mut s, .Activate { id: preview_unlock_id() }, draw, scene_on_deferred)
-            assert s.preview.entry.trusted
-            assert s.preview.loading_metadata
+            assert preview_entry(s).trusted
+            assert preview_metadata(s) is .Loading { .. }
             assert s.modal is .None
 
             let w_load = render(s, 700.0, 700.0)
@@ -2076,14 +2346,14 @@ test "preview unlock starts metadata load shows spinner and reports extractor fa
             assert w_load.rect_of(preview_unlock_id()) is .None
             // While metadata is loading the install action stays disabled.
             w_load.input_with(mut s, .Activate { id: preview_install_id() }, draw, scene_on)
-            assert s.preview.active && s.preview.entry.status is .NotInstalled && s.modal is .None
+            assert has_preview(s) && preview_entry(s).status is .NotInstalled && s.modal is .None
 
             pump_manual_jobs(mut s, mut cmds)
-            assert s.preview.metadata_loaded && !s.preview.loading_metadata
-            assert s.modal is .Some(.Error)
-            assert s.error_title == "Cannot load app metadata"
-            assert s.error_message.contains("security option")
-            assert s.preview.entry.name == "Demo"
+            assert preview_metadata(s) is .Failed
+            assert s.modal is .Some(.Error { .. })
+            assert modal_error_title(s) == "Cannot load app metadata"
+            assert modal_error_message(s).contains("security option")
+            assert preview_entry(s).name == "Demo"
 
             on(mut s, .CloseModal, mut cmds)
             assert s.modal is .None
@@ -2099,11 +2369,14 @@ test "preview unlock starts metadata load shows spinner and reports extractor fa
 test "trusted preview renders loaded metadata and enabled actions" {
     provide { std.sys.Host, Jobs = Jobs.Manual } {
         let s = preview_state("Demo Desktop", "/home/u/AppImages/demo.AppImage", true)
-        s.preview.entry.description = "Loaded comment"
-        s.preview.entry.version = .Some("2.5.0")
-        s.preview.entry.size = 132u64 * 1024u64 * 1024u64
-        s.preview.hashes_loaded = true
-        s.preview.hashes.md5 = "d41d8cd98f00b204e9800998ecf8427e"
+        let entry = preview_entry(s)
+        entry.description = "Loaded comment"
+        entry.version = .Some("2.5.0")
+        entry.size = 132u64 * 1024u64 * 1024u64
+        set_preview_entry(mut s, entry)
+        let hashes = preview_hashes_meta(s)
+        hashes.md5 = "d41d8cd98f00b204e9800998ecf8427e"
+        set_preview_hashes_meta(mut s, hashes)
         let w = render(s, 700.0, 700.0)
         let texts = painted_texts(w)
         assert has_text(texts, "Demo Desktop")
@@ -2117,17 +2390,19 @@ test "trusted preview renders loaded metadata and enabled actions" {
         assert w.rect_of(preview_install_id()) is .Some(_)
         assert w.rect_of(details_launch_id()) is .Some(_)
         w.input_with(mut s, .Activate { id: details_launch_id() }, draw, scene_on)
-        assert s.modal is .Some(.Error)
-        assert s.error_title == "Cannot launch app"
-        assert s.error_message != "This app is not trusted."
+        assert s.modal is .Some(.Error { .. })
+        assert modal_error_title(s) == "Cannot launch app"
+        assert modal_error_message(s) != "This app is not trusted."
 
         let terminal = preview_state("Cli Preview", "/home/u/AppImages/cli.AppImage", true)
-        terminal.preview.entry.terminal = true
+        let cli = preview_entry(terminal)
+        cli.terminal = true
+        set_preview_entry(mut terminal, cli)
         let wt = render(terminal, 700.0, 700.0)
         assert has_text(painted_texts(wt), "This app runs in the terminal")
 
         let installing = preview_state("Installing Preview", "/home/u/AppImages/installing.AppImage", true)
-        installing.preview.entry.status = .Installing
+        set_preview_install(mut installing, PreviewInstall.Installing { job: PendingJob.Running { id: 1u64 } })
         let wi = render(installing, 700.0, 700.0)
         let installing_texts = painted_texts(wi)
         assert has_text(installing_texts, "Installing...")
@@ -2141,15 +2416,17 @@ test "preview launch guard rejects untrusted and terminal entries" {
         let s = preview_state("Preview", path, false)
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .LaunchPreview, mut cmds)
-        assert s.modal is .Some(.Error)
-        assert s.error_title == "Cannot launch app"
-        assert s.error_message == "This app is not trusted."
+        assert s.modal is .Some(.Error { .. })
+        assert modal_error_title(s) == "Cannot launch app"
+        assert modal_error_message(s) == "This app is not trusted."
         on(mut s, .CloseModal, mut cmds)
-        s.preview.entry.trusted = true
-        s.preview.entry.terminal = true
+        let entry = preview_entry(s)
+        entry.trusted = true
+        entry.terminal = true
+        set_preview_entry(mut s, entry)
         on(mut s, .LaunchPreview, mut cmds)
-        assert s.modal is .Some(.Error)
-        assert s.error_message == gearpulse.core.TERMINAL_APP_MESSAGE
+        assert s.modal is .Some(.Error { .. })
+        assert modal_error_message(s) == gearpulse.core.TERMINAL_APP_MESSAGE
     }
 }
 
@@ -2192,22 +2469,22 @@ test "preview conflict cancels keeps both and installs into compact installed de
                 appimage_type: 2u8
             }
             let s = preview_state("Demo", source_path, true)
-            s.preview.entry.version = .Some("2.0")
-            s.preview.entry.description = "New version"
+            let preview_entry_value = preview_entry(s)
+            preview_entry_value.version = .Some("2.0")
+            preview_entry_value.description = "New version"
+            set_preview_entry(mut s, preview_entry_value)
             s.apps = [existing.clone()]
             s.settings = gearpulse.core.Settings {
                 appimages_default_folder: folder.clone()
                 move_appimage_on_integration: false
             }
-            s.from_file = true
-            s.minimal_ui = true
+            s.detail_mode = .Minimal
             s.host_arch = .X86_64
 
             let w = render(s, 700.0, 700.0)
             w.input_with(mut s, .Activate { id: preview_install_id() }, draw, scene_on)
-            assert s.modal is .Some(.Conflict)
-            assert s.conflict_target is .Some(_)
-            assert s.preview.active && s.preview.entry.status is .NotInstalled
+            assert s.modal is .Some(.Conflict { .. })
+            assert has_preview(s) && preview_entry(s).status is .NotInstalled
             assert read_preview_marker(existing_path) == 1u8
             assert read_preview_marker(source_path) == 2u8
 
@@ -2223,26 +2500,26 @@ test "preview conflict cancels keeps both and installs into compact installed de
             assert w_modal.rect_of(conflict_action_id("replace_existing")) is .Some(_)
 
             w_modal.input_with(mut s, .Activate { id: conflict_action_id("cancel_conflict") }, draw, scene_on)
-            assert s.modal is .None && s.conflict_target is .None
-            assert s.preview.active && s.screen is .Details
+            assert s.modal is .None
+            assert has_preview(s) && s.screen is .Details
             assert s.apps.len() == 1u64
             assert read_preview_marker(existing_path) == 1u8
 
             let w_again = render(s, 700.0, 700.0)
             w_again.input_with(mut s, .Activate { id: preview_install_id() }, draw, scene_on)
-            assert s.modal is .Some(.Conflict)
+            assert s.modal is .Some(.Conflict { .. })
             let w_keep = render(s, 700.0, 700.0)
             w_keep.input_with(mut s, .Activate { id: conflict_action_id("keep_both") }, draw, scene_on)
             assert s.modal is .None
-            assert !s.preview.active
+            assert !has_preview(s)
             assert s.screen is .Details
             assert s.apps.len() == 2u64
-            assert s.selected_app is .Some(_)
-            assert s.minimal_ui && s.from_file
+            assert selected_index(s) is .Some(_)
+            assert s.detail_mode is .Minimal
             assert s.toasts.len() == 1u64 && s.toasts[0u64].text.starts_with("Moved Demo")
             assert read_preview_marker(existing_path) == 1u8
             assert read_preview_marker(source_path) == 2u8
-            let new_app = s.apps[s.selected_app ?? 0u64]
+            let new_app = s.apps[selected_index(s) ?? 0u64]
             assert new_app.file_path != existing_path
             assert new_app.version is .Some("2.0")
             assert std.sys.Fs.exists(new_app.file_path)?
@@ -2259,14 +2536,13 @@ test "preview conflict cancels keeps both and installs into compact installed de
             assert w_installed.rect_of(details_remove_id()) is .Some(_)
 
             let s2 = preview_state("Other Name", source_path, true)
-            s2.preview.duplicate_path = .Some(existing_path.clone())
+            set_preview_duplicate(mut s2, existing_path)
             s2.apps = [existing]
             let cmds2 = ui.Cmds.new<Msg>()
             on(mut s2, .MoveToAppMenu, mut cmds2)
-            assert s2.modal is .Some(.Conflict)
-            assert s2.conflict_target is .Some(_)
+            assert s2.modal is .Some(.Conflict { .. })
             on(mut s2, .CloseModal, mut cmds2)
-            assert s2.modal is .None && s2.conflict_target is .None
+            assert s2.modal is .None
         }
     }
 }
@@ -2310,8 +2586,10 @@ test "preview replace branch updates existing app in place" {
                 appimage_type: 2u8
             }
             let s = preview_state("Demo", source_path, true)
-            s.preview.entry.version = .Some("2.0")
-            s.preview.entry.description = "Replacement"
+            let preview_entry_value = preview_entry(s)
+            preview_entry_value.version = .Some("2.0")
+            preview_entry_value.description = "Replacement"
+            set_preview_entry(mut s, preview_entry_value)
             s.apps = [existing]
             s.settings = gearpulse.core.Settings {
                 appimages_default_folder: folder.clone()
@@ -2321,14 +2599,14 @@ test "preview replace branch updates existing app in place" {
 
             let w = render(s, 700.0, 700.0)
             w.input_with(mut s, .Activate { id: preview_install_id() }, draw, scene_on)
-            assert s.modal is .Some(.Conflict)
+            assert s.modal is .Some(.Conflict { .. })
             let w_modal = render(s, 700.0, 700.0)
             w_modal.input_with(mut s, .Activate { id: conflict_action_id("replace_existing") }, draw, scene_on)
             assert s.modal is .None
-            assert !s.preview.active
+            assert !has_preview(s)
             assert s.screen is .Details
             assert s.apps.len() == 1u64
-            assert s.selected_app is .Some(0u64)
+            assert selected_index(s) is .Some(0u64)
             assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Moved Demo to the app menu"
             assert s.apps[0u64].file_path == existing_path
             assert s.apps[0u64].version is .Some("2.0")
@@ -2368,11 +2646,11 @@ test "preview install failure restores state and reports the error" {
             }
             let w = render(s, 700.0, 700.0)
             w.input_with(mut s, .Activate { id: preview_install_id() }, draw, scene_on)
-            assert s.modal is .Some(.Error)
-            assert s.error_title == "Cannot install app"
-            assert s.error_message.contains("Cannot create AppImage folder")
-            assert s.preview.active
-            assert s.preview.entry.status is .NotInstalled
+            assert s.modal is .Some(.Error { .. })
+            assert modal_error_title(s) == "Cannot install app"
+            assert modal_error_message(s).contains("Cannot create AppImage folder")
+            assert has_preview(s)
+            assert preview_entry(s).status is .NotInstalled
             assert s.screen is .Details
             assert read_preview_marker(source_path) == 5u8
             let w2 = render(s, 700.0, 700.0)
@@ -2412,29 +2690,29 @@ test "positional args and local file open routing" {
             let s = State {}
             assert !open_local_file(mut s, bad, true)
             assert s.screen is .Installed
-            assert s.modal is .Some(.Error)
-            assert s.error_title == "Cannot open file"
-            assert s.error_message.contains("Not a supported AppImage")
+            assert s.modal is .Some(.Error { .. })
+            assert modal_error_title(s) == "Cannot open file"
+            assert modal_error_message(s).contains("Not a supported AppImage")
 
             let s2 = State {}
             assert !open_local_file(mut s2, std.path.join(root, "missing.AppImage"), true)
-            assert s2.modal is .Some(.Error)
-            assert s2.error_title == "Cannot open file"
-            assert s2.error_message.contains("Cannot read file")
+            assert s2.modal is .Some(.Error { .. })
+            assert modal_error_title(s2) == "Cannot open file"
+            assert modal_error_message(s2).contains("Cannot read file")
 
             let s3 = State {}
             let multiple: Vec<str> = ["a.AppImage", "b.AppImage"]
             assert open_local_files(mut s3, multiple, true)
             assert s3.screen is .MultiInstall
-            assert s3.pending_local_files.len() == 2u64
-            assert s3.pending_local_files[0u64] == "a.AppImage"
-            assert s3.pending_local_files[1u64] == "b.AppImage"
+            assert multi_pending_files(s3).len() == 2u64
+            assert multi_pending_files(s3)[0u64] == "a.AppImage"
+            assert multi_pending_files(s3)[1u64] == "b.AppImage"
 
             let s4 = State {}
             let single: Vec<str> = [valid.clone()]
             assert open_local_files(mut s4, single, true)
-            assert s4.screen is .Details && s4.preview.active
-            assert s4.preview.entry.file_path == valid
+            assert s4.screen is .Details && has_preview(s4)
+            assert preview_entry(s4).file_path == valid
         }
     }
 }
@@ -2507,8 +2785,8 @@ test "multi-install loads files incrementally with progress and details route" {
             let paths: Vec<str> = [demo_source.clone(), other_source.clone(), bad.clone()]
             assert open_local_files(mut s, paths, true)
             assert s.screen is .MultiInstall
-            assert s.multi.loading && s.multi.total == 3u64 && s.multi.loaded == 0u64
-            assert s.pending_local_files.len() == 3u64 && s.multi.items.is_empty()
+            assert multi_loading(s) && multi_total_count(s) == 3u64 && multi_loaded_count(s) == 0u64
+            assert multi_pending_files(s).len() == 3u64 && s.multi.items.is_empty()
 
             let cmds = ui.Cmds.new<Msg>()
             let w = render(s, 700.0, 700.0)
@@ -2518,13 +2796,13 @@ test "multi-install loads files incrementally with progress and details route" {
             assert has_text(initial_texts, "Move all to the app menu")
             assert w.rect_of(multi_progress_id()) is .Some(_)
             w.input_with(mut s, .Activate { id: multi_move_all_id() }, draw, scene_on)
-            assert s.modal is .None && !s.multi.installing
+            assert s.modal is .None && !multi_installing(s)
 
             on(mut s, .LoadNextMultiInstall, mut cmds)
             assert pump_one_manual_job(mut s, mut cmds)
-            assert s.multi.loaded == 1u64 && s.multi.items.len() == 1u64
-            assert s.multi.items[0u64].installed
-            assert s.multi.items[0u64].duplicate_path is .Some(_)
+            assert multi_loaded_count(s) == 1u64 && s.multi.items.len() == 1u64
+            assert multi_item_installed(s, 0u64)
+            assert s.multi.items[0u64].state is .Installed { .. }
             assert multi_not_installed_count(s) == 0u64
             let w1 = render(s, 700.0, 700.0)
             let t1 = painted_texts(w1)
@@ -2534,8 +2812,8 @@ test "multi-install loads files incrementally with progress and details route" {
             assert w1.rect_of(multi_details_id(0u64)) is .Some(_)
 
             pump_until_multi_loaded(mut s, mut cmds, 2u64)
-            assert s.multi.loaded == 2u64 && s.multi.items.len() == 2u64
-            assert !s.multi.items[1u64].installed
+            assert multi_loaded_count(s) == 2u64 && s.multi.items.len() == 2u64
+            assert !multi_item_installed(s, 1u64)
             assert multi_not_installed_count(s) == 1u64
             let w2 = render(s, 700.0, 700.0)
             let t2 = painted_texts(w2)
@@ -2543,9 +2821,9 @@ test "multi-install loads files incrementally with progress and details route" {
             assert has_text(t2, "Other")
 
             pump_until_multi_loaded(mut s, mut cmds, 3u64)
-            assert !s.multi.loading && s.multi.loaded == 3u64 && s.multi.skipped == 1u64
-            assert s.multi.items.len() == 2u64 && s.pending_local_files.is_empty()
-            assert s.multi.items[0u64].installed && !s.multi.items[1u64].installed
+            assert !multi_loading(s) && multi_loaded_count(s) == 3u64 && multi_skipped_count(s) == 1u64
+            assert s.multi.items.len() == 2u64 && multi_pending_files(s).is_empty()
+            assert multi_item_installed(s, 0u64) && !multi_item_installed(s, 1u64)
             assert multi_not_installed_count(s) == 1u64 && multi_installed_count(s) == 1u64
             assert multi_ready_to_confirm(s)
             let w3 = render(s, 700.0, 700.0)
@@ -2556,20 +2834,22 @@ test "multi-install loads files incrementally with progress and details route" {
             assert w3.rect_of(multi_move_all_id()) is .Some(_)
 
             w3.input_with(mut s, .Activate { id: multi_details_id(1u64) }, draw, scene_on)
-            assert s.screen is .Details && s.preview.active
-            assert !s.preview.entry.trusted
-            assert s.preview.entry.file_path == other_source
+            assert s.screen is .Details && has_preview(s)
+            assert !preview_entry(s).trusted
+            assert preview_entry(s).file_path == other_source
             assert s.history.len() == 1u64 && s.history[0u64] is .MultiInstall
             assert s.multi.items.len() == 2u64
             let wd = render(s, 700.0, 700.0)
             assert has_text(painted_texts(wd), "Unlock")
             assert wd.rect_of(back_button_id()) is .Some(_)
-            s.preview.entry.description = "Unlocked details"
-            s.preview.metadata_loaded = true
-            s.preview.entry.trusted = true
+            let preview_entry_value = preview_entry(s)
+            preview_entry_value.description = "Unlocked details"
+            preview_entry_value.trusted = true
+            set_preview_entry(mut s, preview_entry_value)
+            set_preview_metadata(mut s, PreviewMetadata.Loaded)
             wd.input_with(mut s, .Activate { id: back_button_id() }, draw, scene_on)
-            assert s.screen is .MultiInstall && !s.preview.active
-            assert s.multi.items.len() == 2u64 && !s.multi.loading
+            assert s.screen is .MultiInstall && !has_preview(s)
+            assert s.multi.items.len() == 2u64 && !multi_loading(s)
             assert s.multi.items[1u64].metadata_loaded
             assert s.multi.items[1u64].entry.description == "Unlocked details"
             assert s.history.is_empty()
@@ -2613,14 +2893,14 @@ test "multi-install disables move all when every app is already installed" {
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .LoadNextMultiInstall, mut cmds)
             pump_manual_jobs(mut s, mut cmds)
-            assert !s.multi.loading && s.multi.items.len() == 2u64
+            assert !multi_loading(s) && s.multi.items.len() == 2u64
             assert multi_not_installed_count(s) == 0u64
             assert !multi_ready_to_confirm(s)
             let w = render(s, 700.0, 700.0)
             assert has_text(painted_texts(w), "Some apps are already installed")
             w.input_with(mut s, .Activate { id: multi_move_all_id() }, draw, scene_on)
             assert s.modal is .None
-            assert !s.multi.installing
+            assert !multi_installing(s)
         }
     }
 }
@@ -2663,7 +2943,7 @@ test "multi-install checkbox-gated confirmation installs outstanding apps and re
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .LoadNextMultiInstall, mut cmds)
             pump_manual_jobs(mut s, mut cmds)
-            assert !s.multi.loading && s.multi.items.len() == 2u64
+            assert !multi_loading(s) && s.multi.items.len() == 2u64
             assert multi_not_installed_count(s) == 2u64
             let w = render(s, 700.0, 700.0)
             let list_texts = painted_texts(w)
@@ -2671,8 +2951,8 @@ test "multi-install checkbox-gated confirmation installs outstanding apps and re
             assert has_text(list_texts, "Other")
             assert !has_text(list_texts, "Some apps are already installed")
             w.input_with(mut s, .Activate { id: multi_move_all_id() }, draw, scene_on)
-            assert s.modal is .Some(.ConfirmMultiInstall)
-            assert !s.multi.verified
+            assert s.modal is .Some(.ConfirmMultiInstall { .. })
+            assert s.modal is .Some(.ConfirmMultiInstall { verified: false })
             let wm = render(s, 700.0, 700.0)
             let modal_texts = painted_texts(wm)
             assert has_text(modal_texts, "Do you really want to move all the apps to the menu?")
@@ -2684,20 +2964,20 @@ test "multi-install checkbox-gated confirmation installs outstanding apps and re
             assert wm.rect_of(multi_confirm_action_id("proceed_confirm")) is .Some(_)
 
             wm.input_with(mut s, .Activate { id: multi_confirm_action_id("proceed_confirm") }, draw, scene_on)
-            assert s.modal is .Some(.ConfirmMultiInstall) && !s.multi.installing
+            assert s.modal is .Some(.ConfirmMultiInstall { .. }) && !multi_installing(s)
             wm.input_with(mut s, .Activate { id: multi_verify_id() }, draw, scene_on)
-            assert s.multi.verified && s.modal is .Some(.ConfirmMultiInstall)
+            assert s.modal is .Some(.ConfirmMultiInstall { verified: true })
             let wm2 = render(s, 700.0, 700.0)
             wm2.input_with(mut s, .Activate { id: multi_confirm_action_id("proceed_confirm") }, draw, scene_on_deferred)
-            assert s.modal is .None && s.multi.installing
-            assert s.multi.install_total == 2u64 && s.multi.install_done == 0u64
+            assert s.modal is .None && multi_installing(s)
+            assert multi_install_total_count(s) == 2u64 && multi_install_done_count(s) == 0u64
             let wp = render(s, 700.0, 700.0)
             assert has_text(painted_texts(wp), "Installing 0 of 2...")
             assert wp.rect_of(multi_progress_id()) is .Some(_)
 
             pump_until_multi_installed(mut s, mut cmds, 1u64)
-            assert s.multi.installing && s.multi.install_done == 1u64
-            assert s.multi.items[0u64].installed
+            assert multi_installing(s) && multi_install_done_count(s) == 1u64
+            assert multi_item_installed(s, 0u64)
             let first_dest = s.multi.items[0u64].entry.file_path.clone()
             assert first_dest != existing_path
             assert read_preview_marker(existing_path) == 1u8
@@ -2706,9 +2986,9 @@ test "multi-install checkbox-gated confirmation installs outstanding apps and re
             assert has_text(painted_texts(wmid), "Installing 1 of 2...")
 
             pump_manual_jobs(mut s, mut cmds)
-            assert !s.multi.installing && s.multi.items.is_empty()
+            assert !multi_installing(s) && s.multi.items.is_empty()
             assert s.screen is .Installed && s.history.is_empty()
-            assert s.pending_local_files.is_empty()
+            assert multi_pending_files(s).is_empty()
             assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Moved 2 apps to the app menu"
             assert s.apps.len() == 2u64
             assert read_preview_marker(existing_path) == 1u8
@@ -2847,9 +3127,9 @@ test "preference save failure reverts the setting and shows an error dialog" {
             let w = render(s, 700.0, 700.0)
             w.input_with(mut s, .Activate { id: pref_general_row_id("show_outside_row") }, draw, scene_on)
             assert s.settings.manage_files_outside_default_folder
-            assert s.modal is .Some(.Error)
-            assert s.error_title == "Cannot save settings"
-            assert s.error_message.contains("Cannot write")
+            assert s.modal is .Some(.Error { .. })
+            assert modal_error_title(s) == "Cannot save settings"
+            assert modal_error_message(s).contains("Cannot write")
             let w2 = render(s, 700.0, 700.0)
             let texts = painted_texts(w2)
             assert has_text(texts, "Cannot save settings")
@@ -2926,9 +3206,9 @@ exit 0
             }
             let w3 = render(s, 700.0, 700.0)
             w3.input_with(mut s, .Activate { id: pref_pick_folder_id() }, draw, scene_on)
-            assert s.modal is .Some(.Error)
-            assert s.error_title == "Cannot choose folder"
-            assert s.error_message.contains("portal unavailable")
+            assert s.modal is .Some(.Error { .. })
+            assert modal_error_title(s) == "Cannot choose folder"
+            assert modal_error_message(s).contains("portal unavailable")
             assert s.settings.appimages_default_folder == before
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .CloseModal, mut cmds)
@@ -2940,9 +3220,9 @@ exit 0
             }
             let w4 = render(s, 700.0, 700.0)
             w4.input_with(mut s, .Activate { id: pref_pick_folder_id() }, draw, scene_on)
-            assert s.modal is .Some(.Error)
-            assert s.error_title == "Invalid AppImage folder"
-            assert s.error_message.contains("does not exist")
+            assert s.modal is .Some(.Error { .. })
+            assert modal_error_title(s) == "Invalid AppImage folder"
+            assert modal_error_message(s).contains("does not exist")
             assert s.settings.appimages_default_folder == before
         }
     }
@@ -2976,10 +3256,10 @@ test "welcome tutorial navigates pages with bounded controls and closes to home"
             assert w.rect_of(welcome_nav_id("welcome_prev")) is .Some(_)
             assert w.rect_of(welcome_nav_id("welcome_next")) is .Some(_)
             w.input_with(mut s, .Activate { id: welcome_nav_id("welcome_prev") }, draw, scene_on)
-            assert s.welcome_page == 0u64 && s.screen is .Welcome
+            assert s.welcome_page is .Welcome && s.screen is .Welcome
 
             w.input_with(mut s, .Activate { id: welcome_nav_id("welcome_next") }, draw, scene_on)
-            assert s.welcome_page == 1u64
+            assert s.welcome_page is .Location
             let w2 = render(s, 700.0, 700.0)
             let texts2 = painted_texts(w2)
             assert has_text(texts2, "Set the AppImage location")
@@ -2990,7 +3270,7 @@ test "welcome tutorial navigates pages with bounded controls and closes to home"
             assert s.settings.first_run
 
             w2.input_with(mut s, .Activate { id: welcome_nav_id("welcome_next") }, draw, scene_on)
-            assert s.welcome_page == 2u64
+            assert s.welcome_page is .Default
             let w3 = render(s, 700.0, 700.0)
             let texts3 = painted_texts(w3)
             assert has_text(texts3, "Set Gear Pulse as default")
@@ -2999,20 +3279,20 @@ test "welcome tutorial navigates pages with bounded controls and closes to home"
             assert !has_text(texts3, "Open demo folder")
 
             w3.input_with(mut s, .Activate { id: welcome_nav_id("welcome_next") }, draw, scene_on)
-            assert s.welcome_page == 3u64
+            assert s.welcome_page is .Finish
             let w4 = render(s, 700.0, 700.0)
             let texts4 = painted_texts(w4)
             assert has_text(texts4, "All done, let's go!")
             assert has_text(texts4, "Close tutorial")
             assert w4.rect_of(welcome_close_id()) is .Some(_)
             w4.input_with(mut s, .Activate { id: welcome_nav_id("welcome_next") }, draw, scene_on)
-            assert s.welcome_page == 3u64 && s.screen is .Welcome
+            assert s.welcome_page is .Finish && s.screen is .Welcome
             w4.input_with(mut s, .Activate { id: welcome_nav_id("welcome_prev") }, draw, scene_on)
-            assert s.welcome_page == 2u64
+            assert s.welcome_page is .Default
 
             let w5 = render(s, 700.0, 700.0)
             w5.input_with(mut s, .Activate { id: welcome_nav_id("welcome_next") }, draw, scene_on)
-            assert s.welcome_page == 3u64
+            assert s.welcome_page is .Finish
             let w6 = render(s, 700.0, 700.0)
             w6.input_with(mut s, .Activate { id: welcome_close_id() }, draw, scene_on)
             assert s.screen is .Installed
@@ -3025,10 +3305,10 @@ test "welcome tutorial navigates pages with bounded controls and closes to home"
             }
             let cmds = ui.Cmds.new<Msg>()
             on(mut cool, .WelcomePrev, mut cmds)
-            assert cool.welcome_page == 0u64
-            cool.welcome_page = 3u64
+            assert cool.welcome_page is .Welcome
+            cool.welcome_page = .Finish
             on(mut cool, .WelcomeNext, mut cmds)
-            assert cool.welcome_page == 3u64
+            assert cool.welcome_page is .Finish
         }
     }
 }
@@ -3048,7 +3328,7 @@ test "welcome location button links to preferences and back keeps the tutorial p
         provide { std.sys.Env = std.sys.Env.Fixed(env) } {
             let s = State {
                 screen: .Welcome
-                welcome_page: 1u64
+                welcome_page: .Location
                 settings: gearpulse.core.Settings {
                     first_run: true
                     appimages_default_folder: "/tmp/CustomApps"
@@ -3058,13 +3338,13 @@ test "welcome location button links to preferences and back keeps the tutorial p
             assert has_text(painted_texts(w), "/tmp/CustomApps")
             w.input_with(mut s, .Activate { id: welcome_change_location_id() }, draw, scene_on)
             assert s.screen is .Preferences
-            assert s.welcome_page == 1u64
+            assert s.welcome_page is .Location
             assert s.settings.first_run
             assert s.history.len() == 1u64 && s.history[0u64] is .Welcome
             let w2 = render(s, 700.0, 700.0)
             w2.input_with(mut s, .Activate { id: back_button_id() }, draw, scene_on)
             assert s.screen is .Welcome
-            assert s.welcome_page == 1u64
+            assert s.welcome_page is .Location
             assert has_text(painted_texts(render(s, 700.0, 700.0)), "/tmp/CustomApps")
             assert s.settings.first_run
         }
@@ -3158,19 +3438,19 @@ test "multi-install failure keeps the list and reports the error" {
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .LoadNextMultiInstall, mut cmds)
             pump_manual_jobs(mut s, mut cmds)
-            assert !s.multi.loading && s.multi.items.len() == 2u64
+            assert !multi_loading(s) && s.multi.items.len() == 2u64
             on(mut s, .RequestMoveAll, mut cmds)
-            assert s.modal is .Some(.ConfirmMultiInstall)
+            assert s.modal is .Some(.ConfirmMultiInstall { .. })
             on(mut s, .ToggleMultiInstallVerified, mut cmds)
             on(mut s, .ConfirmMoveAll, mut cmds)
-            assert s.multi.installing
+            assert multi_installing(s)
             pump_manual_jobs(mut s, mut cmds)
-            assert s.modal is .Some(.Error)
-            assert s.error_title == "Cannot install app"
-            assert s.error_message.contains("Cannot create AppImage folder")
-            assert !s.multi.installing
+            assert s.modal is .Some(.Error { .. })
+            assert modal_error_title(s) == "Cannot install app"
+            assert modal_error_message(s).contains("Cannot create AppImage folder")
+            assert !multi_installing(s)
             assert s.screen is .MultiInstall
-            assert s.multi.items.len() == 2u64 && !s.multi.items[0u64].installed
+            assert s.multi.items.len() == 2u64 && !multi_item_installed(s, 0u64)
             assert read_preview_marker(source_a) == 5u8
             assert read_preview_marker(source_b) == 6u8
             on(mut s, .CloseModal, mut cmds)
@@ -3233,15 +3513,12 @@ test "reload metadata runs off-frame with busy state, responsiveness and cancel"
             let s = State {
                 apps: [app]
                 screen: .Details
-                selected_app: .Some(0u64)
+                details: .Installed { index: 0u64, drafts: DetailsDrafts {} }
                 host_arch: .X86_64
             }
             let w = render(s, 700.0, 700.0)
             w.input_with(mut s, .Activate { id: details_reload_id() }, draw, scene_on_deferred)
-            let job_id = match s.reload_jobs.lookup_str(app_path) {
-                .Some(id) => id
-                .None => 0u64
-            }
+            let job_id = lookup_job_id(s.reload_jobs, app_path)
             assert job_id > 0u64
             let w_busy = render(s, 700.0, 700.0)
             let busy_texts = painted_texts(w_busy)
@@ -3251,10 +3528,7 @@ test "reload metadata runs off-frame with busy state, responsiveness and cancel"
 
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .ReloadMetadata { index: 0u64 }, mut cmds)
-            match s.reload_jobs.lookup_str(app_path) {
-                .Some(id) => assert id == job_id
-                .None => assert false
-            }
+            assert lookup_job_id(s.reload_jobs, app_path) == job_id
             assert Jobs.pending() == 1u64
 
             on(mut s, .SetSearch { query: "libre" }, mut cmds)
@@ -3270,7 +3544,7 @@ test "reload metadata runs off-frame with busy state, responsiveness and cancel"
 
             let w_cancel = render(s, 700.0, 700.0)
             w_cancel.input_with(mut s, .Activate { id: cancel_reload_id() }, draw, scene_on_deferred)
-            assert s.cancel_requested.contains(job_id)
+            assert lookup_job_cancelling(s.reload_jobs, app_path)
             assert has_text(painted_texts(render(s, 700.0, 700.0)), "Cancelling...")
             pump_manual_jobs(mut s, mut cmds)
             assert s.reload_jobs.lookup_str(app_path) is .None
@@ -3325,7 +3599,7 @@ test "remove runs off-frame with busy state and cancellation leaves app intact" 
             let s = State {
                 apps: [app]
                 screen: .Details
-                selected_app: .Some(0u64)
+                details: .Installed { index: 0u64, drafts: DetailsDrafts {} }
                 host_arch: .X86_64
             }
             let w = render(s, 700.0, 700.0)
@@ -3333,10 +3607,7 @@ test "remove runs off-frame with busy state and cancellation leaves app intact" 
             assert s.modal is .Some(.RemoveConfirm { index: 0u64 })
             let w2 = render(s, 700.0, 700.0)
             w2.input_with(mut s, .Activate { id: remove_modal_confirm_id() }, draw, scene_on_deferred)
-            let job_id = match s.remove_jobs.lookup_str(app_path) {
-                .Some(id) => id
-                .None => 0u64
-            }
+            let job_id = lookup_job_id(s.remove_jobs, app_path)
             assert job_id > 0u64
             let w_busy = render(s, 700.0, 700.0)
             let busy_texts = painted_texts(w_busy)
@@ -3351,7 +3622,7 @@ test "remove runs off-frame with busy state and cancellation leaves app intact" 
 
             let w_cancel = render(s, 700.0, 700.0)
             w_cancel.input_with(mut s, .Activate { id: details_remove_id() }, draw, scene_on_deferred)
-            assert s.cancel_requested.contains(job_id)
+            assert lookup_job_cancelling(s.remove_jobs, app_path)
             assert has_text(painted_texts(render(s, 700.0, 700.0)), "Cancelling...")
             pump_manual_jobs(mut s, mut cmds)
             assert s.remove_jobs.lookup_str(app_path) is .None
@@ -3377,12 +3648,9 @@ test "preview install shows busy state and can be cancelled without installing" 
         let s = preview_state("Demo", "/home/u/AppImages/demo.AppImage", true)
         let w = render(s, 700.0, 700.0)
         w.input_with(mut s, .Activate { id: preview_install_id() }, draw, scene_on_deferred)
-        let job_id = match s.preview.install_job {
-            .Some(id) => id
-            .None => 0u64
-        }
+        let job_id = preview_install_job_id(s)
         assert job_id > 0u64
-        assert s.preview.entry.status is .Installing
+        assert preview_install(s) is .Installing { .. }
         let w_busy = render(s, 700.0, 700.0)
         let busy_texts = painted_texts(w_busy)
         assert has_text(busy_texts, "Installing...")
@@ -3395,11 +3663,11 @@ test "preview install shows busy state and can be cancelled without installing" 
 
         let w_cancel = render(s, 700.0, 700.0)
         w_cancel.input_with(mut s, .Activate { id: cancel_preview_install_id() }, draw, scene_on_deferred)
-        assert s.cancel_requested.contains(job_id)
+        assert preview_install_cancelling(s)
         assert has_text(painted_texts(render(s, 700.0, 700.0)), "Cancelling...")
         pump_manual_jobs(mut s, mut cmds)
-        assert s.preview.install_job is .None
-        assert s.preview.active && s.preview.entry.status is .NotInstalled
+        assert preview_install(s) is .Idle
+        assert has_preview(s) && preview_entry(s).status is .NotInstalled
         assert s.apps.is_empty() && s.modal is .None
         assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Install cancelled"
     }
@@ -3439,15 +3707,12 @@ test "multi-install shows busy state and cancels outstanding installs" {
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .LoadNextMultiInstall, mut cmds)
             pump_manual_jobs(mut s, mut cmds)
-            assert !s.multi.loading && s.multi.items.len() == 2u64
+            assert !multi_loading(s) && s.multi.items.len() == 2u64
             on(mut s, .RequestMoveAll, mut cmds)
             on(mut s, .ToggleMultiInstallVerified, mut cmds)
             on(mut s, .ConfirmMoveAll, mut cmds)
-            let job_id = match s.multi.install_job {
-                .Some(id) => id
-                .None => 0u64
-            }
-            assert job_id > 0u64 && s.multi.installing
+            let job_id = multi_install_job_id(s)
+            assert job_id > 0u64 && multi_installing(s)
             let w_busy = render(s, 700.0, 700.0)
             let busy_texts = painted_texts(w_busy)
             assert has_text(busy_texts, "Installing 0 of 2...")
@@ -3456,11 +3721,11 @@ test "multi-install shows busy state and cancels outstanding installs" {
 
             let w_cancel = render(s, 700.0, 700.0)
             w_cancel.input_with(mut s, .Activate { id: multi_cancel_install_id() }, draw, scene_on_deferred)
-            assert s.cancel_requested.contains(job_id)
+            assert multi_install_cancelling(s)
             assert has_text(painted_texts(render(s, 700.0, 700.0)), "Cancelling...")
             pump_manual_jobs(mut s, mut cmds)
-            assert !s.multi.installing && !s.multi.verified
-            assert s.multi.items.len() == 2u64 && !s.multi.items[0u64].installed
+            assert !multi_installing(s) && s.modal is .None
+            assert s.multi.items.len() == 2u64 && !multi_item_installed(s, 0u64)
             assert s.modal is .None
             assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Install cancelled"
             assert read_preview_marker(source_a) == 7u8
@@ -3492,10 +3757,7 @@ test "preview hashing shows busy state and cancels cleanly" {
             assert open_local_file(mut s, app_path, false)
             let cmds = ui.Cmds.new<Msg>()
             on(mut s, .LoadPreviewHashes, mut cmds)
-            let job_id = match s.preview.hashes_job {
-                .Some(id) => id
-                .None => 0u64
-            }
+            let job_id = preview_hashes_job_id(s)
             assert job_id > 0u64
             let w_busy = render(s, 700.0, 700.0)
             assert has_text(painted_texts(w_busy), "Reading file...")
@@ -3504,12 +3766,12 @@ test "preview hashing shows busy state and cancels cleanly" {
 
             let w_cancel = render(s, 700.0, 700.0)
             w_cancel.input_with(mut s, .Activate { id: cancel_preview_load_id() }, draw, scene_on_deferred)
-            assert s.cancel_requested.contains(job_id)
+            assert preview_hashes_cancelling(s)
             let w_cancelling = render(s, 700.0, 700.0)
             assert has_text(painted_texts(w_cancelling), "Cancelling...")
             pump_manual_jobs(mut s, mut cmds)
-            assert s.preview.hashes_job is .None
-            assert !s.preview.loading_hashes && s.preview.active
+            assert preview_hashes(s) is .Unavailable
+            assert has_preview(s)
             assert s.modal is .None
             assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Reading file cancelled"
         }
@@ -3558,9 +3820,10 @@ test "action busy labels disable duplicate triggers" {
             let s = State {
                 apps: [app]
                 screen: .Details
-                selected_app: .Some(0u64)
+                details: .Installed { index: 0u64, drafts: DetailsDrafts {
+                    args: FieldDraft { text: "--old" }
+                } }
                 host_arch: .X86_64
-                args_draft: "--old"
                 folder_opener: folder_opener.clone()
             }
             let w = render(s, 700.0, 700.0)
@@ -3638,26 +3901,24 @@ test "icons decode off-frame and upload outside draw" {
             assert w_wait.slab.v.decl.images.len() == 0u64
             assert has_text(painted_texts(w_wait), "D")
             pump_manual_jobs(mut s, mut cmds)
-            assert s.pending_icons.contains(app_path)
+            assert decoded_icon(s, app_path) is .Some(_)
             let w_pending = render(s, 700.0, 700.0)
             assert w_pending.slab.v.decl.images.len() == 0u64
             let decoded_w = 0u64
             let decoded_h = 0u64
             let decoded_len = 0u64
-            let pending_sig = ""
-            if s.pending_icons.get_view_str(app_path) is .Some(item) {
-                decoded_w = item.data.width
-                decoded_h = item.data.height
-                decoded_len = item.data.rgba.len()
-                pending_sig = item.signature.clone()
+            let pending_sig = app_icon_signature(s.apps[0u64])
+            if decoded_icon(s, app_path) is .Some(data) {
+                decoded_w = data.width
+                decoded_h = data.height
+                decoded_len = data.rgba.len()
             }
             assert decoded_w == APP_ICON_PIXEL_SIZE && decoded_h == APP_ICON_PIXEL_SIZE
             assert decoded_len == APP_ICON_PIXEL_SIZE * APP_ICON_PIXEL_SIZE * 4u64
-            assert pending_sig == app_icon_signature(s.apps[0u64])
 
             let sh = ui.Window.headless(.Dark)
             upload_pending_icons(mut s, mut sh)
-            assert s.pending_icons.len() == 0u64
+            assert decoded_icon_count(s) == 0u64
 
             s.icons.insert(app_path.clone(), IconTexture {
                 signature: pending_sig
@@ -3712,7 +3973,7 @@ test "single file open runs off-frame with an opening status" {
             }
             let w = render(s, 700.0, 700.0)
             w.input_with(mut s, .Activate { id: open_button_id() }, draw, scene_on_deferred)
-            assert s.opening_file && s.open_file_job is .Some(_)
+            assert s.open_file_job is .Some(_)
             assert s.screen is .Installed
             let w_busy = render(s, 700.0, 700.0)
             assert has_text(painted_texts(w_busy), "Opening file...")
@@ -3720,10 +3981,10 @@ test "single file open runs off-frame with an opening status" {
             on(mut s, .OpenFiles, mut cmds)
             assert Jobs.pending() == 1u64
             pump_manual_jobs(mut s, mut cmds)
-            assert !s.opening_file && s.open_file_job is .None
-            assert s.screen is .Details && s.preview.active
-            assert s.preview.entry.file_path == app_path
-            assert !s.preview.entry.trusted
+            assert s.open_file_job is .None
+            assert s.screen is .Details && has_preview(s)
+            assert preview_entry(s).file_path == app_path
+            assert !preview_entry(s).trusted
         }
     }
 }
@@ -3751,7 +4012,7 @@ test "live jobs use threads, report completion and cancel helper processes" {
             let id = Jobs.submit(.SaveSettings { settings }, std.sys.Env.snapshot())
             assert id > 0u64
             let got = poll_live_events(200u64)
-            assert got.ok && !got.cancelled
+            assert got.status is .Ok
             assert gearpulse.core.load_settings(gearpulse.core.settings_path()).appimages_default_folder == "~/Apps"
 
             let folder_tools = gearpulse.core.FolderPickerTools { zenity: slow, kdialog: std.path.join(root, "no-kdialog") }
@@ -3761,7 +4022,7 @@ test "live jobs use threads, report completion and cancel helper processes" {
             let started = std.perf.now_ns()
             Jobs.cancel(cancel_id)
             let cancelled = poll_live_events(2000u64)
-            assert cancelled.cancelled && !cancelled.ok
+            assert cancelled.status is .Cancelled
             assert std.perf.now_ns() - started < 800_000_000u64
             Jobs.shutdown()
         }

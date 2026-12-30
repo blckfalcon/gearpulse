@@ -11,12 +11,56 @@ pub enum Screen {
 }
 
 @derive(Copy, Eq, Show)
+pub enum WelcomePage {
+    Welcome
+    Location
+    Default
+    Finish
+}
+
+@derive(Eq, Show)
+pub enum SearchState {
+    Closed
+    Open { query: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DetailMode {
+    Standard
+    File
+    Minimal
+}
+
+@derive(Copy, Eq, Show)
+pub enum PendingJob {
+    Running { id: u64 }
+    Cancelling { id: u64 }
+}
+
+pub fn PendingJob.id(job: PendingJob) -> u64 {
+    match job {
+        .Running { id } => id
+        .Cancelling { id } => id
+    }
+}
+
+pub fn PendingJob.is_cancelling(job: PendingJob) -> bool {
+    job is .Cancelling { .. }
+}
+
+pub fn PendingJob.request_cancel(job: PendingJob) -> PendingJob {
+    match job {
+        .Running { id } => .Cancelling { id }
+        .Cancelling { id } => .Cancelling { id }
+    }
+}
+
 pub enum Modal {
     About
     RemoveConfirm { index: u64 }
-    Conflict
-    ConfirmMultiInstall
-    Error
+    Conflict { existing: gearpulse.core.AppEntry }
+    ConfirmMultiInstall { verified: bool }
+    Error { title: str, message: str }
 }
 
 pub struct Toast {
@@ -24,46 +68,122 @@ pub struct Toast {
     pub text: str
 }
 
+@derive(Eq, Show)
+pub enum PreviewHashes {
+    Pending
+    Loading { job: PendingJob }
+    Loaded { meta: gearpulse.core.AppImageMetadata }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewMetadata {
+    Pending
+    Loading { job: PendingJob }
+    Loaded
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewInstall {
+    Idle
+    Installing { job: PendingJob }
+}
+
 pub struct PreviewState {
-    pub active: bool = false
     pub entry: gearpulse.core.AppEntry = gearpulse.core.AppEntry { name: "", file_path: "" }
     pub duplicate_path: Option<str> = .None
-    pub hashes: gearpulse.core.AppImageMetadata = gearpulse.core.AppImageMetadata {}
-    pub hashes_loaded: bool = false
-    pub metadata_loaded: bool = false
-    pub loading_hashes: bool = false
-    pub loading_metadata: bool = false
-    pub hashes_job: Option<u64> = .None
-    pub metadata_job: Option<u64> = .None
-    pub install_job: Option<u64> = .None
+    pub hashes: PreviewHashes = .Pending
+    pub metadata: PreviewMetadata = .Pending
+    pub install: PreviewInstall = .Idle
+}
+
+@derive(Eq, Show)
+pub enum MultiItemState {
+    Pending
+    Installed { copy_path: str }
 }
 
 pub struct MultiInstallItem {
     pub entry: gearpulse.core.AppEntry = gearpulse.core.AppEntry { name: "", file_path: "" }
-    pub duplicate_path: Option<str> = .None
-    pub installed: bool = false
+    pub state: MultiItemState = .Pending
     pub metadata_loaded: bool = false
+}
+
+pub struct MultiLoadState {
+    pub total: u64 = 0
+    pub loaded: u64 = 0
+    pub skipped: u64 = 0
+    pub pending: Vec<str> = []
+    pub job: Option<PendingJob> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct MultiInstallProgress {
+    pub index: u64 = 0
+    pub total: u64 = 0
+    pub done: u64 = 0
+    pub job: Option<PendingJob> = .None
+}
+
+pub enum MultiStage {
+    Idle
+    Loading { load: MultiLoadState }
+    Ready { load: MultiLoadState }
+    Installing { install: MultiInstallProgress }
 }
 
 pub struct MultiInstallState {
     pub items: Vec<MultiInstallItem> = []
-    pub total: u64 = 0
-    pub loaded: u64 = 0
-    pub skipped: u64 = 0
-    pub loading: bool = false
-    pub installing: bool = false
-    pub verified: bool = false
-    pub install_index: u64 = 0
-    pub install_total: u64 = 0
-    pub install_done: u64 = 0
-    pub load_job: Option<u64> = .None
-    pub install_job: Option<u64> = .None
+    pub stage: MultiStage = .Idle
 }
 
 @derive(Eq, Show)
 pub struct EnvDraftRow {
     pub key: str = ""
     pub value: str = ""
+}
+
+@derive(Eq, Show)
+pub struct FieldDraft {
+    pub text: str = ""
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct EnvDraft {
+    pub rows: Vec<EnvDraftRow> = []
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct DetailsDrafts {
+    pub args: FieldDraft = FieldDraft {}
+    pub website: FieldDraft = FieldDraft {}
+    pub env: EnvDraft = EnvDraft {}
+}
+
+pub enum DetailsView {
+    None
+    Installed { index: u64, drafts: DetailsDrafts }
+    Preview { preview: PreviewState }
+}
+
+@derive(Copy, Eq, Show)
+pub struct UpdateProgress {
+    pub index: u64
+    pub percent: u8 = 0
+}
+
+pub struct SettingsSave {
+    pub job: PendingJob
+    pub revert: gearpulse.core.Settings
+    pub pending: bool = false
+}
+
+pub struct FolderPick {
+    pub job: PendingJob
+    pub previous: gearpulse.core.Settings
 }
 
 @derive(Eq)
@@ -150,58 +270,37 @@ pub struct State {
     pub appimages_dir: str = "~/AppImages"
     pub apps: Vec<gearpulse.core.AppEntry> = []
     pub icons: Map<str, IconTexture> = Map.new()
+    pub icon_loads: Map<str, IconLoadState> = Map.new()
     pub updates: Set<str> = Set.new()
     pub screen: Screen = .Installed
     pub history: Vec<Screen> = []
-    pub welcome_page: u64 = 0u64
-    pub selected_app: Option<u64> = .None
+    pub welcome_page: WelcomePage = .Welcome
     pub menu_open: bool = false
-    pub search_open: bool = false
-    pub search_query: str = ""
+    pub search: SearchState = .Closed
     pub modal: Option<Modal> = .None
     pub toasts: Vec<Toast> = []
     pub toast_seq: u64 = 0
     pub host_arch: gearpulse.core.Arch = .Unknown
-    pub update_percent: u8 = 0
-    pub args_draft: str = ""
-    pub args_error: str = ""
-    pub website_draft: str = ""
-    pub website_error: str = ""
-    pub env_rows: Vec<EnvDraftRow> = []
-    pub env_error: str = ""
+    pub details: DetailsView = .None
+    pub detail_mode: DetailMode = .Standard
+    pub update: Option<UpdateProgress> = .None
     pub url_opener: str = "xdg-open"
     pub folder_opener: str = "xdg-open"
-    pub error_title: str = ""
-    pub error_message: str = ""
-    pub preview: PreviewState = PreviewState {}
-    pub conflict_target: Option<gearpulse.core.AppEntry> = .None
-    pub from_file: bool = false
-    pub minimal_ui: bool = false
-    pub pending_local_files: Vec<str> = []
     pub multi: MultiInstallState = MultiInstallState {}
     pub folder_picker: gearpulse.core.FolderPickerTools = gearpulse.core.FolderPickerTools {}
     pub file_picker: gearpulse.core.FilePickerTools = gearpulse.core.FilePickerTools {}
-    pub icon_jobs: Map<str, u64> = Map.new()
-    pub icon_job_signatures: Map<str, str> = Map.new()
-    pub pending_icons: Map<str, PendingIconUpload> = Map.new()
     pub job_poll_scheduled: bool = false
-    pub refresh_job: Option<u64> = .None
-    pub reload_jobs: Map<str, u64> = Map.new()
-    pub remove_jobs: Map<str, u64> = Map.new()
-    pub launch_jobs: Map<str, u64> = Map.new()
-    pub args_jobs: Map<str, u64> = Map.new()
-    pub website_jobs: Map<str, u64> = Map.new()
-    pub env_jobs: Map<str, u64> = Map.new()
-    pub open_jobs: Map<str, u64> = Map.new()
-    pub cancel_requested: Set<u64> = Set.new()
-    pub settings_job: Option<u64> = .None
-    pub settings_pending_save: bool = false
-    pub settings_revert: gearpulse.core.Settings = gearpulse.core.Settings {}
-    pub settings_persisted: gearpulse.core.Settings = gearpulse.core.Settings {}
-    pub folder_pick_job: Option<u64> = .None
-    pub folder_pick_previous: gearpulse.core.Settings = gearpulse.core.Settings {}
-    pub open_file_job: Option<u64> = .None
-    pub opening_file: bool = false
+    pub refresh_job: Option<PendingJob> = .None
+    pub reload_jobs: Map<str, PendingJob> = Map.new()
+    pub remove_jobs: Map<str, PendingJob> = Map.new()
+    pub launch_jobs: Map<str, PendingJob> = Map.new()
+    pub args_jobs: Map<str, PendingJob> = Map.new()
+    pub website_jobs: Map<str, PendingJob> = Map.new()
+    pub env_jobs: Map<str, PendingJob> = Map.new()
+    pub open_jobs: Map<str, PendingJob> = Map.new()
+    pub settings_save: Option<SettingsSave> = .None
+    pub folder_pick: Option<FolderPick> = .None
+    pub open_file_job: Option<PendingJob> = .None
     pub initial_refresh: bool = false
 }
 
@@ -224,10 +323,6 @@ pub fn window_size_points(width: u32, height: u32) -> (f32, f32) {
     (clamp_window_dimension(width).to_f32(), clamp_window_dimension(height).to_f32())
 }
 
-pub fn welcome_page_index(s: State) -> u64 {
-    std.num.min(s.welcome_page, WELCOME_PAGE_COUNT - 1u64)
-}
-
 pub fn should_show_welcome(settings: gearpulse.core.Settings, has_files: bool) -> bool {
     settings.first_run && !has_files
 }
@@ -235,13 +330,18 @@ pub fn should_show_welcome(settings: gearpulse.core.Settings, has_files: bool) -
 pub fn screen_title(s: State) -> str {
     match s.screen {
         .Installed => "Installed"
-        .Details => if s.preview.active {
-            if s.preview.entry.name.is_empty() { "Details" } else { s.preview.entry.name.clone() }
-        } else {
-            match s.selected_app {
-                .Some(index) if index < s.apps.len() => s.apps[index].name.clone()
-                _ => "Details"
+        .Details => match s.details {
+            .Preview { preview } => if preview.entry.name.is_empty() {
+                "Details"
+            } else {
+                preview.entry.name.clone()
             }
+            .Installed { index, .. } => if index < s.apps.len() {
+                s.apps[index].name.clone()
+            } else {
+                "Details"
+            }
+            .None => "Details"
         }
         .MultiInstall => "Install AppImages"
         .MultiUpdate => "Updates"
@@ -257,47 +357,50 @@ pub fn navigate(mut s: State, screen: Screen) {
 }
 
 priv fn clear_preview(mut s: State) {
-    s.preview = PreviewState {}
-    s.conflict_target = .None
+    match s.details {
+        .Preview { .. } => { s.details = .None }
+        _ => {}
+    }
 }
 
 priv fn clear_multi_install(mut s: State) {
     s.multi = MultiInstallState {}
-    s.pending_local_files.clear()
 }
 
 priv fn close_preview_mode(mut s: State) {
     clear_preview(mut s)
-    s.from_file = false
-    s.minimal_ui = false
+    s.detail_mode = .Standard
 }
 
 pub fn go_home(mut s: State) {
     s.screen = .Installed
     s.history.clear()
-    s.welcome_page = 0u64
+    s.welcome_page = .Welcome
     clear_multi_install(mut s)
     close_preview_mode(mut s)
 }
 
 priv fn sync_preview_back_to_multi(mut s: State) {
-    if !s.preview.active { return }
+    let preview = match s.details {
+        .Preview { preview } => preview.clone()
+        _ => return
+    }
     if s.history.len() == 0u64 || s.history[s.history.len() - 1u64] != .MultiInstall { return }
-    let path = s.preview.entry.file_path.clone()
+    let path = preview.entry.file_path.clone()
     for i in 0..s.multi.items.len() {
         if s.multi.items[i].entry.file_path == path {
-            s.multi.items[i].entry = s.preview.entry.clone()
-            s.multi.items[i].duplicate_path = match s.preview.duplicate_path {
-                .Some(found) => .Some(found.clone()),
-                .None => .None,
+            s.multi.items[i].entry = preview.entry.clone()
+            s.multi.items[i].state = match preview.duplicate_path {
+                .Some(found) => .Installed { copy_path: found.clone() }
+                .None => .Pending
             }
-            s.multi.items[i].metadata_loaded = s.preview.metadata_loaded
+            s.multi.items[i].metadata_loaded = preview.metadata is .Loaded | .Failed
         }
     }
 }
 
 pub fn go_back(mut s: State) {
-    let leaving_preview = s.preview.active || s.from_file || s.minimal_ui
+    let leaving_preview = (s.details is .Preview { .. }) || s.detail_mode != .Standard
     let was_multi = s.screen is .MultiInstall
     let was_welcome = s.screen is .Welcome
     if leaving_preview { sync_preview_back_to_multi(mut s) }
@@ -312,7 +415,7 @@ pub fn go_back(mut s: State) {
         clear_multi_install(mut s)
     }
     if was_welcome && !(s.screen is .Welcome) {
-        s.welcome_page = 0u64
+        s.welcome_page = .Welcome
     }
 }
 
@@ -378,13 +481,13 @@ priv fn submit_job(mut s: State, mut cmds: ui.Cmds<Msg>, move request: JobReques
 
 priv fn start_refresh_installed(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
     if s.refresh_job is .Some(old) {
-        Jobs.cancel(old)
-        let _ = s.cancel_requested.insert(old)
+        Jobs.cancel(old.id())
+        s.refresh_job = .Some(old.request_cancel())
     }
     s.appimages_dir = gearpulse.core.expand_tilde(s.settings.appimages_default_folder)
     s.host_arch = gearpulse.core.host_arch()
     let id = submit_job(mut s, mut cmds, .RefreshInstalled { settings: s.settings.clone() })
-    s.refresh_job = .Some(id)
+    s.refresh_job = .Some(PendingJob.Running { id })
 }
 
 pub fn request_icon_load(mut s: State, mut cmds: ui.Cmds<Msg>, entry: gearpulse.core.AppEntry) needs { Jobs, std.sys.Env } {
@@ -394,16 +497,21 @@ pub fn request_icon_load(mut s: State, mut cmds: ui.Cmds<Msg>, entry: gearpulse.
     if s.icons.get_view_str(path) is .Some(texture) {
         if texture.signature == signature { return }
     }
-    if s.icon_job_signatures.lookup_str(path) is .Some(pending) {
-        if pending == signature { return }
-    }
-    if s.icon_jobs.lookup_str(path) is .Some(old_id) {
-        Jobs.cancel(old_id)
-        let _ = s.cancel_requested.insert(old_id)
+    match s.icon_loads.lookup_str(path) {
+        .Some(.Loading { job, signature: pending }) => {
+            if pending == signature { return }
+            Jobs.cancel(job.id())
+        }
+        .Some(.Decoded { signature: pending, .. }) => {
+            if pending == signature { return }
+        }
+        .None => {}
     }
     let id = submit_job(mut s, mut cmds, .LoadIcon { entry: entry.clone() })
-    s.icon_jobs.insert(path.clone(), id)
-    s.icon_job_signatures.insert(path, signature)
+    s.icon_loads.insert(path, IconLoadState.Loading {
+        job: PendingJob.Running { id }
+        signature
+    })
 }
 
 priv fn request_missing_icons(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
@@ -411,9 +519,13 @@ priv fn request_missing_icons(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs
         let entry = s.apps[i].clone()
         request_icon_load(mut s, mut cmds, entry)
     }
-    if s.preview.active {
-        let entry = s.preview.entry.clone()
-        request_icon_load(mut s, mut cmds, entry)
+    let preview_entry: Option<gearpulse.core.AppEntry> = match s.details {
+        .Preview { preview } => .Some(preview.entry.clone())
+        _ => .None
+    }
+    match preview_entry {
+        .Some(entry) => request_icon_load(mut s, mut cmds, entry)
+        .None => {}
     }
     for i in 0..s.multi.items.len() {
         let entry = s.multi.items[i].entry.clone()
@@ -421,14 +533,39 @@ priv fn request_missing_icons(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs
     }
 }
 
-priv fn schedule_settings_save(mut s: State, mut cmds: ui.Cmds<Msg>, previous: gearpulse.core.Settings) needs { Jobs, std.sys.Env } {
-    if s.settings_job is .Some(_) {
-        s.settings_pending_save = true
-        return
+priv fn welcome_page_index(page: WelcomePage) -> u64 {
+    match page {
+        .Welcome => 0u64
+        .Location => 1u64
+        .Default => 2u64
+        .Finish => 3u64
     }
-    s.settings_revert = previous.clone()
+}
+
+priv fn matches_search(s: State, entry: gearpulse.core.AppEntry) -> bool {
+    match s.search {
+        .Closed => true
+        .Open { query } => matches_query(entry, query)
+    }
+}
+
+priv fn schedule_settings_save(mut s: State, mut cmds: ui.Cmds<Msg>, previous: gearpulse.core.Settings) needs { Jobs, std.sys.Env } {
+    match s.settings_save {
+        .Some(existing) => {
+            s.settings_save = .Some(SettingsSave {
+                job: existing.job
+                revert: existing.revert.clone()
+                pending: true
+            })
+            return
+        }
+        .None => {}
+    }
     let id = submit_job(mut s, mut cmds, .SaveSettings { settings: s.settings.clone() })
-    s.settings_job = .Some(id)
+    s.settings_save = .Some(SettingsSave {
+        job: PendingJob.Running { id }
+        revert: previous.clone()
+    })
 }
 
 priv fn sort_app_list(mut apps: Vec<gearpulse.core.AppEntry>) {
@@ -475,8 +612,13 @@ priv fn has_current_icon_signature(s: State, path: str, signature: str) -> bool 
             if app_icon_signature(entry) == signature { return true }
         }
     }
-    if s.preview.active && s.preview.entry.file_path == path {
-        if app_icon_signature(s.preview.entry) == signature { return true }
+    match s.details {
+        .Preview { preview } => {
+            if preview.entry.file_path == path && app_icon_signature(preview.entry) == signature {
+                return true
+            }
+        }
+        _ => {}
     }
     for item in s.multi.items {
         if item.entry.file_path == path {
@@ -486,18 +628,18 @@ priv fn has_current_icon_signature(s: State, path: str, signature: str) -> bool 
     false
 }
 
-priv fn remove_id_from_job_map(mut map: Map<str, u64>, id: u64) -> Option<str> {
+priv fn remove_id_from_job_map(mut map: Map<str, PendingJob>, id: u64) -> Option<str> {
     let found: Option<str> = .None
     let keys: Vec<str> = []
     for key in map.keys_view() {
         match map.lookup_str(key) {
-            .Some(value) if value == id => keys.push(key.clone())
+            .Some(value) if value.id() == id => keys.push(key.clone())
             _ => {}
         }
     }
     for key in keys {
         match map.lookup_str(key) {
-            .Some(value) if value == id => {
+            .Some(value) if value.id() == id => {
                 let _ = map.remove(key.clone())
                 found = .Some(key.clone())
             }
@@ -508,7 +650,6 @@ priv fn remove_id_from_job_map(mut map: Map<str, u64>, id: u64) -> Option<str> {
 }
 
 priv fn clear_tracked_job(mut s: State, id: u64) {
-    let _ = s.cancel_requested.remove(id)
     let _ = remove_id_from_job_map(mut s.reload_jobs, id)
     let _ = remove_id_from_job_map(mut s.remove_jobs, id)
     let _ = remove_id_from_job_map(mut s.launch_jobs, id)
@@ -516,31 +657,79 @@ priv fn clear_tracked_job(mut s: State, id: u64) {
     let _ = remove_id_from_job_map(mut s.website_jobs, id)
     let _ = remove_id_from_job_map(mut s.env_jobs, id)
     let _ = remove_id_from_job_map(mut s.open_jobs, id)
-    let _ = remove_id_from_job_map(mut s.icon_jobs, id)
-    if s.refresh_job is .Some(job_id) && job_id == id { s.refresh_job = .None }
-    if s.settings_job is .Some(job_id) && job_id == id { s.settings_job = .None }
-    if s.folder_pick_job is .Some(job_id) && job_id == id { s.folder_pick_job = .None }
-    if s.open_file_job is .Some(job_id) && job_id == id {
-        s.open_file_job = .None
-        s.opening_file = false
+    let icon_keys: Vec<str> = []
+    for key in s.icon_loads.keys_view() {
+        match s.icon_loads.lookup_str(key) {
+            .Some(.Loading { job, .. }) if job.id() == id => icon_keys.push(key.clone())
+            _ => {}
+        }
     }
-    if s.preview.hashes_job is .Some(job_id) && job_id == id { s.preview.hashes_job = .None }
-    if s.preview.metadata_job is .Some(job_id) && job_id == id { s.preview.metadata_job = .None }
-    if s.preview.install_job is .Some(job_id) && job_id == id { s.preview.install_job = .None }
-    if s.multi.load_job is .Some(job_id) && job_id == id { s.multi.load_job = .None }
-    if s.multi.install_job is .Some(job_id) && job_id == id { s.multi.install_job = .None }
+    for key in icon_keys {
+        let _ = s.icon_loads.remove(key)
+    }
+    if s.refresh_job is .Some(job) && job.id() == id { s.refresh_job = .None }
+    if s.settings_save is .Some(save) && save.job.id() == id { s.settings_save = .None }
+    if s.folder_pick is .Some(pick) && pick.job.id() == id { s.folder_pick = .None }
+    if s.open_file_job is .Some(job) && job.id() == id { s.open_file_job = .None }
+    match s.details {
+        .Preview { preview } => {
+            let updated = preview.clone()
+            let current_hashes = updated.hashes.clone()
+            updated.hashes = match current_hashes {
+                .Loading { job } if job.id() == id => PreviewHashes.Unavailable
+                other => other
+            }
+            let current_metadata = updated.metadata
+            updated.metadata = match current_metadata {
+                .Loading { job } if job.id() == id => PreviewMetadata.Failed
+                other => other
+            }
+            let current_install = updated.install
+            updated.install = match current_install {
+                .Installing { job } if job.id() == id => PreviewInstall.Idle
+                other => other
+            }
+            s.details = .Preview { preview: updated }
+        }
+        _ => {}
+    }
+    match s.multi.stage {
+        .Loading { load } => {
+            match load.job {
+                .Some(job) if job.id() == id => {
+                    let next = load.clone()
+                    next.job = .None
+                    s.multi.stage = .Loading { load: next }
+                }
+                _ => {}
+            }
+        }
+        .Installing { install } => {
+            match install.job {
+                .Some(job) if job.id() == id => {
+                    let next = install
+                    next.job = .None
+                    s.multi.stage = .Installing { install: next }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
 }
 
 priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEvent) needs { Jobs, std.sys.Env, std.sys.Fs } {
     let event_id = event.id
-    let event_ok = event.ok
-    let event_cancelled = event.cancelled
-    let event_error = event.error.clone()
+    let event_ok = event.status is .Ok
+    let event_cancelled = event.status is .Cancelled
+    let event_error = match event.status {
+        .Failed { message } => message.clone()
+        _ => ""
+    }
     match move event.outcome {
         .Refreshed { apps, appimages_dir, host_arch } => {
-            let _ = s.cancel_requested.remove(event_id)
             match s.refresh_job {
-                .Some(id) if id == event_id => { s.refresh_job = .None }
+                .Some(job) if job.id() == event_id => { s.refresh_job = .None }
                 _ => { return }
             }
             if event_cancelled {
@@ -557,67 +746,109 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
             request_missing_icons(mut s, mut cmds)
         }
         .PreviewHashes { path, meta } => {
-            let _ = s.cancel_requested.remove(event_id)
-            match s.preview.hashes_job {
-                .Some(id) if id == event_id => { s.preview.hashes_job = .None }
+            match s.details {
+                .Preview { preview } => {
+                    match preview.hashes {
+                        .Loading { job } if job.id() == event_id && preview.entry.file_path == path => {
+                            let hashes = if event_cancelled || !event_ok {
+                                PreviewHashes.Unavailable
+                            } else {
+                                match meta {
+                                    .Some(found) => PreviewHashes.Loaded { meta: found }
+                                    .None => PreviewHashes.Unavailable
+                                }
+                            }
+                            let entry = preview.entry.clone()
+                            if !event_cancelled && event_ok {
+                                match hashes {
+                                    .Loaded { meta: found } => {
+                                        entry.size = found.size
+                                        entry.appimage_type = found.appimage_type
+                                        entry.arch = found.arch
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let metadata = preview.metadata
+                            let install = preview.install
+                            let duplicate_path = preview.duplicate_path.clone()
+                            s.details = .Preview { preview: PreviewState {
+                                entry
+                                duplicate_path
+                                hashes
+                                metadata
+                                install
+                            } }
+                        }
+                        _ => { return }
+                    }
+                }
                 _ => { return }
             }
-            if !s.preview.active || s.preview.entry.file_path != path { return }
-            s.preview.loading_hashes = false
-            s.preview.hashes_loaded = true
             if event_cancelled {
                 notify(mut s, mut cmds, "Reading file cancelled")
                 return
             }
             if !event_ok {
                 show_error(mut s, "Cannot read AppImage", event_error)
-                return
-            }
-            match meta {
-                .Some(found) => {
-                    s.preview.entry.size = found.size
-                    s.preview.entry.appimage_type = found.appimage_type
-                    s.preview.entry.arch = found.arch
-                    s.preview.hashes = found
-                    s.preview.hashes_loaded = true
-                }
-                .None => {}
             }
         }
         .PreviewMetadata { path, entry } => {
-            let _ = s.cancel_requested.remove(event_id)
-            match s.preview.metadata_job {
-                .Some(id) if id == event_id => { s.preview.metadata_job = .None }
-                _ => { return }
-            }
-            if !s.preview.active || s.preview.entry.file_path != path { return }
-            s.preview.loading_metadata = false
-            s.preview.metadata_loaded = true
-            if event_cancelled {
-                notify(mut s, mut cmds, "Loading app details cancelled")
-                return
-            }
-            if !event_ok {
-                show_error(mut s, "Cannot load app metadata", event_error)
-                return
-            }
-            match entry {
-                .Some(updated) => {
-                    s.preview.entry = updated
-                    s.preview.metadata_loaded = true
-                    let copy = s.preview.entry.clone()
-                    request_icon_load(mut s, mut cmds, copy)
+            match s.details {
+                .Preview { preview } => {
+                    match preview.metadata {
+                        .Loading { job } if job.id() == event_id && preview.entry.file_path == path => {
+                            let metadata = if event_cancelled || !event_ok {
+                                PreviewMetadata.Failed
+                            } else {
+                                match entry {
+                                    .Some(_) => PreviewMetadata.Loaded
+                                    .None => PreviewMetadata.Failed
+                                }
+                            }
+                            let updated_entry = preview.entry.clone()
+                            match entry {
+                                .Some(found) => { updated_entry = found }
+                                .None => {}
+                            }
+                            let hashes = preview.hashes.clone()
+                            let install = preview.install
+                            let duplicate_path = preview.duplicate_path.clone()
+                            s.details = .Preview { preview: PreviewState {
+                                entry: updated_entry
+                                duplicate_path
+                                hashes
+                                metadata
+                                install
+                            } }
+                            if event_cancelled {
+                                notify(mut s, mut cmds, "Loading app details cancelled")
+                                return
+                            }
+                            if !event_ok {
+                                show_error(mut s, "Cannot load app metadata", event_error)
+                                return
+                            }
+                            match s.details {
+                                .Preview { preview } => {
+                                    let copy = preview.entry.clone()
+                                    request_icon_load(mut s, mut cmds, copy)
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => { return }
+                    }
                 }
-                .None => {}
+                _ => { return }
             }
         }
         .LocalFileOpened { path, from_file, preview } => {
             match s.open_file_job {
-                .Some(id) if id == event_id => { s.open_file_job = .None }
+                .Some(job) if job.id() == event_id => { s.open_file_job = .None }
                 _ => { return }
             }
-            s.opening_file = false
-            let _ = s.cancel_requested.remove(event_id)
+            let _ = path
             if event_cancelled {
                 notify(mut s, mut cmds, "Open cancelled")
                 return
@@ -626,7 +857,6 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
                 show_error(mut s, "Cannot open file", event_error)
                 return
             }
-            let _ = path
             match preview {
                 .Some(found) => {
                     apply_local_preview(mut s, found, from_file)
@@ -636,117 +866,172 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
             }
         }
         .PreviewFile { path, preview } => {
-            let _ = s.cancel_requested.remove(event_id)
-            match s.multi.load_job {
-                .Some(id) if id == event_id => { s.multi.load_job = .None }
-                _ => { return }
+            let advanced = false
+            match s.multi.stage {
+                .Loading { load } => {
+                    match load.job {
+                        .Some(job) if job.id() == event_id => {
+                            let next = load.clone()
+                            next.job = .None
+                            s.multi.stage = .Loading { load: next }
+                            advanced = true
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
-            if !s.multi.loading { return }
+            if !advanced { return }
+            let _ = path
+            let skipped = preview is .None
             match preview {
                 .Some(found) => {
-                    let installed_from_dup = found.duplicate_path is .Some(_)
                     let entry = found.entry
-                    let installed = installed_from_dup || app_path_installed(s, entry.file_path)
-                    let duplicate_path: Option<str> = match found.duplicate_path {
-                        .Some(dup) => .Some(dup)
-                        .None => if installed { .Some(entry.file_path.clone()) } else { .None }
-                    }
                     let icon_entry = entry.clone()
+                    let item_state: MultiItemState = match found.duplicate_path {
+                        .Some(dup) => MultiItemState.Installed { copy_path: dup.clone() }
+                        .None => if app_path_installed(s, entry.file_path) {
+                            MultiItemState.Installed { copy_path: entry.file_path.clone() }
+                        } else {
+                            .Pending
+                        }
+                    }
                     s.multi.items.push(MultiInstallItem {
                         entry
-                        duplicate_path
-                        installed
+                        state: item_state
                     })
                     request_icon_load(mut s, mut cmds, icon_entry)
                 }
-                .None => { s.multi.skipped += 1u64 }
+                .None => {}
             }
-            s.multi.loaded += 1u64
-            let _ = path
-            if s.pending_local_files.is_empty() {
+            let loaded_now = false
+            match s.multi.stage {
+                .Loading { load } => {
+                    let next = load.clone()
+                    if skipped {
+                        next.skipped += 1u64
+                    }
+                    next.loaded += 1u64
+                    s.multi.stage = .Loading { load: next }
+                    loaded_now = true
+                }
+                _ => {}
+            }
+            if !loaded_now { return }
+            let should_finish = match s.multi.stage {
+                .Loading { load } => load.pending.is_empty()
+                _ => false
+            }
+            if should_finish {
                 finish_multi_loading(mut s)
             } else {
                 load_next_multi_install(mut s, mut cmds)
             }
         }
         .Installed { entry } => {
-            let cancel_was_requested = s.cancel_requested.contains(event_id)
-            let _ = s.cancel_requested.remove(event_id)
-            if s.preview.install_job is .Some(event_id) {
-                s.preview.install_job = .None
-                if event_cancelled {
-                    if s.preview.active { s.preview.entry.status = .NotInstalled }
-                    s.conflict_target = .None
-                    notify(mut s, mut cmds, "Install cancelled")
-                    return
-                }
-                if !event_ok {
-                    if s.preview.active { s.preview.entry.status = .NotInstalled }
-                    s.conflict_target = .None
-                    show_error(mut s, "Cannot install app", event_error)
-                    return
-                }
-                match entry {
-                    .Some(installed) => {
-                        let name = installed.name.clone()
-                        let installed_index = merge_installed_entry(mut s, installed)
-                        s.conflict_target = .None
-                        s.preview = PreviewState {}
-                        s.selected_app = .Some(installed_index)
-                        s.screen = .Details
-                        s.history.clear()
-                        load_details_drafts(mut s, installed_index)
-                        let icon_entry = s.apps[installed_index].clone()
-                        request_icon_load(mut s, mut cmds, icon_entry)
-                        notify(mut s, mut cmds, "Moved ${name} to the app menu")
+            match s.details {
+                .Preview { preview } => {
+                    match preview.install {
+                        .Installing { job } if job.id() == event_id => {
+                            let hashes = preview.hashes.clone()
+                            let metadata = preview.metadata
+                            let duplicate_path = preview.duplicate_path.clone()
+                            let updated_entry = preview.entry.clone()
+                            s.details = .Preview { preview: PreviewState {
+                                entry: updated_entry
+                                duplicate_path
+                                hashes
+                                metadata
+                                install: .Idle
+                            } }
+                            if event_cancelled {
+                                notify(mut s, mut cmds, "Install cancelled")
+                                return
+                            }
+                            if !event_ok {
+                                show_error(mut s, "Cannot install app", event_error)
+                                return
+                            }
+                            match entry {
+                                .Some(installed) => {
+                                    let name = installed.name.clone()
+                                    let installed_index = merge_installed_entry(mut s, installed)
+                                    s.details = .None
+                                    s.screen = .Details
+                                    s.history.clear()
+                                    load_details_drafts(mut s, installed_index)
+                                    let icon_entry = s.apps[installed_index].clone()
+                                    request_icon_load(mut s, mut cmds, icon_entry)
+                                    notify(mut s, mut cmds, "Moved ${name} to the app menu")
+                                }
+                                .None => {}
+                            }
+                            return
+                        }
+                        _ => {}
                     }
-                    .None => {}
                 }
-                return
+                _ => {}
             }
-            if s.multi.install_job is .Some(event_id) {
-                s.multi.install_job = .None
-                if !s.multi.installing { return }
-                if event_cancelled {
-                    s.multi.installing = false
-                    s.multi.verified = false
-                    notify(mut s, mut cmds, "Install cancelled")
-                    return
-                }
-                if !event_ok {
-                    let idx = s.multi.install_index
-                    if idx < s.multi.items.len() { s.multi.items[idx].entry.status = .NotInstalled }
-                    s.multi.installing = false
-                    s.multi.verified = false
-                    show_error(mut s, "Cannot install app", event_error)
-                    return
-                }
-                match entry {
-                    .Some(installed) => {
-                        let idx = s.multi.install_index
-                        if idx < s.multi.items.len() {
-                            s.multi.items[idx].entry = installed.clone()
-                            s.multi.items[idx].installed = true
-                            s.multi.items[idx].duplicate_path = .Some(installed.file_path.clone())
+            match s.multi.stage {
+                .Installing { install } => {
+                    match install.job {
+                        .Some(job) if job.id() == event_id => {
+                            let cancel_was_requested = job.is_cancelling()
+                            let progress = install
+                            progress.job = .None
+                            if event_cancelled {
+                                s.multi.stage = .Ready { load: MultiLoadState {} }
+                                notify(mut s, mut cmds, "Install cancelled")
+                                return
+                            }
+                            if !event_ok {
+                                let idx = progress.index
+                                if idx < s.multi.items.len() {
+                                    s.multi.items[idx].state = .Pending
+                                }
+                                s.multi.stage = .Ready { load: MultiLoadState {} }
+                                show_error(mut s, "Cannot install app", event_error)
+                                return
+                            }
+                            match entry {
+                                .Some(installed) => {
+                                    let idx = progress.index
+                                    if idx < s.multi.items.len() {
+                                        let copy_path = installed.file_path.clone()
+                                        s.multi.items[idx].entry = installed.clone()
+                                        s.multi.items[idx].state = .Installed { copy_path }
+                                    }
+                                    let installed_path = installed.file_path.clone()
+                                    let _ = merge_installed_entry(mut s, installed)
+                                    match find_app_index(s, installed_path) {
+                                        .Some(found) => {
+                                            let icon_entry = s.apps[found].clone()
+                                            request_icon_load(mut s, mut cmds, icon_entry)
+                                        }
+                                        .None => {}
+                                    }
+                                    progress.done += 1u64
+                                    if cancel_was_requested {
+                                        s.multi.stage = .Ready { load: MultiLoadState {} }
+                                        notify(mut s, mut cmds, "Install cancelled")
+                                    } else if progress.done >= progress.total {
+                                        finish_multi_install_success(mut s, mut cmds, progress.done)
+                                    } else {
+                                        s.multi.stage = .Installing { install: progress }
+                                        install_next_multi(mut s, mut cmds)
+                                    }
+                                }
+                                .None => {
+                                    s.multi.stage = .Installing { install: progress }
+                                }
+                            }
+                            return
                         }
-                        let installed_path = installed.file_path.clone()
-                        let _ = merge_installed_entry(mut s, installed)
-                        let icon_entry = s.apps[match find_app_index(s, installed_path) { .Some(i) => i, .None => 0u64 }].clone()
-                        request_icon_load(mut s, mut cmds, icon_entry)
-                        s.multi.install_done += 1u64
-                        if cancel_was_requested {
-                            s.multi.installing = false
-                            s.multi.verified = false
-                            notify(mut s, mut cmds, "Install cancelled")
-                        } else if s.multi.install_done >= s.multi.install_total {
-                            finish_multi_install_success(mut s, mut cmds)
-                        } else {
-                            install_next_multi(mut s, mut cmds)
-                        }
+                        _ => {}
                     }
-                    .None => {}
                 }
-                return
+                _ => {}
             }
             if event_ok {
                 match entry {
@@ -770,15 +1055,11 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
         }
         .Reloaded { path, entry } => {
             let matched = match s.reload_jobs.lookup_str(path) {
-                .Some(id) => id == event_id,
-                .None => false,
+                .Some(job) => job.id() == event_id
+                .None => false
             }
-            if !matched {
-                let _ = s.cancel_requested.remove(event_id)
-                return
-            }
+            if !matched { return }
             let _ = s.reload_jobs.remove(path.clone())
-            let _ = s.cancel_requested.remove(event_id)
             if !event_ok && !event_cancelled {
                 show_error(mut s, "Cannot reload metadata", event_error)
                 return
@@ -793,8 +1074,11 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
                     match find_app_index(s, path) {
                         .Some(index) => {
                             s.apps[index] = updated.clone()
-                            if s.selected_app is .Some(selected) && selected == index {
-                                load_details_drafts(mut s, index)
+                            match s.details {
+                                .Installed { index: selected, .. } if selected == index => {
+                                    load_details_drafts(mut s, index)
+                                }
+                                _ => {}
                             }
                             request_icon_load(mut s, mut cmds, updated)
                             notify(mut s, mut cmds, "Metadata reloaded for ${name}")
@@ -807,15 +1091,11 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
         }
         .Uninstalled { path, entry } => {
             let matched = match s.remove_jobs.lookup_str(path) {
-                .Some(id) => id == event_id,
-                .None => false,
+                .Some(job) => job.id() == event_id
+                .None => false
             }
-            if !matched {
-                let _ = s.cancel_requested.remove(event_id)
-                return
-            }
+            if !matched { return }
             let _ = s.remove_jobs.remove(path.clone())
-            let _ = s.cancel_requested.remove(event_id)
             if event_cancelled {
                 match find_app_index(s, path) {
                     .Some(index) => { s.apps[index].status = .Installed }
@@ -842,9 +1122,8 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
                     }
                     s.apps = remaining
                     let _ = s.updates.remove(app_path);
-                    s.selected_app = .None
-                    s.update_percent = 0u8
-                    clear_details_drafts(mut s)
+                    s.details = .None
+                    s.update = .None
                     go_home(mut s)
                     notify(mut s, mut cmds, "Removed ${name}")
                 }
@@ -853,7 +1132,6 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
         }
         .Launched { path, outcome } => {
             let _ = remove_id_from_job_map(mut s.launch_jobs, event_id)
-            let _ = s.cancel_requested.remove(event_id)
             let _ = path
             let _ = outcome
             if event_cancelled {
@@ -866,7 +1144,6 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
         }
         .OpenFinished { path, title } => {
             let _ = remove_id_from_job_map(mut s.open_jobs, event_id)
-            let _ = s.cancel_requested.remove(event_id)
             let _ = path
             if event_cancelled {
                 notify(mut s, mut cmds, "Open cancelled")
@@ -877,11 +1154,11 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
             }
         }
         .FolderValidated { folder } => {
-            match s.folder_pick_job {
-                .Some(id) if id == event_id => { s.folder_pick_job = .None }
+            let previous = match s.folder_pick {
+                .Some(pick) if pick.job.id() == event_id => pick.previous.clone()
                 _ => { return }
             }
-            let _ = s.cancel_requested.remove(event_id)
+            s.folder_pick = .None
             if event_cancelled {
                 notify(mut s, mut cmds, "Folder selection cancelled")
                 return
@@ -892,7 +1169,6 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
             }
             match folder {
                 .Some(path) => {
-                    let previous = s.folder_pick_previous.clone()
                     s.settings.appimages_default_folder = path
                     schedule_settings_save(mut s, mut cmds, previous)
                     start_refresh_installed(mut s, mut cmds)
@@ -902,11 +1178,11 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
             }
         }
         .FolderPicked { pick } => {
-            match s.folder_pick_job {
-                .Some(id) if id == event_id => { s.folder_pick_job = .None }
+            let previous = match s.folder_pick {
+                .Some(state) if state.job.id() == event_id => state.previous.clone()
                 _ => { return }
             }
-            let _ = s.cancel_requested.remove(event_id)
+            s.folder_pick = .None
             if event_cancelled {
                 notify(mut s, mut cmds, "Folder selection cancelled")
                 return
@@ -916,25 +1192,30 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
                 .Failed { message } => show_error(mut s, "Cannot choose folder", message)
                 .Picked { path } => {
                     let id = submit_job(mut s, mut cmds, .ValidateFolder { path })
-                    s.folder_pick_job = .Some(id)
+                    s.folder_pick = .Some(FolderPick {
+                        job: PendingJob.Running { id }
+                        previous
+                    })
                 }
             }
         }
         .ArgsSaved { path, entry } => {
             let matched = match s.args_jobs.lookup_str(path) {
-                .Some(id) => id == event_id,
-                .None => false,
+                .Some(job) => job.id() == event_id
+                .None => false
             }
-            if !matched {
-                let _ = s.cancel_requested.remove(event_id)
-                return
-            }
+            if !matched { return }
             let _ = s.args_jobs.remove(path.clone())
-            let _ = s.cancel_requested.remove(event_id)
             if event_cancelled { return }
             if !event_ok {
-                match s.selected_app {
-                    .Some(selected) if selected < s.apps.len() && s.apps[selected].file_path == path => { s.args_error = event_error }
+                match s.details {
+                    .Installed { index, .. } if index < s.apps.len() && s.apps[index].file_path == path => {
+                        let drafts = details_drafts_for(s, index)
+                        set_details_args(mut s, index, FieldDraft {
+                            text: drafts.args.text.clone()
+                            error: event_error
+                        })
+                    }
                     _ => {}
                 }
                 return
@@ -944,9 +1225,14 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
                     match find_app_index(s, path) {
                         .Some(index) => {
                             s.apps[index] = updated.clone()
-                            if s.selected_app is .Some(selected) && selected == index {
-                                s.args_draft = updated.exec_arguments.clone()
-                                s.args_error = ""
+                            match s.details {
+                                .Installed { index: selected, .. } if selected == index => {
+                                    set_details_args(mut s, index, FieldDraft {
+                                        text: updated.exec_arguments.clone()
+                                        error: ""
+                                    })
+                                }
+                                _ => {}
                             }
                         }
                         .None => {}
@@ -958,27 +1244,31 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
         }
         .WebsiteSaved { path, url } => {
             let matched = match s.website_jobs.lookup_str(path) {
-                .Some(id) => id == event_id,
-                .None => false,
+                .Some(job) => job.id() == event_id
+                .None => false
             }
-            if !matched {
-                let _ = s.cancel_requested.remove(event_id)
-                return
-            }
+            if !matched { return }
             let _ = s.website_jobs.remove(path.clone())
-            let _ = s.cancel_requested.remove(event_id)
             if event_cancelled { return }
             if !event_ok {
-                match s.selected_app {
-                    .Some(selected) if selected < s.apps.len() && s.apps[selected].file_path == path => { s.website_error = event_error }
+                match s.details {
+                    .Installed { index, .. } if index < s.apps.len() && s.apps[index].file_path == path => {
+                        let drafts = details_drafts_for(s, index)
+                        set_details_website(mut s, index, FieldDraft {
+                            text: drafts.website.text.clone()
+                            error: event_error
+                        })
+                    }
                     _ => {}
                 }
                 return
             }
-            match s.selected_app {
-                .Some(selected) if selected < s.apps.len() && s.apps[selected].file_path == path => {
-                    s.website_draft = url
-                    s.website_error = ""
+            match s.details {
+                .Installed { index, .. } if index < s.apps.len() && s.apps[index].file_path == path => {
+                    set_details_website(mut s, index, FieldDraft {
+                        text: url
+                        error: ""
+                    })
                 }
                 _ => {}
             }
@@ -986,19 +1276,21 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
         }
         .EnvSaved { path, entry } => {
             let matched = match s.env_jobs.lookup_str(path) {
-                .Some(id) => id == event_id,
-                .None => false,
+                .Some(job) => job.id() == event_id
+                .None => false
             }
-            if !matched {
-                let _ = s.cancel_requested.remove(event_id)
-                return
-            }
+            if !matched { return }
             let _ = s.env_jobs.remove(path.clone())
-            let _ = s.cancel_requested.remove(event_id)
             if event_cancelled { return }
             if !event_ok {
-                match s.selected_app {
-                    .Some(selected) if selected < s.apps.len() && s.apps[selected].file_path == path => { s.env_error = event_error }
+                match s.details {
+                    .Installed { index, .. } if index < s.apps.len() && s.apps[index].file_path == path => {
+                        let drafts = details_drafts_for(s, index)
+                        set_details_env(mut s, index, EnvDraft {
+                            rows: drafts.env.rows.clone()
+                            error: event_error
+                        })
+                    }
                     _ => {}
                 }
                 return
@@ -1008,9 +1300,14 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
                     match find_app_index(s, path) {
                         .Some(index) => {
                             s.apps[index] = updated.clone()
-                            if s.selected_app is .Some(selected) && selected == index {
-                                s.env_rows = env_rows_from_variables(updated.env_variables)
-                                s.env_error = ""
+                            match s.details {
+                                .Installed { index: selected, .. } if selected == index => {
+                                    set_details_env(mut s, index, EnvDraft {
+                                        rows: env_rows_from_variables(updated.env_variables)
+                                        error: ""
+                                    })
+                                }
+                                _ => {}
                             }
                         }
                         .None => {}
@@ -1021,59 +1318,62 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
             }
         }
         .SettingsSaved { settings } => {
-            match s.settings_job {
-                .Some(id) if id == event_id => { s.settings_job = .None }
+            let save = match s.settings_save {
+                .Some(current) if current.job.id() == event_id => current.clone()
                 _ => { return }
             }
-            if event_cancelled { return }
+            if event_cancelled {
+                s.settings = save.revert.clone()
+                s.settings_save = .None
+                return
+            }
             if !event_ok {
-                s.settings = s.settings_revert.clone()
-                s.settings_pending_save = false
+                s.settings = save.revert.clone()
+                s.settings_save = .None
                 show_error(mut s, "Cannot save settings", event_error)
                 return
             }
-            s.settings_persisted = settings.clone()
-            if s.settings_pending_save {
-                s.settings_pending_save = false
-                s.settings_revert = s.settings_persisted.clone()
+            if save.pending {
                 let id = submit_job(mut s, mut cmds, .SaveSettings { settings: s.settings.clone() })
-                s.settings_job = .Some(id)
+                s.settings_save = .Some(SettingsSave {
+                    job: PendingJob.Running { id }
+                    revert: settings.clone()
+                })
+            } else {
+                s.settings_save = .None
             }
         }
         .IconLoaded { path, signature, data } => {
-            let matched = match s.icon_jobs.lookup_str(path) {
-                .Some(id) => id == event_id,
-                .None => false,
+            let matched = match s.icon_loads.lookup_str(path) {
+                .Some(.Loading { job, .. }) => job.id() == event_id
+                _ => false
             }
-            if !matched {
-                let _ = s.cancel_requested.remove(event_id)
+            if !matched { return }
+            if event_cancelled || !event_ok {
+                let _ = s.icon_loads.remove(path.clone())
                 return
             }
-            let _ = s.icon_jobs.remove(path.clone())
-            match s.icon_job_signatures.lookup_str(path) {
-                .Some(sig) if sig == signature => { let _ = s.icon_job_signatures.remove(path.clone()) }
-                _ => {}
-            }
-            let _ = s.cancel_requested.remove(event_id)
-            if event_cancelled || !event_ok { return }
             match data {
                 .Some(decoded) => {
                     if has_current_icon_signature(s, path, signature) {
-                        s.pending_icons.insert(path, PendingIconUpload { signature, data: decoded })
+                        s.icon_loads.insert(path, IconLoadState.Decoded { signature, data: decoded })
+                    } else {
+                        let _ = s.icon_loads.remove(path)
                     }
                 }
-                .None => {}
+                .None => {
+                    let _ = s.icon_loads.remove(path)
+                }
             }
         }
         .Noop => {
             clear_tracked_job(mut s, event_id)
-            if !event_ok && !event_error.is_empty() {
+            if !event_ok && !event_cancelled && !event_error.is_empty() {
                 show_error(mut s, "Background task failed", event_error)
             }
         }
     }
 }
-
 
 pub fn positional_file_args(args: [str]) -> Vec<str> {
     let files: Vec<str> = []
@@ -1093,16 +1393,15 @@ pub fn positional_file_args(args: [str]) -> Vec<str> {
 priv fn apply_local_preview(mut s: State, move preview: gearpulse.core.LocalFilePreview, from_file: bool) {
     close_preview_mode(mut s)
     clear_multi_install(mut s)
-    clear_details_drafts(mut s)
-    s.preview = PreviewState {
-        active: true
+    s.details = .Preview { preview: PreviewState {
         entry: preview.entry
         duplicate_path: preview.duplicate_path
-        loading_hashes: true
+    } }
+    s.detail_mode = if from_file {
+        if s.settings.preview_minimal_ui { .Minimal } else { .File }
+    } else {
+        .Standard
     }
-    s.selected_app = .None
-    s.from_file = from_file
-    s.minimal_ui = from_file && s.settings.preview_minimal_ui
     s.screen = .Details
     s.history.clear()
 }
@@ -1127,13 +1426,13 @@ pub fn open_local_files(mut s: State, paths: Vec<str>, from_file: bool) -> bool 
     if paths.len() == 1u64 { return open_local_file(mut s, paths[0u64], from_file) }
     if paths.len() > 1u64 {
         close_preview_mode(mut s)
-        clear_details_drafts(mut s)
+        s.details = .None
         s.multi = MultiInstallState {
-            total: paths.len()
-            loading: true
+            stage: .Loading { load: MultiLoadState {
+                total: paths.len()
+                pending: paths.clone()
+            } }
         }
-        s.pending_local_files = paths.clone()
-        s.selected_app = .None
         s.screen = .MultiInstall
         s.history.clear()
         return true
@@ -1144,7 +1443,7 @@ pub fn open_local_files(mut s: State, paths: Vec<str>, from_file: bool) -> bool 
 pub fn multi_not_installed_count(s: State) -> u64 {
     let count = 0u64
     for item in s.multi.items {
-        if !item.installed { count += 1u64 }
+        if item.state is .Pending { count += 1u64 }
     }
     count
 }
@@ -1155,27 +1454,36 @@ pub fn multi_installed_count(s: State) -> u64 {
 
 pub fn multi_ready_to_confirm(s: State) -> bool {
     s.screen is .MultiInstall
-        && !s.multi.loading
-        && !s.multi.installing
+        && s.multi.stage is .Ready { .. }
         && multi_not_installed_count(s) > 0u64
 }
 
 pub fn multi_load_fraction(s: State) -> f32 {
-    if s.multi.total == 0u64 { return 1.0 }
-    let loaded = if s.multi.loaded > s.multi.total { s.multi.total } else { s.multi.loaded }
-    loaded.to_f32() / s.multi.total.to_f32()
+    match s.multi.stage {
+        .Loading { load } => {
+            if load.total == 0u64 { return 1.0 }
+            let loaded = if load.loaded > load.total { load.total } else { load.loaded }
+            loaded.to_f32() / load.total.to_f32()
+        }
+        _ => 1.0
+    }
 }
 
 pub fn multi_install_fraction(s: State) -> f32 {
-    if s.multi.install_total == 0u64 { return 0.0 }
-    let done = if s.multi.install_done > s.multi.install_total { s.multi.install_total } else { s.multi.install_done }
-    done.to_f32() / s.multi.install_total.to_f32()
+    match s.multi.stage {
+        .Installing { install } => {
+            if install.total == 0u64 { return 0.0 }
+            let done = if install.done > install.total { install.total } else { install.done }
+            done.to_f32() / install.total.to_f32()
+        }
+        _ => 0.0
+    }
 }
 
 pub fn filtered_count(s: State) -> u64 {
     let count = 0u64
     for entry in s.apps {
-        if matches_query(entry, s.search_query) { count += 1u64 }
+        if matches_search(s, entry) { count += 1u64 }
     }
     count
 }
@@ -1320,9 +1628,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if s.modal is .Some(.About) { draw_about(mut v, p) }
         match s.modal {
             .Some(.RemoveConfirm { index }) => draw_remove_confirm(mut v, s, index, p)
-            .Some(.Conflict) => draw_conflict_dialog(mut v, s, p)
-            .Some(.ConfirmMultiInstall) => draw_multi_confirm_dialog(mut v, s, p)
-            .Some(.Error) => draw_error_dialog(mut v, s, p)
+            .Some(.Conflict { .. }) => draw_conflict_dialog(mut v, s, p)
+            .Some(.ConfirmMultiInstall { .. }) => draw_multi_confirm_dialog(mut v, s, p)
+            .Some(.Error { .. }) => draw_error_dialog(mut v, s, p)
             _ => {}
         }
         if s.toasts.len() > 0u64 { draw_notice(mut v, s, p) }
@@ -1334,17 +1642,17 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
     if s.modal.is_some() {
         match move msg {
             .CloseModal => {
-                if s.modal is .Some(.Conflict) { s.conflict_target = .None }
-                if s.modal is .Some(.ConfirmMultiInstall) { s.multi.verified = false }
                 s.modal = .None
             }
             .ToggleMultiInstallVerified => {
-                if s.modal is .Some(.ConfirmMultiInstall) {
-                    s.multi.verified = !s.multi.verified
+                let toggled = match s.modal {
+                    .Some(.ConfirmMultiInstall { verified }) => !verified
+                    _ => return
                 }
+                s.modal = .Some(Modal.ConfirmMultiInstall { verified: toggled })
             }
             .ConfirmMoveAll => {
-                if s.modal is .Some(.ConfirmMultiInstall) && s.multi.verified {
+                if s.modal is .Some(.ConfirmMultiInstall { verified: true }) {
                     s.modal = .None
                     start_multi_install(mut s, mut cmds)
                 }
@@ -1356,16 +1664,22 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 }
             }
             .KeepBoth => {
-                if s.modal is .Some(.Conflict) {
+                if s.modal is .Some(.Conflict { .. }) {
                     s.modal = .None
-                    install_preview_with_choice(mut s, mut cmds, .Keep)
+                    install_preview(mut s, mut cmds, gearpulse.core.InstallOptions {
+                        source: .Fresh { update_logic: .Keep }
+                    })
                 }
             }
             .ReplaceExisting => {
-                if s.modal is .Some(.Conflict) {
-                    s.modal = .None
-                    install_preview_with_choice(mut s, mut cmds, .Replace)
+                let existing = match s.modal {
+                    .Some(.Conflict { existing }) => existing.clone()
+                    _ => return
                 }
+                s.modal = .None
+                install_preview(mut s, mut cmds, gearpulse.core.InstallOptions {
+                    source: .Update { previous: existing }
+                })
             }
             .ClearNotice { id } => clear_toast(mut s, mut cmds, id)
             .RefreshInstalled => { start_refresh_installed(mut s, mut cmds) }
@@ -1385,25 +1699,27 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
     }
     match move msg {
         .ToggleSearch => {
-            s.search_open = !s.search_open
-            if s.search_open {
-                cmds.focus(search_field_id())
-            } else {
-                s.search_query = ""
+            match s.search {
+                .Closed => {
+                    s.search = .Open { query: "" }
+                    cmds.focus(search_field_id())
+                }
+                .Open { .. } => { s.search = .Closed }
             }
         }
-        .SetSearch { query } => { s.search_query = query }
-        .CloseSearch => {
-            s.search_open = false
-            s.search_query = ""
+        .SetSearch { query } => {
+            if s.search is .Open { .. } {
+                s.search = .Open { query }
+            }
         }
+        .CloseSearch => { s.search = .Closed }
         .FocusSearch => {
             if s.screen is .Welcome { finish_first_run(mut s, mut cmds) }
             s.menu_open = false
             cancel_preview_jobs(mut s)
             cancel_multi_jobs(mut s)
             go_home(mut s)
-            s.search_open = true
+            if s.search is .Closed { s.search = .Open { query: "" } }
             cmds.focus(search_field_id())
         }
         .ToggleMenu => { s.menu_open = !s.menu_open }
@@ -1418,18 +1734,28 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             s.menu_open = false
             cancel_preview_jobs(mut s)
             cancel_multi_jobs(mut s)
-            s.welcome_page = 0u64
+            s.welcome_page = .Welcome
             navigate(mut s, .Welcome)
         }
         .OpenFiles => open_files_action(mut s, mut cmds)
         .WelcomeNext => {
-            if s.screen is .Welcome && welcome_page_index(s) + 1u64 < WELCOME_PAGE_COUNT {
-                s.welcome_page = welcome_page_index(s) + 1u64
+            if s.screen is .Welcome {
+                s.welcome_page = match s.welcome_page {
+                    .Welcome => .Location
+                    .Location => .Default
+                    .Default => .Finish
+                    .Finish => .Finish
+                }
             }
         }
         .WelcomePrev => {
-            if s.screen is .Welcome && welcome_page_index(s) > 0u64 {
-                s.welcome_page = welcome_page_index(s) - 1u64
+            if s.screen is .Welcome {
+                s.welcome_page = match s.welcome_page {
+                    .Welcome => .Welcome
+                    .Location => .Welcome
+                    .Default => .Location
+                    .Finish => .Default
+                }
             }
         }
         .CloseWelcome => back_action(mut s, mut cmds)
@@ -1442,7 +1768,6 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             cancel_preview_jobs(mut s)
             close_preview_mode(mut s)
             load_details_drafts(mut s, index)
-            s.selected_app = .Some(index)
             navigate(mut s, .Details)
             if index < s.apps.len() {
                 let entry = s.apps[index].clone()
@@ -1490,51 +1815,97 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .OpenMultiDetails { index } => {
             open_multi_details(mut s, index)
             start_preview_hashes_job(mut s, mut cmds)
-            if s.preview.active {
-                let entry = s.preview.entry.clone()
-                request_icon_load(mut s, mut cmds, entry)
+            match s.details {
+                .Preview { preview } => {
+                    let entry = preview.entry.clone()
+                    request_icon_load(mut s, mut cmds, entry)
+                }
+                _ => {}
             }
         }
         .RequestMoveAll => request_move_all(mut s)
         .InstallNextMultiInstall => install_next_multi(mut s, mut cmds)
         .CancelMultiInstall => {
-            if s.multi.install_job is .Some(id) {
-                Jobs.cancel(id)
-                let _ = s.cancel_requested.insert(id)
+            match s.multi.stage {
+                .Installing { install } => {
+                    match install.job {
+                        .Some(job) => {
+                            Jobs.cancel(job.id())
+                            s.multi.stage = .Installing { install: MultiInstallProgress {
+                                job: .Some(job.request_cancel())
+                                ..install
+                            } }
+                        }
+                        .None => {}
+                    }
+                }
+                _ => {}
             }
         }
         .CancelReload { index } => {
             if index < s.apps.len() {
                 let path = s.apps[index].file_path.clone()
-                if s.reload_jobs.lookup_str(path) is .Some(id) {
-                    Jobs.cancel(id)
-                    let _ = s.cancel_requested.insert(id)
+                match s.reload_jobs.lookup_str(path) {
+                    .Some(job) => {
+                        Jobs.cancel(job.id())
+                        s.reload_jobs.insert(path.clone(), job.request_cancel())
+                    }
+                    .None => {}
                 }
             }
         }
         .CancelRemove { index } => {
             if index < s.apps.len() {
                 let path = s.apps[index].file_path.clone()
-                if s.remove_jobs.lookup_str(path) is .Some(id) {
-                    Jobs.cancel(id)
-                    let _ = s.cancel_requested.insert(id)
+                match s.remove_jobs.lookup_str(path) {
+                    .Some(job) => {
+                        Jobs.cancel(job.id())
+                        s.remove_jobs.insert(path.clone(), job.request_cancel())
+                    }
+                    .None => {}
                 }
             }
         }
         .CancelPreviewInstall => {
-            if s.preview.install_job is .Some(id) {
-                Jobs.cancel(id)
-                let _ = s.cancel_requested.insert(id)
+            match s.details {
+                .Preview { preview } => {
+                    match preview.install {
+                        .Installing { job } => {
+                            Jobs.cancel(job.id())
+                            let updated = preview.clone()
+                            updated.install = .Installing { job: job.request_cancel() }
+                            s.details = .Preview { preview: updated }
+                        }
+                        .Idle => {}
+                    }
+                }
+                _ => {}
             }
         }
         .CancelPreviewLoad => {
-            if s.preview.hashes_job is .Some(id) {
-                Jobs.cancel(id)
-                let _ = s.cancel_requested.insert(id)
-            }
-            if s.preview.metadata_job is .Some(id) {
-                Jobs.cancel(id)
-                let _ = s.cancel_requested.insert(id)
+            match s.details {
+                .Preview { preview } => {
+                    let updated = preview.clone()
+                    let changed = false
+                    match preview.hashes {
+                        .Loading { job } => {
+                            Jobs.cancel(job.id())
+                            updated.hashes = .Loading { job: job.request_cancel() }
+                            changed = true
+                        }
+                        _ => {}
+                    }
+                    match preview.metadata {
+                        .Loading { job } => {
+                            Jobs.cancel(job.id())
+                            updated.metadata = .Loading { job: job.request_cancel() }
+                            changed = true
+                        }
+                        _ => {}
+                    }
+                    if changed { s.details = .Preview { preview: updated } }
+                }
+                _ => {}
             }
         }
         .PollJobs => poll_jobs(mut s, mut cmds)
@@ -1579,35 +1950,68 @@ priv fn poll_jobs(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.En
 }
 
 priv fn cancel_preview_jobs(mut s: State) needs { Jobs } {
-    if s.preview.hashes_job is .Some(id) {
-        Jobs.cancel(id)
-        let _ = s.cancel_requested.insert(id)
-    }
-    if s.preview.metadata_job is .Some(id) {
-        Jobs.cancel(id)
-        let _ = s.cancel_requested.insert(id)
-    }
-    if s.preview.install_job is .Some(id) {
-        Jobs.cancel(id)
-        let _ = s.cancel_requested.insert(id)
+    match s.details {
+        .Preview { preview } => {
+            let updated = preview.clone()
+            match preview.hashes {
+                .Loading { job } => {
+                    Jobs.cancel(job.id())
+                    updated.hashes = .Loading { job: job.request_cancel() }
+                }
+                _ => {}
+            }
+            match preview.metadata {
+                .Loading { job } => {
+                    Jobs.cancel(job.id())
+                    updated.metadata = .Loading { job: job.request_cancel() }
+                }
+                _ => {}
+            }
+            match preview.install {
+                .Installing { job } => {
+                    Jobs.cancel(job.id())
+                    updated.install = .Installing { job: job.request_cancel() }
+                }
+                .Idle => {}
+            }
+            s.details = .Preview { preview: updated }
+        }
+        _ => {}
     }
 }
 
 priv fn cancel_multi_jobs(mut s: State) needs { Jobs } {
-    if s.multi.load_job is .Some(id) {
-        Jobs.cancel(id)
-        let _ = s.cancel_requested.insert(id)
-    }
-    if s.multi.install_job is .Some(id) {
-        Jobs.cancel(id)
-        let _ = s.cancel_requested.insert(id)
+    match s.multi.stage {
+        .Loading { load } => {
+            match load.job {
+                .Some(job) => {
+                    Jobs.cancel(job.id())
+                    s.multi.stage = .Loading { load: MultiLoadState {
+                        job: .Some(job.request_cancel())
+                        ..load.clone()
+                    } }
+                }
+                .None => {}
+            }
+        }
+        .Installing { install } => {
+            match install.job {
+                .Some(job) => {
+                    Jobs.cancel(job.id())
+                    s.multi.stage = .Installing { install: MultiInstallProgress {
+                        job: .Some(job.request_cancel())
+                        ..install
+                    } }
+                }
+                .None => {}
+            }
+        }
+        _ => {}
     }
 }
 
 priv fn show_error(mut s: State, title: str, message: str) {
-    s.error_title = title.clone()
-    s.error_message = message.clone()
-    s.modal = .Some(.Error)
+    s.modal = .Some(Modal.Error { title: title.clone(), message: message.clone() })
 }
 
 @derive(Copy, Eq, Show)
@@ -1647,7 +2051,7 @@ priv fn open_files_action(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.
     s.menu_open = false
     match gearpulse.core.pick_files_with(s.file_picker) {
         .Cancelled => {}
-        .Failed { message } => show_error(mut s, "Cannot choose files", message),
+        .Failed { message } => show_error(mut s, "Cannot choose files", message)
         .Picked { paths } => {
             if paths.is_empty() { return }
             if paths.len() == 1u64 {
@@ -1655,8 +2059,7 @@ priv fn open_files_action(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.
                 let folder = gearpulse.core.expand_tilde(s.settings.appimages_default_folder)
                 let path = paths[0u64].clone()
                 let id = submit_job(mut s, mut cmds, .OpenLocalFile { path, folder, from_file: false })
-                s.open_file_job = .Some(id)
-                s.opening_file = true
+                s.open_file_job = .Some(PendingJob.Running { id })
             } else {
                 let _ = open_local_files(mut s, paths, false)
                 start_pending_preview_jobs(mut s, mut cmds)
@@ -1666,50 +2069,90 @@ priv fn open_files_action(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.
 }
 
 priv fn pick_app_images_folder(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
-    if s.folder_pick_job is .Some(_) { return }
-    s.folder_pick_previous = s.settings.clone()
+    if s.folder_pick is .Some(_) { return }
+    let previous = s.settings.clone()
     let tools = s.folder_picker.clone()
     let id = submit_job(mut s, mut cmds, .PickFolder { tools })
-    s.folder_pick_job = .Some(id)
+    s.folder_pick = .Some(FolderPick {
+        job: PendingJob.Running { id }
+        previous
+    })
 }
 
 priv fn preview_ready(s: State) -> bool {
-    s.preview.active
-        && s.preview.entry.trusted
-        && !s.preview.loading_hashes
-        && !s.preview.loading_metadata
-        && s.preview.entry.status == .NotInstalled
+    match s.details {
+        .Preview { preview } => {
+            let hashes_ready = match preview.hashes {
+                .Loaded { .. } => true
+                .Unavailable => true
+                _ => false
+            }
+            let metadata_ready = match preview.metadata {
+                .Loaded => true
+                .Failed => true
+                _ => false
+            }
+            preview.entry.trusted && hashes_ready && metadata_ready && preview.install is .Idle
+        }
+        _ => false
+    }
 }
 
 priv fn unlock_preview(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
-    if !s.preview.active { return }
-    if s.preview.entry.trusted { return }
-    s.preview.entry.trusted = true
-    if !s.preview.metadata_loaded && !s.preview.loading_metadata {
-        s.preview.loading_metadata = true
+    match s.details {
+        .Preview { preview } => {
+            if preview.entry.trusted { return }
+            let updated = preview.clone()
+            updated.entry.trusted = true
+            s.details = .Preview { preview: updated }
+            start_preview_metadata_job(mut s, mut cmds)
+        }
+        _ => {}
     }
-    start_preview_metadata_job(mut s, mut cmds)
 }
 
 priv fn start_preview_hashes_job(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
-    if !s.preview.active || !s.preview.loading_hashes || s.preview.hashes_job is .Some(_) { return }
-    let path = s.preview.entry.file_path.clone()
-    let id = submit_job(mut s, mut cmds, .PreviewHashes { path })
-    s.preview.hashes_job = .Some(id)
+    match s.details {
+        .Preview { preview } => {
+            match preview.hashes {
+                .Pending => {
+                    let updated = preview.clone()
+                    let path = preview.entry.file_path.clone()
+                    let id = submit_job(mut s, mut cmds, .PreviewHashes { path })
+                    updated.hashes = .Loading { job: PendingJob.Running { id } }
+                    s.details = .Preview { preview: updated }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
 }
 
 priv fn start_preview_metadata_job(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
-    if !s.preview.active || !s.preview.entry.trusted || !s.preview.loading_metadata || s.preview.metadata_job is .Some(_) { return }
-    let entry = s.preview.entry.clone()
-    let id = submit_job(mut s, mut cmds, .PreviewMetadata { entry, settings: s.settings.clone() })
-    s.preview.metadata_job = .Some(id)
+    match s.details {
+        .Preview { preview } => {
+            if !preview.entry.trusted || !(preview.metadata is .Pending) { return }
+            let updated = preview.clone()
+            let entry = preview.entry.clone()
+            let id = submit_job(mut s, mut cmds, .PreviewMetadata { entry, settings: s.settings.clone() })
+            updated.metadata = .Loading { job: PendingJob.Running { id } }
+            s.details = .Preview { preview: updated }
+        }
+        _ => {}
+    }
 }
 
 priv fn start_pending_preview_jobs(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
     start_preview_hashes_job(mut s, mut cmds)
     start_preview_metadata_job(mut s, mut cmds)
-    if s.multi.loading && s.multi.load_job is .None {
-        load_next_multi_install(mut s, mut cmds)
+    match s.multi.stage {
+        .Loading { load } => {
+            if load.job is .None {
+                load_next_multi_install(mut s, mut cmds)
+            }
+        }
+        _ => {}
     }
     request_missing_icons(mut s, mut cmds)
 }
@@ -1730,75 +2173,81 @@ priv fn app_path_installed(s: State, path: str) -> bool {
 }
 
 priv fn finish_multi_loading(mut s: State) {
-    s.multi.loading = false
-    if s.multi.items.is_empty() {
-        show_error(mut s, "Cannot open files", "No supported AppImages were selected.")
+    match s.multi.stage {
+        .Loading { load } => {
+            let done = load.clone()
+            done.pending.clear()
+            done.job = .None
+            s.multi.stage = .Ready { load: done }
+            if s.multi.items.is_empty() {
+                show_error(mut s, "Cannot open files", "No supported AppImages were selected.")
+            }
+        }
+        _ => {}
     }
 }
 
 priv fn load_next_multi_install(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
-    if !s.multi.loading { return }
-    if s.multi.load_job is .Some(_) { return }
-    if s.pending_local_files.is_empty() {
+    let load = match s.multi.stage {
+        .Loading { load } => load.clone()
+        _ => return
+    }
+    if load.job is .Some(_) { return }
+    if load.pending.is_empty() {
         finish_multi_loading(mut s)
         return
     }
-    let path = s.pending_local_files.remove(0u64) catch { NotFound { .. } => return }
+    let path = load.pending.remove(0u64) catch { NotFound { .. } => return }
     let folder = gearpulse.core.expand_tilde(s.settings.appimages_default_folder)
     let id = submit_job(mut s, mut cmds, .PreviewFile { path, folder })
-    s.multi.load_job = .Some(id)
+    load.job = .Some(PendingJob.Running { id })
+    s.multi.stage = .Loading { load }
 }
 
 priv fn open_multi_details(mut s: State, index: u64) {
     if index >= s.multi.items.len() { return }
-    if s.multi.installing { return }
-    let entry = s.multi.items[index].entry.clone()
-    let duplicate_path: Option<str> = match s.multi.items[index].duplicate_path {
-        .Some(path) => .Some(path.clone())
-        .None => .None
+    match s.multi.stage {
+        .Installing { .. } => { return }
+        _ => {}
     }
-    let metadata_loaded = s.multi.items[index].metadata_loaded
-    s.preview = PreviewState {
-        active: true
-        entry
+    let item = s.multi.items[index].clone()
+    let duplicate_path: Option<str> = match item.state {
+        .Installed { copy_path } => .Some(copy_path)
+        .Pending => .None
+    }
+    let metadata = if item.metadata_loaded { PreviewMetadata.Loaded } else { PreviewMetadata.Pending }
+    s.details = .Preview { preview: PreviewState {
+        entry: item.entry
         duplicate_path
-        loading_hashes: true
-        metadata_loaded
-    }
-    s.selected_app = .None
-    s.from_file = false
-    s.minimal_ui = false
-    clear_details_drafts(mut s)
+        metadata
+    } }
+    s.detail_mode = .Standard
     navigate(mut s, .Details)
 }
 
 priv fn request_move_all(mut s: State) {
     if !multi_ready_to_confirm(s) { return }
-    s.multi.verified = false
-    s.modal = .Some(.ConfirmMultiInstall)
+    s.modal = .Some(Modal.ConfirmMultiInstall { verified: false })
 }
 
 priv fn start_multi_install(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
-    if s.multi.installing { return }
+    match s.multi.stage {
+        .Ready { .. } => {}
+        _ => return
+    }
     let outstanding = multi_not_installed_count(s)
     if outstanding == 0u64 { return }
-    s.multi.installing = true
-    s.multi.verified = false
-    s.multi.install_index = 0u64
-    s.multi.install_total = outstanding
-    s.multi.install_done = 0u64
+    s.multi.stage = .Installing { install: MultiInstallProgress {
+        total: outstanding
+    } }
     install_next_multi(mut s, mut cmds)
 }
 
-priv fn finish_multi_install_success(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    let moved = s.multi.install_done
-    s.multi.installing = false
-    s.multi.verified = false
-    clear_multi_install(mut s)
-    s.selected_app = .None
-    s.update_percent = 0u8
-    s.from_file = false
-    s.minimal_ui = false
+priv fn finish_multi_install_success(mut s: State, mut cmds: ui.Cmds<Msg>, moved: u64) {
+    s.multi = MultiInstallState {}
+    s.details = .None
+    s.update = .None
+    s.detail_mode = .Standard
     s.history.clear()
     s.screen = .Installed
     let message = if moved == 1u64 {
@@ -1810,12 +2259,15 @@ priv fn finish_multi_install_success(mut s: State, mut cmds: ui.Cmds<Msg>) {
 }
 
 priv fn install_next_multi(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
-    if !s.multi.installing { return }
-    if s.multi.install_job is .Some(_) { return }
+    let install = match s.multi.stage {
+        .Installing { install } => install
+        _ => return
+    }
+    if install.job is .Some(_) { return }
     let found: Option<u64> = .None
-    let i = s.multi.install_index
+    let i = install.index
     while i < s.multi.items.len() {
-        if !s.multi.items[i].installed {
+        if s.multi.items[i].state is .Pending {
             found = .Some(i)
             break
         }
@@ -1824,37 +2276,42 @@ priv fn install_next_multi(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, s
     let next_index = match found {
         .Some(index) => index
         .None => {
-            finish_multi_install_success(mut s, mut cmds)
+            finish_multi_install_success(mut s, mut cmds, install.done)
             return
         }
     }
     let entry = s.multi.items[next_index].entry.clone()
     entry.trusted = true
-    s.multi.install_index = next_index
     let options = gearpulse.core.InstallOptions {
-        update_logic: .Keep
-        updating_from: .None
+        source: .Fresh { update_logic: .Keep }
     }
     let id = submit_job(mut s, mut cmds, .Install { entry, settings: s.settings.clone(), options })
-    s.multi.install_job = .Some(id)
+    s.multi.stage = .Installing { install: MultiInstallProgress {
+        index: next_index
+        job: .Some(PendingJob.Running { id })
+        ..install
+    } }
 }
 
 priv fn find_preview_conflict(s: State) -> Option<gearpulse.core.AppEntry> {
-    let entry = s.preview.entry
-    for app in s.apps {
-        if app.name == entry.name { return .Some(app.clone()) }
+    let preview = match s.details {
+        .Preview { preview } => preview.clone()
+        _ => return .None
     }
-    match s.preview.duplicate_path {
-        .Some(duplicate) if duplicate != entry.file_path => {
+    for app in s.apps {
+        if app.name == preview.entry.name { return .Some(app.clone()) }
+    }
+    match preview.duplicate_path {
+        .Some(duplicate) if duplicate != preview.entry.file_path => {
             for app in s.apps {
                 if app.file_path == duplicate { return .Some(app.clone()) }
             }
             .Some(gearpulse.core.AppEntry {
-                name: entry.name.clone()
+                name: preview.entry.name.clone()
                 file_path: duplicate.clone()
                 status: .Installed
                 trusted: true
-                appimage_type: entry.appimage_type
+                appimage_type: preview.entry.appimage_type
             })
         }
         _ => .None
@@ -1863,39 +2320,36 @@ priv fn find_preview_conflict(s: State) -> Option<gearpulse.core.AppEntry> {
 
 priv fn move_to_app_menu(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
     if !preview_ready(s) { return }
-    if s.preview.install_job is .Some(_) { return }
     match find_preview_conflict(s) {
         .Some(existing) => {
-            s.conflict_target = .Some(existing)
-            s.modal = .Some(.Conflict)
+            s.modal = .Some(Modal.Conflict { existing })
         }
-        .None => install_preview_with_choice(mut s, mut cmds, .Keep)
+        .None => install_preview(mut s, mut cmds, gearpulse.core.InstallOptions {
+            source: .Fresh { update_logic: .Keep }
+        })
     }
 }
 
-priv fn install_preview_with_choice(mut s: State, mut cmds: ui.Cmds<Msg>, logic: gearpulse.core.UpdateLogic) needs { Jobs, std.sys.Env } {
-    if !s.preview.active || s.preview.entry.status == .Installing || s.preview.install_job is .Some(_) { return }
-    let entry = s.preview.entry.clone()
-    s.preview.entry.status = .Installing
-    let updating_from: Option<gearpulse.core.AppEntry> = if logic == .Replace {
-        match s.conflict_target {
-            .Some(old) => .Some(old.clone())
-            .None => .None
+priv fn install_preview(mut s: State, mut cmds: ui.Cmds<Msg>, move options: gearpulse.core.InstallOptions) needs { Jobs, std.sys.Env } {
+    match s.details {
+        .Preview { preview } => {
+            if preview.install is .Installing { return }
+            let updated = preview.clone()
+            let entry = preview.entry.clone()
+            let id = submit_job(mut s, mut cmds, .Install { entry, settings: s.settings.clone(), options })
+            updated.install = .Installing { job: PendingJob.Running { id } }
+            s.details = .Preview { preview: updated }
         }
-    } else {
-        .None
+        _ => {}
     }
-    let options = gearpulse.core.InstallOptions {
-        update_logic: logic
-        updating_from
-    }
-    let id = submit_job(mut s, mut cmds, .Install { entry, settings: s.settings.clone(), options })
-    s.preview.install_job = .Some(id)
 }
 
 priv fn launch_preview(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
-    if !s.preview.active { return }
-    let entry = s.preview.entry.clone()
+    let preview = match s.details {
+        .Preview { preview } => preview.clone()
+        _ => return
+    }
+    let entry = preview.entry.clone()
     if !entry.trusted {
         show_error(mut s, "Cannot launch app", "This app is not trusted.")
         return
@@ -1904,16 +2358,19 @@ priv fn launch_preview(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.s
         show_error(mut s, "Cannot launch app", gearpulse.core.TERMINAL_APP_MESSAGE)
         return
     }
-    if s.preview.loading_hashes || s.preview.loading_metadata { return }
-    if entry.status == .Installing { return }
+    if preview.hashes is .Pending || preview.hashes is .Loading { .. } { return }
+    if preview.metadata is .Pending || preview.metadata is .Loading { .. } { return }
+    if preview.install is .Installing { return }
     if s.launch_jobs.lookup_str(entry.file_path) is .Some(_) { return }
     let id = submit_job(mut s, mut cmds, .Launch { entry: entry.clone() })
-    s.launch_jobs.insert(entry.file_path, id)
+    s.launch_jobs.insert(entry.file_path, PendingJob.Running { id })
 }
 
 priv fn open_preview_folder(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
-    if !s.preview.active { return }
-    let app_path = s.preview.entry.file_path.clone()
+    let app_path = match s.details {
+        .Preview { preview } => preview.entry.file_path.clone()
+        _ => return
+    }
     if s.open_jobs.lookup_str(app_path) is .Some(_) { return }
     let folder = std.path.parent(app_path) catch {
         std.NotFound { .. } => {
@@ -1922,7 +2379,7 @@ priv fn open_preview_folder(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, 
         }
     }
     let id = submit_job(mut s, mut cmds, .OpenPath { path: folder, opener: s.folder_opener.clone(), title: "Cannot open folder" })
-    s.open_jobs.insert(app_path, id)
+    s.open_jobs.insert(app_path, PendingJob.Running { id })
 }
 
 priv fn launch_app(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { Jobs, std.sys.Env } {
@@ -1939,7 +2396,7 @@ priv fn launch_app(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { Job
     if entry.status != .Installed { return }
     if s.launch_jobs.lookup_str(entry.file_path) is .Some(_) { return }
     let id = submit_job(mut s, mut cmds, .Launch { entry: entry.clone() })
-    s.launch_jobs.insert(entry.file_path, id)
+    s.launch_jobs.insert(entry.file_path, PendingJob.Running { id })
 }
 
 priv fn confirm_remove(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { Jobs, std.sys.Env } {
@@ -1947,136 +2404,225 @@ priv fn confirm_remove(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs {
     let entry = s.apps[index].clone()
     if s.remove_jobs.lookup_str(entry.file_path) is .Some(_) { return }
     s.apps[index].status = .Uninstalling
+    let path = s.apps[index].file_path.clone()
     let id = submit_job(mut s, mut cmds, .Uninstall { entry, options: gearpulse.core.UninstallOptions {} })
-    s.remove_jobs.insert(s.apps[index].file_path.clone(), id)
+    s.remove_jobs.insert(path, PendingJob.Running { id })
+}
+
+priv fn details_drafts_for(s: State, index: u64) -> DetailsDrafts {
+    match s.details {
+        .Installed { index: current, drafts } if current == index => drafts.clone()
+        _ => DetailsDrafts {}
+    }
+}
+
+priv fn set_details_args(mut s: State, index: u64, field: FieldDraft) {
+    match s.details {
+        .Installed { index: current, drafts } => {
+            if current == index {
+                let updated = drafts.clone()
+                updated.args = field.clone()
+                s.details = .Installed { index: current, drafts: updated }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn set_details_website(mut s: State, index: u64, field: FieldDraft) {
+    match s.details {
+        .Installed { index: current, drafts } => {
+            if current == index {
+                let updated = drafts.clone()
+                updated.website = field.clone()
+                s.details = .Installed { index: current, drafts: updated }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn set_details_env(mut s: State, index: u64, env: EnvDraft) {
+    match s.details {
+        .Installed { index: current, drafts } => {
+            if current == index {
+                let updated = drafts.clone()
+                updated.env = env.clone()
+                s.details = .Installed { index: current, drafts: updated }
+            }
+        }
+        _ => {}
+    }
 }
 
 priv fn clear_details_drafts(mut s: State) {
-    s.args_draft = ""
-    s.args_error = ""
-    s.website_draft = ""
-    s.website_error = ""
-    s.env_rows.clear()
-    s.env_error = ""
+    match s.details {
+        .Installed { index, .. } => {
+            s.details = .Installed { index, drafts: DetailsDrafts {} }
+        }
+        _ => {}
+    }
 }
 
 priv fn load_details_drafts(mut s: State, index: u64) needs { std.sys.Fs, std.sys.Env } {
-    clear_details_drafts(mut s)
-    if index >= s.apps.len() { return }
-    let entry = s.apps[index]
-    s.args_draft = entry.exec_arguments.clone()
-    s.env_rows = env_rows_from_variables(entry.env_variables)
-    s.env_error = env_validation_error(s.env_rows)
+    if index >= s.apps.len() {
+        s.details = .Installed { index, drafts: DetailsDrafts {} }
+        return
+    }
+    let entry = s.apps[index].clone()
+    let rows = env_rows_from_variables(entry.env_variables)
+    let env_error = env_validation_error(rows)
     let config = gearpulse.core.get_app_config(gearpulse.core.apps_config_path(), entry.file_path)
-    s.website_draft = config.website.clone()
+    s.details = .Installed { index, drafts: DetailsDrafts {
+        args: FieldDraft { text: entry.exec_arguments.clone() }
+        website: FieldDraft { text: config.website.clone() }
+        env: EnvDraft { rows, error: env_error }
+    } }
 }
 
 priv fn reload_metadata_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { Jobs, std.sys.Env } {
     if index >= s.apps.len() { return }
     let entry = s.apps[index].clone()
-    if s.reload_jobs.lookup_str(entry.file_path) is .Some(_) { return }
+    let path = entry.file_path.clone()
+    if s.reload_jobs.lookup_str(path) is .Some(_) { return }
     let id = submit_job(mut s, mut cmds, .ReloadMetadata { entry: entry.clone(), settings: s.settings.clone() })
-    s.reload_jobs.insert(entry.file_path, id)
+    s.reload_jobs.insert(path, PendingJob.Running { id })
 }
 
 priv fn set_args_draft(mut s: State, index: u64, text: str) {
     if index >= s.apps.len() { return }
-    s.args_draft = text.clone()
-    s.args_error = arguments_validation_error(text)
+    set_details_args(mut s, index, FieldDraft {
+        text: text.clone()
+        error: arguments_validation_error(text)
+    })
 }
 
 priv fn save_args_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { Jobs, std.sys.Env } {
     if index >= s.apps.len() { return }
-    let error = arguments_validation_error(s.args_draft)
+    let drafts = details_drafts_for(s, index)
+    let error = arguments_validation_error(drafts.args.text)
     if !error.is_empty() {
-        s.args_error = error
+        set_details_args(mut s, index, FieldDraft { text: drafts.args.text.clone(), error })
         return
     }
     let entry = s.apps[index].clone()
-    if s.args_jobs.lookup_str(entry.file_path) is .Some(_) { return }
-    let id = submit_job(mut s, mut cmds, .SaveArgs { entry: entry.clone(), raw: s.args_draft.clone() })
-    s.args_jobs.insert(entry.file_path, id)
+    let path = entry.file_path.clone()
+    if s.args_jobs.lookup_str(path) is .Some(_) { return }
+    let id = submit_job(mut s, mut cmds, .SaveArgs { entry: entry.clone(), raw: drafts.args.text.clone() })
+    s.args_jobs.insert(path, PendingJob.Running { id })
 }
 
 priv fn set_website_draft(mut s: State, index: u64, text: str) {
     if index >= s.apps.len() { return }
-    s.website_draft = text.clone()
-    s.website_error = website_validation_error(text)
+    set_details_website(mut s, index, FieldDraft {
+        text: text.clone()
+        error: website_validation_error(text)
+    })
 }
 
 priv fn save_website_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { Jobs, std.sys.Env } {
     if index >= s.apps.len() { return }
+    let drafts = details_drafts_for(s, index)
     let normalized = try {
-        gearpulse.core.normalize_website(s.website_draft)?
+        gearpulse.core.normalize_website(drafts.website.text)?
     } catch {
         gearpulse.core.EditError { message, .. } => {
-            s.website_error = message.clone()
+            set_details_website(mut s, index, FieldDraft {
+                text: drafts.website.text.clone()
+                error: message.clone()
+            })
             return
         }
     }
     let entry = s.apps[index].clone()
-    if s.website_jobs.lookup_str(entry.file_path) is .Some(_) { return }
+    let path = entry.file_path.clone()
+    if s.website_jobs.lookup_str(path) is .Some(_) { return }
     let id = submit_job(mut s, mut cmds, .SaveWebsite { entry: entry.clone(), raw: normalized })
-    s.website_jobs.insert(entry.file_path, id)
+    s.website_jobs.insert(path, PendingJob.Running { id })
 }
 
 priv fn open_website_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { Jobs, std.sys.Env } {
     if index >= s.apps.len() { return }
+    let drafts = details_drafts_for(s, index)
     let normalized = try {
-        gearpulse.core.normalize_website(s.website_draft)?
+        gearpulse.core.normalize_website(drafts.website.text)?
     } catch {
         gearpulse.core.EditError { message, .. } => {
-            s.website_error = message.clone()
+            set_details_website(mut s, index, FieldDraft {
+                text: drafts.website.text.clone()
+                error: message.clone()
+            })
             return
         }
     }
     if normalized.is_empty() { return }
     let entry = s.apps[index].clone()
-    if s.open_jobs.lookup_str(entry.file_path) is .Some(_) { return }
+    let path = entry.file_path.clone()
+    if s.open_jobs.lookup_str(path) is .Some(_) { return }
     let id = submit_job(mut s, mut cmds, .OpenUrl { url: normalized, opener: s.url_opener.clone(), title: "Cannot open website" })
-    s.open_jobs.insert(entry.file_path, id)
+    s.open_jobs.insert(path, PendingJob.Running { id })
 }
 
-priv fn refresh_env_error(mut s: State) {
-    s.env_error = env_validation_error(s.env_rows)
+priv fn refresh_env_error(mut s: State, index: u64) {
+    let drafts = details_drafts_for(s, index)
+    let env = drafts.env.clone()
+    env.error = env_validation_error(env.rows)
+    set_details_env(mut s, index, env)
 }
 
 priv fn add_env_row(mut s: State, index: u64) {
     if index >= s.apps.len() { return }
-    s.env_rows.push(EnvDraftRow {})
-    refresh_env_error(mut s)
+    let drafts = details_drafts_for(s, index)
+    let env = drafts.env.clone()
+    env.rows.push(EnvDraftRow {})
+    env.error = env_validation_error(env.rows)
+    set_details_env(mut s, index, env)
 }
 
 priv fn set_env_key(mut s: State, index: u64, row: u64, text: str) {
-    if index >= s.apps.len() || row >= s.env_rows.len() { return }
-    s.env_rows[row].key = text.clone()
-    refresh_env_error(mut s)
+    if index >= s.apps.len() { return }
+    let drafts = details_drafts_for(s, index)
+    if row >= drafts.env.rows.len() { return }
+    let env = drafts.env.clone()
+    env.rows[row].key = text.clone()
+    env.error = env_validation_error(env.rows)
+    set_details_env(mut s, index, env)
 }
 
 priv fn set_env_value(mut s: State, index: u64, row: u64, text: str) {
-    if index >= s.apps.len() || row >= s.env_rows.len() { return }
-    s.env_rows[row].value = text.clone()
-    refresh_env_error(mut s)
+    if index >= s.apps.len() { return }
+    let drafts = details_drafts_for(s, index)
+    if row >= drafts.env.rows.len() { return }
+    let env = drafts.env.clone()
+    env.rows[row].value = text.clone()
+    env.error = env_validation_error(env.rows)
+    set_details_env(mut s, index, env)
 }
 
 priv fn remove_env_row(mut s: State, index: u64, row: u64) {
-    if index >= s.apps.len() || row >= s.env_rows.len() { return }
-    let _ = s.env_rows.remove(row) catch { NotFound { .. } => EnvDraftRow {} }
-    refresh_env_error(mut s)
+    if index >= s.apps.len() { return }
+    let drafts = details_drafts_for(s, index)
+    if row >= drafts.env.rows.len() { return }
+    let env = drafts.env.clone()
+    let _ = env.rows.remove(row) catch { NotFound { .. } => EnvDraftRow {} }
+    env.error = env_validation_error(env.rows)
+    set_details_env(mut s, index, env)
 }
 
 priv fn save_env_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { Jobs, std.sys.Env } {
     if index >= s.apps.len() { return }
-    let error = env_validation_error(s.env_rows)
+    let drafts = details_drafts_for(s, index)
+    let error = env_validation_error(drafts.env.rows)
     if !error.is_empty() {
-        s.env_error = error
+        set_details_env(mut s, index, EnvDraft { rows: drafts.env.rows.clone(), error })
         return
     }
     let entry = s.apps[index].clone()
-    if s.env_jobs.lookup_str(entry.file_path) is .Some(_) { return }
-    let variables = env_variables_from_rows(s.env_rows)
+    let path = entry.file_path.clone()
+    if s.env_jobs.lookup_str(path) is .Some(_) { return }
+    let variables = env_variables_from_rows(drafts.env.rows)
     let id = submit_job(mut s, mut cmds, .SaveEnv { entry: entry.clone(), variables })
-    s.env_jobs.insert(entry.file_path, id)
+    s.env_jobs.insert(path, PendingJob.Running { id })
 }
 
 priv fn open_folder_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { Jobs, std.sys.Env } {
@@ -2090,7 +2636,7 @@ priv fn open_folder_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) nee
         }
     }
     let id = submit_job(mut s, mut cmds, .OpenPath { path: folder, opener: s.folder_opener.clone(), title: "Cannot open folder" })
-    s.open_jobs.insert(app_path, id)
+    s.open_jobs.insert(app_path, PendingJob.Running { id })
 }
 
 priv fn start_update(mut s: State, index: u64) {
@@ -2098,21 +2644,26 @@ priv fn start_update(mut s: State, index: u64) {
     if s.apps[index].status != .Installed { return }
     if !has_update(s, s.apps[index]) { return }
     s.apps[index].status = .Updating
-    s.update_percent = 0u8
+    s.update = .Some(UpdateProgress { index })
 }
 
 priv fn update_progress(mut s: State, index: u64, percent: u8) {
     if index >= s.apps.len() { return }
     if s.apps[index].status != .Updating { return }
-    let clamped = if percent > 100u8 { 100u8 } else { percent }
-    s.update_percent = clamped
+    match s.update {
+        .Some(progress) if progress.index == index => {
+            let clamped = if percent > 100u8 { 100u8 } else { percent }
+            s.update = .Some(UpdateProgress { index, percent: clamped })
+        }
+        _ => {}
+    }
 }
 
 priv fn cancel_update(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) {
     if index >= s.apps.len() { return }
     if s.apps[index].status != .Updating { return }
     s.apps[index].status = .Installed
-    s.update_percent = 0u8
+    s.update = .None
     notify(mut s, mut cmds, "Update cancelled")
 }
 
@@ -2120,17 +2671,20 @@ priv fn finish_update(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) {
     if index >= s.apps.len() { return }
     if s.apps[index].status != .Updating { return }
     s.apps[index].status = .Installed
-    s.update_percent = 0u8
+    s.update = .None
     let app_path = s.apps[index].file_path.clone()
     let name = s.apps[index].name.clone()
-    let _ = s.updates.remove(app_path)
+    let _ = s.updates.remove(app_path);
     notify(mut s, mut cmds, "Updated ${name}")
 }
 
 priv fn update_failed(mut s: State, index: u64, message: str) {
     if index < s.apps.len() && s.apps[index].status == .Updating {
         s.apps[index].status = .Installed
-        s.update_percent = 0u8
+    }
+    match s.update {
+        .Some(progress) if progress.index == index => { s.update = .None }
+        _ => {}
     }
     show_error(mut s, "Update error", message)
 }
@@ -2145,7 +2699,7 @@ priv fn draw_shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(ui.KeyIn.Char { ch: 'q' }, primary, .Quit)
     if s.menu_open {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseMenu)
-    } else if s.search_open && s.screen is .Installed {
+    } else if s.search is .Open { .. } && s.screen is .Installed {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseSearch)
     } else if s.screen != .Installed {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
@@ -2183,7 +2737,7 @@ priv fn draw_header(mut v: ui.View<Msg>, s: State, p: Palette) {
         v.row("title_row", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.text("title", title, title_st)
         }
-        if !(s.from_file || s.minimal_ui) {
+        if s.detail_mode is .Standard {
             let bar_st = v.style(ui.Style {
                 pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
             })
@@ -2282,14 +2836,14 @@ priv fn draw_installed(mut v: ui.View<Msg>, s: State, p: Palette) {
         pad: ui.Insets { left: side, top: 18.0, right: side, bottom: 18.0 }
     })
     v.col("installed", ui.Box { h: .Fill, style: content_st, gap: 12.0 }) { mut v =>
-        if s.search_open { draw_search_bar(mut v, s, p) }
+        if s.search is .Open { .. } { draw_search_bar(mut v, s, p) }
         draw_installed_toolbar(mut v, p, content_w)
-        if s.refresh_job is .Some(_) || s.opening_file {
+        if s.refresh_job is .Some(_) || s.open_file_job is .Some(_) {
             let busy_st = v.style(ui.Style {
                 color: .Some(p.muted)
                 font: ui.Font.sized(12.5, ui.FACE_REGULAR)
             })
-            if s.opening_file {
+            if s.open_file_job is .Some(_) {
                 v.text("opening_status", "Opening file...", busy_st)
             } else {
                 v.text("refresh_status", "Refreshing installed apps...", busy_st)
@@ -2436,7 +2990,7 @@ priv fn draw_pref_folder_row(mut v: ui.View<Msg>, s: State, content_w: f32, p: P
         color: .Some(p.muted)
         font: subtitle_font
     })
-    let picking = s.folder_pick_job is .Some(_)
+    let picking = s.folder_pick is .Some(_)
     let button_id = v.scope_id().child("default_location").child("pick_folder_button")
     let button_st = v.style(ui.Style {
         bg: .Some(p.button_bg)
@@ -2512,10 +3066,11 @@ priv fn draw_welcome_dot<Msg>(mut v: ui.View<Msg>, key: str, active: bool, p: Pa
     })
 }
 
-priv fn draw_welcome_dots(mut v: ui.View<Msg>, page: u64, p: Palette) {
+priv fn draw_welcome_dots(mut v: ui.View<Msg>, page: WelcomePage, p: Palette) {
+    let active_index = welcome_page_index(page)
     v.row("welcome_dots", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
         for i in 0..WELCOME_PAGE_COUNT {
-            draw_welcome_dot(mut v, "dot_${i}", i == page, p)
+            draw_welcome_dot(mut v, "dot_${i}", i == active_index, p)
         }
     }
 }
@@ -2683,7 +3238,7 @@ priv fn draw_welcome(mut v: ui.View<Msg>, s: State, p: Palette) {
     let vw = v.width()
     let content_w = std.num.min<f32>(CONTENT_MAX_WIDTH, std.f32.max(vw - 40.0, 0.0))
     let side = std.f32.max((vw - content_w) * 0.5, 20.0)
-    let page = welcome_page_index(s)
+    let page = s.welcome_page
     let content_st = v.style(ui.Style {
         pad: ui.Insets { left: side, top: 16.0, right: side, bottom: 16.0 }
     })
@@ -2691,23 +3246,23 @@ priv fn draw_welcome(mut v: ui.View<Msg>, s: State, p: Palette) {
         draw_welcome_dots(mut v, page, p)
         v.col("welcome_page", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             match page {
-                0u64 => draw_welcome_page_welcome(mut v, p)
-                1u64 => draw_welcome_page_location(mut v, s, p)
-                2u64 => draw_welcome_page_default(mut v, p)
-                _ => draw_welcome_page_finish(mut v, p)
+                .Welcome => draw_welcome_page_welcome(mut v, p)
+                .Location => draw_welcome_page_location(mut v, s, p)
+                .Default => draw_welcome_page_default(mut v, p)
+                .Finish => draw_welcome_page_finish(mut v, p)
             }
         }
         v.row("welcome_nav", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-            if page > 0u64 {
-                draw_welcome_nav_button(mut v, "welcome_prev", "Previous", .WelcomePrev, p)
-            } else {
+            if page is .Welcome {
                 draw_welcome_nav_disabled(mut v, "welcome_prev", "Previous", p)
+            } else {
+                draw_welcome_nav_button(mut v, "welcome_prev", "Previous", .WelcomePrev, p)
             }
             v.spacer("welcome_nav_spacer", .Fill, .Fixed { pt: 0.0 })
-            if page + 1u64 < WELCOME_PAGE_COUNT {
-                draw_welcome_nav_button(mut v, "welcome_next", "Next", .WelcomeNext, p)
-            } else {
+            if page is .Finish {
                 draw_welcome_nav_disabled(mut v, "welcome_next", "Next", p)
+            } else {
+                draw_welcome_nav_button(mut v, "welcome_next", "Next", .WelcomeNext, p)
             }
         }
     }
@@ -2865,7 +3420,11 @@ priv fn draw_search_bar(mut v: ui.View<Msg>, s: State, p: Palette) {
             pressed_border: .Some(p.accent)
             color: .Some(p.text)
         })
-        v.field("search_field", "Filter installed applications", s.search_query.clone(), ui.FieldSpec {
+        let query = match s.search {
+            .Open { query } => query.clone()
+            _ => ""
+        }
+        v.field("search_field", "Filter installed applications", query, ui.FieldSpec {
             h: .Fixed(34.0)
             font: .Some(ui.Font.sized(13.5, ui.FACE_REGULAR))
             style: field_st
@@ -2980,7 +3539,7 @@ priv fn draw_apps_card(mut v: ui.View<Msg>, s: State, p: Palette, content_w: f32
         let seen = 0u64
         for i in 0..s.apps.len() {
             let entry = s.apps[i]
-            if matches_query(entry, s.search_query) {
+            if matches_search(s, entry) {
                 draw_app_row(mut v, i, entry, s, p, content_w)
                 seen += 1u64
                 if seen < total {
@@ -3073,7 +3632,7 @@ priv fn multi_row_text_width(content_w: f32) -> f32 {
 }
 
 priv fn multi_has_installed_warning(s: State) -> bool {
-    !s.multi.loading && s.multi.items.len() > 0u64 && multi_installed_count(s) > 0u64
+    !(s.multi.stage is .Loading { .. }) && s.multi.items.len() > 0u64 && multi_installed_count(s) > 0u64
 }
 
 priv fn draw_multi_install(mut v: ui.View<Msg>, s: State, p: Palette) {
@@ -3084,12 +3643,14 @@ priv fn draw_multi_install(mut v: ui.View<Msg>, s: State, p: Palette) {
         pad: ui.Insets { left: side, top: 18.0, right: side, bottom: 18.0 }
     })
     let action_w = std.num.min<f32>(260.0, std.f32.max(content_w, 1.0))
+    let loading = s.multi.stage is .Loading { .. }
+    let installing = s.multi.stage is .Installing { .. }
     v.col("multi_install", ui.Box { h: .Fill, style: content_st, gap: 12.0 }) { mut v =>
-        if s.multi.loading || s.multi.installing {
+        if loading || installing {
             draw_multi_progress(mut v, s, content_w, p)
         }
         v.row("multi_action_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center }) { mut v =>
-            if s.multi.installing {
+            if installing {
                 draw_disabled_action_button(mut v, "move_all_button", "Installing...", action_w, false, p)
             } else if multi_ready_to_confirm(s) {
                 draw_primary_action_button(mut v, "move_all_button", "Move all to the app menu", action_w, .RequestMoveAll, p)
@@ -3098,7 +3659,7 @@ priv fn draw_multi_install(mut v: ui.View<Msg>, s: State, p: Palette) {
             }
         }
         if s.multi.items.is_empty() {
-            if !s.multi.loading {
+            if !loading {
                 draw_multi_empty(mut v, p)
             }
         } else {
@@ -3113,23 +3674,27 @@ priv fn draw_multi_install(mut v: ui.View<Msg>, s: State, p: Palette) {
 }
 
 priv fn draw_multi_progress(mut v: ui.View<Msg>, s: State, content_w: f32, p: Palette) {
-    let ratio = if s.multi.installing { multi_install_fraction(s) } else { multi_load_fraction(s) }
+    let installing = s.multi.stage is .Installing { .. }
+    let ratio = if installing { multi_install_fraction(s) } else { multi_load_fraction(s) }
     let bar_w = std.f32.max(content_w, 1.0)
     ui.kit.progress_bar(mut v, "multi_progress_bar", ratio, bar_w, s.theme)
     let label_st = v.style(ui.Style {
         color: .Some(p.muted)
         font: ui.Font.sized(12.0, ui.FACE_REGULAR)
     })
-    let status = if s.multi.installing {
-        "Installing ${s.multi.install_done} of ${s.multi.install_total}..."
-    } else {
-        "Loading ${s.multi.loaded} of ${s.multi.total}..."
+    let status = match s.multi.stage {
+        .Installing { install } => "Installing ${install.done} of ${install.total}..."
+        .Loading { load } => "Loading ${load.loaded} of ${load.total}..."
+        _ => ""
     }
     v.text("multi_status", status, label_st)
-    if s.multi.installing {
-        let cancelling = match s.multi.install_job {
-            .Some(id) => s.cancel_requested.contains(id)
-            .None => false
+    if installing {
+        let cancelling = match s.multi.stage {
+            .Installing { install } => match install.job {
+                .Some(job) => job.is_cancelling()
+                .None => false
+            }
+            _ => false
         }
         v.row("multi_cancel_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center }) { mut v =>
             if cancelling {
@@ -3170,7 +3735,8 @@ priv fn draw_multi_card(mut v: ui.View<Msg>, s: State, p: Palette, content_w: f3
     let total = s.multi.items.len()
     v.col("multi_card", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
         for i in 0..total {
-            draw_multi_row(mut v, i, s.multi.items[i].entry, s.multi.items[i].installed, s, p, content_w)
+            let installed = s.multi.items[i].state is .Installed { .. }
+            draw_multi_row(mut v, i, s.multi.items[i].entry, installed, s, p, content_w)
             if i + 1u64 < total {
                 v.rect("row_divider_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
             }
@@ -3241,7 +3807,7 @@ priv fn draw_multi_row(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.Ap
 }
 
 priv fn draw_multi_details_button(mut v: ui.View<Msg>, index: u64, entry: gearpulse.core.AppEntry, s: State, p: Palette) {
-    if s.multi.installing {
+    if s.multi.stage is .Installing { .. } {
         let st = v.style(ui.Style {
             radius: 8.0
             pad: ui.Insets.zero()
@@ -3293,28 +3859,22 @@ priv fn details_banner_kind(s: State, entry: gearpulse.core.AppEntry) -> u8 {
 }
 
 priv fn draw_details(mut v: ui.View<Msg>, s: State, p: Palette) {
-    if s.preview.active {
-        draw_preview(mut v, s, p)
-        return
-    }
-    let index = 0u64
-    let found = false
-    match s.selected_app {
-        .Some(selected) if selected < s.apps.len() => {
-            index = selected
-            found = true
+    let index = match s.details {
+        .Preview { .. } => {
+            draw_preview(mut v, s, p)
+            return
         }
-        _ => {}
-    }
-    if !found {
-        let empty_st = v.style(ui.Style {
-            color: .Some(p.muted)
-            font: ui.Font.aligned(FONT_BODY, ui.FACE_REGULAR, .Center)
-        })
-        v.col("details", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.text("missing", "App not found", empty_st)
+        .Installed { index, .. } if index < s.apps.len() => index
+        _ => {
+            let empty_st = v.style(ui.Style {
+                color: .Some(p.muted)
+                font: ui.Font.aligned(FONT_BODY, ui.FACE_REGULAR, .Center)
+            })
+            v.col("details", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("missing", "App not found", empty_st)
+            }
+            return
         }
-        return
     }
     let entry = s.apps[index]
     let vw = v.width()
@@ -3324,15 +3884,16 @@ priv fn draw_details(mut v: ui.View<Msg>, s: State, p: Palette) {
     let scroll_st = v.style(ui.Style {
         pad: ui.Insets { left: side, top: 14.0, right: side, bottom: 24.0 }
     })
+    let minimal = s.detail_mode is .Minimal
     v.col("details", ui.Box { h: .Fill, w: .Fill }) { mut v =>
         if banner != 0u8 {
             draw_details_banner(mut v, banner, side, p)
         }
         v.scroll("details_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
             v.col("details_content", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 16.0 }) { mut v =>
-                draw_details_header(mut v, entry, s, p, !s.minimal_ui)
+                draw_details_header(mut v, entry, s, p, !minimal)
                 draw_details_actions(mut v, entry, s, index, content_w, p)
-                if !s.minimal_ui {
+                if !minimal {
                     draw_details_rows(mut v, s, entry, index, content_w, p)
                     draw_env_section(mut v, s, entry, index, p)
                 }
@@ -3342,7 +3903,11 @@ priv fn draw_details(mut v: ui.View<Msg>, s: State, p: Palette) {
 }
 
 priv fn draw_preview(mut v: ui.View<Msg>, s: State, p: Palette) {
-    let entry = s.preview.entry
+    let preview = match s.details {
+        .Preview { preview } => preview
+        _ => return
+    }
+    let entry = preview.entry
     let vw = v.width()
     let content_w = std.num.min<f32>(CONTENT_MAX_WIDTH, std.f32.max(vw - 40.0, 0.0))
     let side = std.f32.max((vw - content_w) * 0.5, 20.0)
@@ -3350,6 +3915,7 @@ priv fn draw_preview(mut v: ui.View<Msg>, s: State, p: Palette) {
     let scroll_st = v.style(ui.Style {
         pad: ui.Insets { left: side, top: 14.0, right: side, bottom: 24.0 }
     })
+    let minimal = s.detail_mode is .Minimal
     v.col("details", ui.Box { h: .Fill, w: .Fill }) { mut v =>
         if !entry.trusted {
             draw_unlock_banner(mut v, side, p)
@@ -3358,12 +3924,15 @@ priv fn draw_preview(mut v: ui.View<Msg>, s: State, p: Palette) {
         }
         v.scroll("details_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
             v.col("details_content", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 16.0 }) { mut v =>
-                draw_details_header(mut v, entry, s, p, !s.minimal_ui)
+                draw_details_header(mut v, entry, s, p, !minimal)
                 draw_preview_actions(mut v, entry, s, content_w, p)
-                if s.preview.loading_hashes || s.preview.loading_metadata {
+                let busy = preview.hashes is .Pending
+                    || preview.hashes is .Loading { .. }
+                    || preview.metadata is .Loading { .. }
+                if busy {
                     draw_preview_spinner(mut v, s, p)
                 }
-                if !s.minimal_ui {
+                if !minimal {
                     draw_preview_rows(mut v, s, content_w, p)
                 }
             }
@@ -3399,16 +3968,23 @@ priv fn draw_preview_spinner(mut v: ui.View<Msg>, s: State, p: Palette) {
         color: .Some(p.muted)
         font: ui.Font.sized(13.0, ui.FACE_REGULAR)
     })
-    let cancelling = match s.preview.metadata_job {
-        .Some(id) => s.cancel_requested.contains(id)
-        .None => match s.preview.hashes_job {
-            .Some(id) => s.cancel_requested.contains(id)
-            .None => false
-        }
+    let preview = match s.details {
+        .Preview { preview } => preview
+        _ => return
     }
+    let metadata_cancelling = match preview.metadata {
+        .Loading { job } => job.is_cancelling()
+        _ => false
+    }
+    let hashes_cancelling = match preview.hashes {
+        .Loading { job } => job.is_cancelling()
+        _ => false
+    }
+    let cancelling = metadata_cancelling || hashes_cancelling
+    let loading_metadata = preview.metadata is .Loading { .. }
     let label = if cancelling {
         "Cancelling..."
-    } else if s.preview.loading_metadata {
+    } else if loading_metadata {
         "Loading app details..."
     } else {
         "Reading file..."
@@ -3530,13 +4106,18 @@ priv fn draw_details_actions(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry
     let terminal_label = "This app runs in the terminal"
     let terminal_w = v.measure_text(terminal_label, ui.Font.sized(12.0, ui.FACE_MEDIUM)) + 24.0
     let desired_w = if entry.terminal && !updating { std.f32.max(DETAILS_ACTION_WIDTH, terminal_w) } else { DETAILS_ACTION_WIDTH }
-    let side_w = if s.minimal_ui {
+    let minimal_ui = s.detail_mode is .Minimal
+    let side_w = if minimal_ui {
         std.num.min<f32>(desired_w, content_w)
     } else {
         std.num.min<f32>(desired_w, std.f32.max((content_w - gap) * 0.5, 0.0))
     }
+    let percent = match s.update {
+        .Some(progress) if progress.index == index => progress.percent
+        _ => 0u8
+    }
     v.col("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-        if s.minimal_ui {
+        if minimal_ui {
             v.col("primary_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: gap }) { mut v =>
                 draw_details_primary_buttons(mut v, entry, s, index, side_w, updating, installed, terminal_label, p)
             }
@@ -3546,7 +4127,7 @@ priv fn draw_details_actions(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry
             }
         }
         if updating {
-            draw_disabled_action_button(mut v, "update_button", "${s.update_percent.to_u64()} %", side_w, false, p)
+            draw_disabled_action_button(mut v, "update_button", "${percent.to_u64()} %", side_w, false, p)
         } else if installed && has_update(s, entry) {
             draw_primary_action_button(mut v, "update_button", "Update", side_w, Msg.StartUpdate { index }, p)
         }
@@ -3554,15 +4135,15 @@ priv fn draw_details_actions(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry
 }
 
 priv fn draw_details_primary_buttons(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry, s: State, index: u64, side_w: f32, updating: bool, installed: bool, terminal_label: str, p: Palette) {
-    let remove_busy: Option<u64> = match s.remove_jobs.lookup_str(entry.file_path) {
-        .Some(id) => .Some(id)
+    let remove_busy: Option<PendingJob> = match s.remove_jobs.lookup_str(entry.file_path) {
+        .Some(job) => .Some(job)
         .None => .None
     }
     let launch_busy = s.launch_jobs.lookup_str(entry.file_path) is .Some(_)
     match remove_busy {
-        .Some(id) => {
+        .Some(job) => {
             draw_disabled_action_button(mut v, "launch_button", "Removing...", side_w, false, p)
-            if s.cancel_requested.contains(id) {
+            if job.is_cancelling() {
                 draw_disabled_action_button(mut v, "remove_button", "Cancelling...", side_w, true, p)
             } else {
                 draw_normal_action_button(mut v, "remove_button", "Cancel", side_w, Msg.CancelRemove { index }, p)
@@ -3602,10 +4183,14 @@ priv fn draw_preview_actions(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry
     let side_w = std.num.min<f32>(desired_w, content_w)
     let ready = preview_ready(s)
     let launch_busy = s.launch_jobs.lookup_str(entry.file_path) is .Some(_)
-    let install_busy = s.preview.install_job is .Some(_)
-    let install_cancelling = match s.preview.install_job {
-        .Some(id) => s.cancel_requested.contains(id)
-        .None => false
+    let install_state = match s.details {
+        .Preview { preview } => preview.install
+        _ => PreviewInstall.Idle
+    }
+    let install_busy = install_state is .Installing { .. }
+    let install_cancelling = match install_state {
+        .Installing { job } => job.is_cancelling()
+        .Idle => false
     }
     v.col("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
         v.col("primary_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: gap }) { mut v =>
@@ -3618,7 +4203,7 @@ priv fn draw_preview_actions(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry
             } else {
                 draw_disabled_action_button(mut v, "launch_button", "Launch", side_w, false, p)
             }
-            if entry.status == .Installing || install_busy {
+            if install_busy {
                 draw_disabled_action_button(mut v, "install_button", "Installing...", side_w, false, p)
                 if install_cancelling {
                     draw_disabled_action_button(mut v, "cancel_preview_install_button", "Cancelling...", side_w, false, p)
@@ -3737,16 +4322,25 @@ priv fn draw_preview_rows(mut v: ui.View<Msg>, s: State, content_w: f32, p: Pale
         clip_children: true
     })
     let divider_st = v.style(ui.Style { bg: .Some(p.divider) })
-    let entry = s.preview.entry
+    let preview = match s.details {
+        .Preview { preview } => preview
+        _ => return
+    }
+    let entry = preview.entry
+    let hashes: Option<gearpulse.core.AppImageMetadata> = match preview.hashes {
+        .Loaded { meta } => .Some(meta.clone())
+        .Unavailable => .Some(gearpulse.core.AppImageMetadata {})
+        _ => .None
+    }
     v.col("details_rows", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
         draw_path_row(mut v, entry, content_w, p, .OpenPreviewFolder, s.open_jobs.lookup_str(entry.file_path) is .Some(_))
-        if s.preview.hashes_loaded {
+        if hashes is .Some(meta) {
             v.rect("hashes_divider", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
-            draw_hash_row(mut v, "hash_row_md5", "MD5", s.preview.hashes.md5.clone(), p)
+            draw_hash_row(mut v, "hash_row_md5", "MD5", meta.md5.clone(), p)
             v.rect("hash_divider_sha1", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
-            draw_hash_row(mut v, "hash_row_sha1", "SHA-1", s.preview.hashes.sha1.clone(), p)
+            draw_hash_row(mut v, "hash_row_sha1", "SHA-1", meta.sha1.clone(), p)
             v.rect("hash_divider_sha256", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
-            draw_hash_row(mut v, "hash_row_sha256", "SHA-256", s.preview.hashes.sha256.clone(), p)
+            draw_hash_row(mut v, "hash_row_sha256", "SHA-256", meta.sha256.clone(), p)
         }
     }
 }
@@ -3786,6 +4380,7 @@ priv fn edit_field_style<Msg>(mut v: ui.View<Msg>, id: ui.Id, p: Palette, error:
 }
 
 priv fn draw_arguments_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) {
+    let args = details_drafts_for(s, index).args
     let row_st = v.style(ui.Style {
         bg: .Some(p.card_bg)
         pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 }
@@ -3810,21 +4405,22 @@ priv fn draw_arguments_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette
             draw_compact_save_button(mut v, "save_arguments_button", save_label, !saving, .SaveArgs { index }, p)
         }
         let field_id = v.scope_id().child("arguments_field")
-        let has_error = !s.args_error.is_empty()
+        let has_error = !args.error.is_empty()
         let field_st = edit_field_style(mut v, field_id, p, has_error)
-        v.field("arguments_field", "Command-line arguments", s.args_draft.clone(), ui.FieldSpec {
+        v.field("arguments_field", "Command-line arguments", args.text.clone(), ui.FieldSpec {
             h: .Fixed(34.0)
             font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR))
             style: field_st
         }, |move text| .SetArgs { index, text })
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SaveArgs { index })
         if has_error {
-            v.text_box("arguments_error", s.args_error.clone(), .Fill, .Hug, error_st)
+            v.text_box("arguments_error", args.error.clone(), .Fill, .Hug, error_st)
         }
     }
 }
 
 priv fn draw_website_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) {
+    let website = details_drafts_for(s, index).website
     let row_st = v.style(ui.Style {
         bg: .Some(p.card_bg)
         pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 }
@@ -3837,8 +4433,8 @@ priv fn draw_website_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) 
         color: .Some(p.danger)
         font: ui.Font.sized(12.0, ui.FACE_REGULAR)
     })
-    let title = if s.website_draft.is_empty() { "Add a website" } else { "Website" }
-    let open_ready = website_open_ready(s.website_draft)
+    let title = if website.text.is_empty() { "Add a website" } else { "Website" }
+    let open_ready = website_open_ready(website.text)
     v.col("website_row", ui.Box { w: .Fill, h: .Hug, style: row_st, gap: 6.0 }) { mut v =>
         v.row("website_header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
             v.row("website_icon_slot", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
@@ -3848,9 +4444,9 @@ priv fn draw_website_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) 
         }
         v.row("website_field_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             let field_id = v.scope_id().child("website_field")
-            let has_error = !s.website_error.is_empty()
+            let has_error = !website.error.is_empty()
             let field_st = edit_field_style(mut v, field_id, p, has_error)
-            v.field("website_field", "Website", s.website_draft.clone(), ui.FieldSpec {
+            v.field("website_field", "Website", website.text.clone(), ui.FieldSpec {
                 h: .Fixed(34.0)
                 font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR))
                 style: field_st
@@ -3869,8 +4465,8 @@ priv fn draw_website_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) 
             })
             v.text("website_opening", "Opening website...", busy_st)
         }
-        if !s.website_error.is_empty() {
-            v.text_box("website_error", s.website_error.clone(), .Fill, .Hug, error_st)
+        if !website.error.is_empty() {
+            v.text_box("website_error", website.error.clone(), .Fill, .Hug, error_st)
         }
     }
 }
@@ -3962,8 +4558,9 @@ priv fn draw_env_section(mut v: ui.View<Msg>, s: State, entry: gearpulse.core.Ap
         clip_children: true
     })
     let divider_st = v.style(ui.Style { bg: .Some(p.divider) })
+    let env = details_drafts_for(s, index).env
     let env_busy = s.env_jobs.lookup_str(entry.file_path) is .Some(_)
-    let can_save = s.env_error.is_empty() && env_rows_dirty(entry, s.env_rows) && !env_busy
+    let can_save = env.error.is_empty() && env_rows_dirty(entry, env.rows) && !env_busy
     v.col("env_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
         v.row("env_header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             v.col("env_header_texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
@@ -3976,13 +4573,13 @@ priv fn draw_env_section(mut v: ui.View<Msg>, s: State, entry: gearpulse.core.Ap
             }
         }
         v.col("env_card", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
-            if s.env_rows.is_empty() {
+            if env.rows.is_empty() {
                 let empty_wrap_st = v.style(ui.Style { pad: ui.Insets.all(12.0) })
                 v.row("env_empty_wrap", ui.Box { w: .Fill, h: .Hug, style: empty_wrap_st }) { mut v =>
                     v.text_box("env_empty", "No environment variables", .Fill, .Hug, empty_st)
                 }
             } else {
-                for i in 0..s.env_rows.len() {
+                for i in 0..env.rows.len() {
                     if i > 0u64 {
                         v.rect("env_divider_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: divider_st })
                     }
@@ -3990,15 +4587,16 @@ priv fn draw_env_section(mut v: ui.View<Msg>, s: State, entry: gearpulse.core.Ap
                 }
             }
         }
-        if !s.env_error.is_empty() {
-            v.text_box("env_error", s.env_error.clone(), .Fill, .Hug, error_st)
+        if !env.error.is_empty() {
+            v.text_box("env_error", env.error.clone(), .Fill, .Hug, error_st)
         }
     }
 }
 
 priv fn draw_env_row(mut v: ui.View<Msg>, s: State, index: u64, row_index: u64, p: Palette) {
-    let row = s.env_rows[row_index]
-    let has_error = !env_row_error(s.env_rows, row_index).is_empty()
+    let env = details_drafts_for(s, index).env
+    let row = env.rows[row_index]
+    let has_error = !env_row_error(env.rows, row_index).is_empty()
     let row_st = v.style(ui.Style {
         bg: .Some(p.card_bg)
         pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 8.0 }
@@ -4103,9 +4701,9 @@ priv fn draw_env_delete_button(mut v: ui.View<Msg>, index: u64, row_index: u64, 
 }
 
 priv fn draw_reload_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) {
-    let busy_id: Option<u64> = if index < s.apps.len() {
+    let busy_job: Option<PendingJob> = if index < s.apps.len() {
         match s.reload_jobs.lookup_str(s.apps[index].file_path) {
-            .Some(id) => .Some(id)
+            .Some(job) => .Some(job)
             .None => .None
         }
     } else {
@@ -4113,8 +4711,8 @@ priv fn draw_reload_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) {
     }
     let row_st = v.style(ui.Style {
         bg: .Some(p.card_bg)
-        hover_bg: .Some(if busy_id is .Some(_) { p.card_bg } else { p.row_hover })
-        pressed_bg: .Some(if busy_id is .Some(_) { p.card_bg } else { p.row_pressed })
+        hover_bg: .Some(if busy_job is .Some(_) { p.card_bg } else { p.row_hover })
+        pressed_bg: .Some(if busy_job is .Some(_) { p.card_bg } else { p.row_pressed })
         pad: ui.Insets { left: 14.0, top: 10.0, right: 10.0, bottom: 10.0 }
     })
     let title_st = v.style(ui.Style {
@@ -4131,15 +4729,15 @@ priv fn draw_reload_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) {
         }
         v.col("reload_texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
             v.text("reload_title", "Reload metadata", title_st)
-            if busy_id is .Some(_) {
+            if busy_job is .Some(_) {
                 v.text_box("reload_subtitle", "Reloading...", .Fill, .Hug, sub_st)
             } else {
                 v.text_box("reload_subtitle", "Update information like icon, version and description. Useful if the app updated itself.", .Fill, .Hug, sub_st)
             }
         }
-        match busy_id {
-            .Some(id) => {
-                if s.cancel_requested.contains(id) {
+        match busy_job {
+            .Some(job) => {
+                if job.is_cancelling() {
                     draw_compact_button(mut v, "cancel_reload_button", "Cancelling...", false, .CancelReload { index }, p)
                 } else {
                     draw_compact_button(mut v, "cancel_reload_button", "Cancel", true, .CancelReload { index }, p)
@@ -4148,7 +4746,7 @@ priv fn draw_reload_row(mut v: ui.View<Msg>, s: State, index: u64, p: Palette) {
             .None => {}
         }
     }
-    if busy_id is .None {
+    if busy_job is .None {
         v.on_click(.ReloadMetadata { index })
         v.describe_click_label("Reload metadata")
     }
@@ -4261,7 +4859,10 @@ priv fn draw_conflict_dialog(mut v: ui.View<Msg>, s: State, p: Palette) {
         bg: .Some(p.scrim)
     })
     let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
-    let name = if s.preview.active { s.preview.entry.name.clone() } else { "" }
+    let name = match s.details {
+        .Preview { preview } => preview.entry.name.clone()
+        _ => ""
+    }
     let title = if name.is_empty() { "Conflict" } else { "Conflict with \"${name}\"" }
     v.stack("conflict_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
         v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: clear_st })
@@ -4340,7 +4941,11 @@ priv fn draw_multi_confirm_dialog(mut v: ui.View<Msg>, s: State, p: Palette) {
         bg: .Some(p.scrim)
     })
     let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
-    let can_proceed = s.multi.verified && !s.multi.installing && !s.multi.loading
+    let verified = match s.modal {
+        .Some(.ConfirmMultiInstall { verified }) => verified
+        _ => false
+    }
+    let can_proceed = verified && s.multi.stage is .Ready { .. }
     v.stack("multi_confirm_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
         v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: clear_st })
         v.on_click(.CloseModal)
@@ -4364,7 +4969,7 @@ priv fn draw_multi_confirm_dialog(mut v: ui.View<Msg>, s: State, p: Palette) {
                 v.describe_dialog()
                 v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
                 v.text_box("multi_confirm_title", "Do you really want to move all the apps to the menu?", .Fill, .Hug, title_st)
-                draw_verify_checkbox(mut v, s.multi.verified, p)
+                draw_verify_checkbox(mut v, verified, p)
                 v.row("multi_confirm_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                     draw_normal_action_button(mut v, "cancel_confirm", "Cancel", 120.0, Msg.CloseModal, p)
                     if can_proceed {
@@ -4379,6 +4984,10 @@ priv fn draw_multi_confirm_dialog(mut v: ui.View<Msg>, s: State, p: Palette) {
 }
 
 priv fn draw_error_dialog(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let (title, message) = match s.modal {
+        .Some(.Error { title, message }) => (title.clone(), message.clone())
+        _ => return
+    }
     let layer_st = v.style(ui.Style {
         overlay: true
         blocks_input: true
@@ -4411,8 +5020,8 @@ priv fn draw_error_dialog(mut v: ui.View<Msg>, s: State, p: Palette) {
             v.col("error_panel", ui.Box { w: .Fixed(380.0), h: .Hug, gap: 10.0, style: panel_st, align: .Center }) { mut v =>
                 v.describe_dialog()
                 v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
-                v.text_box("error_title", s.error_title.clone(), .Fill, .Hug, title_st)
-                v.text_box("error_body", s.error_message.clone(), .Fill, .Hug, body_st)
+                v.text_box("error_title", title, .Fill, .Hug, title_st)
+                v.text_box("error_body", message, .Fill, .Hug, body_st)
                 draw_primary_action_button(mut v, "close_error", "Close", 120.0, Msg.CloseModal, p)
             }
         }
@@ -4620,7 +5229,11 @@ pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         s.initial_refresh = false
         on(mut s, .RefreshInstalled, mut init_sink)
     }
-    if s.preview.loading_hashes || s.preview.loading_metadata || s.multi.loading {
+    let preview_pending = match s.details {
+        .Preview { preview } => preview.hashes is .Pending || (preview.metadata is .Pending && preview.entry.trusted)
+        _ => false
+    }
+    if preview_pending || s.multi.stage is .Loading { .. } {
         start_pending_preview_jobs(mut s, mut init_sink)
     }
     let _init_pump = r.end_windowless_on(move init_sink)

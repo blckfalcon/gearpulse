@@ -121,13 +121,13 @@ priv fn extract_check_cancel(flag: CancelFlag) -> () fails { ExtractError } {
     }
 }
 
-priv struct ToolResult {
-    ok: bool
-    stdout: str
-    cancelled: bool = false
+priv enum ToolOutcome {
+    Ok { stdout: str }
+    Failed
+    Cancelled
 }
 
-priv fn run_tool(program: str, args: Vec<str>, cwd: str, flag: CancelFlag) -> ToolResult needs { std.sys.Process, std.sys.Clock } {
+priv fn run_tool(program: str, args: Vec<str>, cwd: str, flag: CancelFlag) -> ToolOutcome needs { std.sys.Process, std.sys.Clock } {
     let cmd = std.sys.command(program)
     let i = 0u64
     while i < args.len() {
@@ -139,12 +139,13 @@ priv fn run_tool(program: str, args: Vec<str>, cwd: str, flag: CancelFlag) -> To
     }
     let result = run_cancellable(mut cmd, flag, 0u64)
     if result.timed_out() {
-        return ToolResult { ok: false, stdout: "", cancelled: flag.is_cancelled() }
+        if flag.is_cancelled() { return .Cancelled }
+        return .Failed
     }
     if !result.ok() {
-        return ToolResult { ok: false, stdout: "" }
+        return .Failed
     }
-    ToolResult { ok: true, stdout: result.stdout }
+    .Ok { stdout: result.stdout }
 }
 
 priv fn extract_with_backends(appimage_path: str, cache_dir: str, squashfs_root: str, block_unsafe_extractor: bool, tools: ExtractTools, flag: CancelFlag) -> ExtractBackend needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ExtractError } {
@@ -169,7 +170,7 @@ priv fn try_dwarfs(appimage_path: str, squashfs_root: str, tools: ExtractTools, 
     check_args.push("-q")
     check_args.push("-detail=0")
     check_args.push("--no-check")
-    if !run_tool(tools.dwarfsck, check_args, "", flag).ok { return false }
+    if !(run_tool(tools.dwarfsck, check_args, "", flag) is .Ok { .. }) { return false }
     std.sys.Fs.remove_tree(squashfs_root) ?? ()
     std.sys.Fs.make_dir_all(squashfs_root) ?? ()
     let args: Vec<str> = []
@@ -179,7 +180,7 @@ priv fn try_dwarfs(appimage_path: str, squashfs_root: str, tools: ExtractTools, 
     args.push("--pattern=**.svg")
     args.push("--pattern=**.desktop")
     args.push("--pattern=.DirIcon")
-    if run_tool(tools.dwarfsextract, args, "", flag).ok { return true }
+    if run_tool(tools.dwarfsextract, args, "", flag) is .Ok { .. } { return true }
     std.sys.Fs.remove_tree(squashfs_root) ?? ()
     false
 }
@@ -191,7 +192,7 @@ priv fn try_sevenzip(appimage_path: str, cache_dir: str, squashfs_root: str, too
     test_args.push("-y")
     test_args.push("-bso0")
     test_args.push("-bsp0")
-    if !run_tool(tools.sevenzip, test_args, "", flag).ok {
+    if !(run_tool(tools.sevenzip, test_args, "", flag) is .Ok { .. }) {
         std.sys.Fs.remove_tree(squashfs_root) ?? ()
         return false
     }
@@ -210,8 +211,11 @@ priv fn try_sevenzip(appimage_path: str, cache_dir: str, squashfs_root: str, too
     args.push("-xr!*.png*/")
     args.push("-ir0!.DirIcon")
     let extracted = run_tool(tools.sevenzip, args, cache_dir, flag)
-    if extracted.ok { return true }
-    if extracted.cancelled { return false }
+    match extracted {
+        .Ok { .. } => { return true }
+        .Cancelled => { return false }
+        .Failed => {}
+    }
     if has_root_desktop(squashfs_root) { return true }
     std.sys.Fs.remove_tree(squashfs_root) ?? ()
     false
@@ -239,15 +243,17 @@ priv fn try_unsquashfs(appimage_path: str, squashfs_root: str, tools: ExtractToo
     let offset_args: Vec<str> = []
     offset_args.push(appimage_path.clone())
     let offset_result = run_tool(tools.get_appimage_offset, offset_args, "", flag)
-    if !offset_result.ok { return false }
-    let offset = std.text.trim(offset_result.stdout)
+    let offset = match offset_result {
+        .Ok { stdout } => std.text.trim(stdout)
+        _ => return false
+    }
     if !is_decimal_offset(offset) { return false }
     let list_args: Vec<str> = []
     list_args.push("-o")
     list_args.push(offset.clone())
     list_args.push("-l")
     list_args.push(appimage_path.clone())
-    if !run_tool(tools.unsquashfs, list_args, "", flag).ok { return false }
+    if !(run_tool(tools.unsquashfs, list_args, "", flag) is .Ok { .. }) { return false }
     std.sys.Fs.remove_tree(squashfs_root) ?? ()
     let extract_args: Vec<str> = []
     extract_args.push("-o")
@@ -255,7 +261,7 @@ priv fn try_unsquashfs(appimage_path: str, squashfs_root: str, tools: ExtractToo
     extract_args.push("-d")
     extract_args.push(squashfs_root.clone())
     extract_args.push(appimage_path.clone())
-    if run_tool(tools.unsquashfs, extract_args, "", flag).ok { return true }
+    if run_tool(tools.unsquashfs, extract_args, "", flag) is .Ok { .. } { return true }
     std.sys.Fs.remove_tree(squashfs_root) ?? ()
     false
 }
@@ -287,7 +293,7 @@ priv fn try_appimage_extract(appimage_path: str, cache_dir: str, squashfs_root: 
     args.push("--appimage-extract")
     let result = run_tool(copy_path, args, cache_dir, flag)
     std.sys.Fs.remove_tree(copy_path) ?? ()
-    if result.ok { return true }
+    if result is .Ok { .. } { return true }
     std.sys.Fs.remove_tree(squashfs_root) ?? ()
     false
 }

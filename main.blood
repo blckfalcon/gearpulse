@@ -27,7 +27,6 @@ pub fn main() -> u8 {
         let folder = core.expand_tilde(settings.appimages_default_folder)
         let state = app.State {
             settings: settings.clone()
-            settings_persisted: settings
             appimages_dir: folder
             initial_refresh: true
         }

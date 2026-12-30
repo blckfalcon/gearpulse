@@ -81,11 +81,11 @@ pub fn open_path_with_timeout(path: str, opener: str, timeout_ns: u64) -> () nee
     let cmd = std.sys.command(opener)
     std.sys.arg(mut cmd, path)
     let result = run_bounded(mut cmd, timeout_ns)
-    match result.failure {
-        .Some(.TimedOut) => fail OpenError { failure: .Io, message: "Timed out launching ${opener}" }
-        .Some(.Io) => fail OpenError { failure: .Io, message: "Cannot launch ${opener}: ${std.sys.IoKind.message(result.io_kind)}" }
-        .Some(.Nonzero) => fail OpenError { failure: .Failed, message: "Cannot open path: ${path}" }
-        .None => {}
+    match result.outcome {
+        .TimedOut => fail OpenError { failure: .Io, message: "Timed out launching ${opener}" }
+        .Io { kind } => fail OpenError { failure: .Io, message: "Cannot launch ${opener}: ${std.sys.IoKind.message(kind)}" }
+        .Nonzero => fail OpenError { failure: .Failed, message: "Cannot open path: ${path}" }
+        .Ok => {}
     }
 }
 
@@ -103,11 +103,11 @@ pub fn open_url_with_timeout(raw_url: str, opener: str, timeout_ns: u64) -> () n
     let cmd = std.sys.command(opener)
     std.sys.arg(mut cmd, url)
     let result = run_bounded(mut cmd, timeout_ns)
-    match result.failure {
-        .Some(.TimedOut) => fail OpenError { failure: .Io, message: "Timed out launching ${opener}" }
-        .Some(.Io) => fail OpenError { failure: .Io, message: "Cannot launch ${opener}: ${std.sys.IoKind.message(result.io_kind)}" }
-        .Some(.Nonzero) => fail OpenError { failure: .Failed, message: "Cannot open URL: ${url}" }
-        .None => {}
+    match result.outcome {
+        .TimedOut => fail OpenError { failure: .Io, message: "Timed out launching ${opener}" }
+        .Io { kind } => fail OpenError { failure: .Io, message: "Cannot launch ${opener}: ${std.sys.IoKind.message(kind)}" }
+        .Nonzero => fail OpenError { failure: .Failed, message: "Cannot open URL: ${url}" }
+        .Ok => {}
     }
 }
 
@@ -227,17 +227,17 @@ pub fn update_desktop_database_with_timeout(tool: str, applications_dir: str, ti
     std.sys.arg(mut cmd, applications_dir)
     std.sys.arg(mut cmd, "-q")
     let result = run_bounded(mut cmd, timeout_ns)
-    match result.failure {
-        .Some(.TimedOut) => fail SystemError { message: "${tool} timed out for ${applications_dir}" }
-        .Some(.Io) => fail SystemError { message: "Cannot launch ${tool}: ${std.sys.IoKind.message(result.io_kind)}" }
-        .Some(.Nonzero) => {
+    match result.outcome {
+        .TimedOut => fail SystemError { message: "${tool} timed out for ${applications_dir}" }
+        .Io { kind } => fail SystemError { message: "Cannot launch ${tool}: ${std.sys.IoKind.message(kind)}" }
+        .Nonzero => {
             let detail = result.stderr.trim()
             if detail.is_empty() {
                 fail SystemError { message: "${tool} failed for ${applications_dir}" }
             }
             fail SystemError { message: "${tool} failed: ${detail}" }
         }
-        .None => {}
+        .Ok => {}
     }
 }
 
@@ -278,18 +278,18 @@ priv fn run_folder_picker_cancel(program: str, zenity: bool, flag: CancelFlag) -
     }
     let result = run_cancellable(mut cmd, flag, 0u64)
     if result.timed_out() { return .Cancelled }
-    match result.failure {
-        .Some(.Io) => {
-            if result.io_kind is .NotFound { return .Unavailable }
-            return .Failed { message: "Cannot launch folder picker: ${std.sys.IoKind.message(result.io_kind)}" }
+    match result.outcome {
+        .Io { kind } => {
+            if kind is .NotFound { return .Unavailable }
+            return .Failed { message: "Cannot launch folder picker: ${std.sys.IoKind.message(kind)}" }
         }
-        .Some(.Nonzero) => {
+        .Nonzero => {
             let detail = result.stderr.trim()
             if detail.is_empty() { return .Cancelled }
             return .Failed { message: "Folder picker failed: ${detail}" }
         }
-        .Some(.TimedOut) => return .Cancelled
-        .None => {}
+        .TimedOut => return .Cancelled
+        .Ok => {}
     }
     let path = result.stdout.trim()
     if path.is_empty() { return .Cancelled }

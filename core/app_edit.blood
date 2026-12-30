@@ -273,8 +273,7 @@ pub fn reload_metadata_with_cancel(move entry: AppEntry, settings: Settings, ext
     prepared.arch = appimage_arch(copy_path) catch { std.sys.IoError { .. } => old.arch }
     prepared.appimage_type = appimage_type(copy_path) catch { std.sys.IoError { .. } => old.appimage_type }
     let options = InstallOptions {
-        update_logic: .Replace
-        updating_from: .Some(old)
+        source: .Update { previous: old }
     }
     install_app_with_cancel(move prepared, settings, move options, paths, install_tools, flag) catch {
         InstallError { failure, message } => {
