@@ -61,3 +61,25 @@ priv fn expand_tilde_in(path: str, home: str) -> str {
 pub fn expand_tilde(path: str) -> str needs { std.sys.Env } {
     expand_tilde_in(path, home_dir())
 }
+
+priv fn path_tool_executable(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.path.resolve(path) catch { std.sys.IoError { .. } => return false }
+    let info = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
+    if info.kind != .File { return false }
+    (info.mode & 0o111u16) != 0u16
+}
+
+pub fn resolve_path_tool(tool: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if tool.is_empty() { return .None }
+    if tool.contains("/") {
+        if path_tool_executable(tool) { return .Some(tool.clone()) }
+        return .None
+    }
+    let path_env = std.sys.Env.var_non_empty("PATH") ?? ""
+    for dir in std.path.split_paths(path_env) {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, tool)
+        if path_tool_executable(candidate) { return .Some(candidate) }
+    }
+    .None
+}

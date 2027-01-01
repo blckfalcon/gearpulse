@@ -19,6 +19,7 @@ pub enum UpdateFailure {
 pub struct UpdateError {
     pub failure: UpdateFailure
     pub message: str
+    pub offline: bool = false
 }
 
 pub enum UpdatePlan {
@@ -115,14 +116,29 @@ pub fn update_app_cancel(
         apps_config_path: apps_config_path()
     }
     let tools = UpdateTools {
-        extract_tools: ExtractTools {}
-        install_tools: InstallTools {}
-        launch_tools: LaunchTools {}
+        extract_tools: ExtractTools {
+            dwarfsck: resolve_tool_or("dwarfsck")
+            dwarfsextract: resolve_tool_or("dwarfsextract")
+            sevenzip: resolve_tool_or("7zz")
+            get_appimage_offset: resolve_tool_or("get_appimage_offset")
+            unsquashfs: resolve_tool_or("unsquashfs")
+        }
+        install_tools: InstallTools {
+            update_desktop_database: resolve_tool_or("update-desktop-database")
+        }
+        launch_tools: LaunchTools { ps: resolve_tool_or("ps") }
         http_options: HttpOptions {}
         extraction_root: default_extraction_root()
         host_arch: host_arch()
     }
     update_app_with_cancel(move entry, settings, options, paths, tools, on_progress, cancel)?
+}
+
+priv fn resolve_tool_or(tool: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match resolve_path_tool(tool) {
+        .Some(found) => found
+        .None => tool.clone()
+    }
 }
 
 pub fn update_app_with_cancel(
@@ -292,17 +308,19 @@ priv fn invalid_download_error() -> UpdateError {
 }
 
 priv fn update_error_from_http(move err: HttpError) -> UpdateError {
+    let offline = HttpError.is_offline(err)
     let failure: UpdateFailure = if err.kind is .Cancelled { .Cancelled } else { .Download }
-    UpdateError { failure, message: err.message }
+    UpdateError { failure, message: err.message, offline }
 }
 
 priv fn update_error_from_github(move err: GithubError) -> UpdateError {
+    let offline = GithubError.is_offline(err)
     let failure: UpdateFailure = match err.failure {
         .Cancelled => .Cancelled
         .InvalidSource => .InvalidSource
         _ => .Download
     }
-    UpdateError { failure, message: err.message }
+    UpdateError { failure, message: err.message, offline }
 }
 
 priv fn update_error_from_config(move err: UpdateConfigError) -> UpdateError {

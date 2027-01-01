@@ -2,6 +2,31 @@ namespace gearpulse.app
 
 pub const JOB_POLL_MS: i64 = 30i64
 
+pub linear struct JobProgressCell {
+    priv cell: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn JobProgressCell.new() -> JobProgressCell {
+    JobProgressCell { cell: std.sync.Shared.new_atomic<u64>(0u64) }
+}
+
+pub fn JobProgressCell.share(cell: JobProgressCell) -> JobProgressCell {
+    JobProgressCell { cell: std.sync.Shared.share(cell.cell) }
+}
+
+pub fn JobProgressCell.set(cell: JobProgressCell, percent: u64) {
+    cell.cell.with { a => a.store(percent, std.sync.Ordering.Release) }
+}
+
+pub fn JobProgressCell.get(cell: JobProgressCell) -> u64 {
+    cell.cell.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+pub fn JobProgressCell.release(move cell: JobProgressCell) {
+    let JobProgressCell { cell: inner } = cell
+    std.sync.Shared.release_atomic(move inner)
+}
+
 pub enum JobRequest {
     RefreshInstalled { settings: gearpulse.core.Settings }
     PreviewHashes { path: str }
@@ -22,6 +47,8 @@ pub enum JobRequest {
     SaveEnv { entry: gearpulse.core.AppEntry, variables: Vec<str> }
     SaveSettings { settings: gearpulse.core.Settings }
     LoadIcon { entry: gearpulse.core.AppEntry }
+    CheckUpdates { entries: Vec<gearpulse.core.AppEntry>, host_arch: gearpulse.core.Arch }
+    UpdateApp { entry: gearpulse.core.AppEntry, settings: gearpulse.core.Settings }
 }
 
 pub enum JobOutcome {
@@ -48,6 +75,13 @@ pub enum JobOutcome {
     EnvSaved { path: str, entry: Option<gearpulse.core.AppEntry> }
     SettingsSaved { settings: gearpulse.core.Settings }
     IconLoaded { path: str, signature: str, data: Option<gearpulse.core.IconData> }
+    UpdatesChecked { available: Vec<str>, offline: bool }
+    Updated {
+        path: str
+        entry: Option<gearpulse.core.AppEntry>
+        failure: Option<gearpulse.core.UpdateFailure>
+        up_to_date: bool = false
+    }
 }
 
 @derive(Eq, Show)
@@ -68,6 +102,7 @@ pub service Jobs {
     fn cancel(id: u64) -> ()
     fn cancel_all() -> ()
     fn poll() -> Vec<JobEvent>
+    fn progress(id: u64) -> Option<u8>
     fn pending() -> u64
     fn run_next() -> bool
     fn shutdown() -> ()
@@ -93,7 +128,16 @@ priv fn empty_refreshed() -> JobOutcome {
     }
 }
 
-priv fn execute_job(move request: JobRequest, flag: gearpulse.core.CancelFlag) -> JobEvent needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn update_download_percent(received: u64, total: Option<u64>) -> u64 {
+    match total {
+        .Some(size) if size > 0u64 => {
+            if received >= size { 100u64 } else { received * 100u64 / size }
+        }
+        _ => 0u64
+    }
+}
+
+priv fn execute_job(move request: JobRequest, flag: gearpulse.core.CancelFlag, progress: JobProgressCell) -> JobEvent needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } {
     if flag.is_cancelled() {
         let empty: JobOutcome = match move request {
             .RefreshInstalled { .. } => empty_refreshed()
@@ -115,6 +159,12 @@ priv fn execute_job(move request: JobRequest, flag: gearpulse.core.CancelFlag) -
             .SaveEnv { entry, .. } => .EnvSaved { path: entry.file_path.clone(), entry: .None }
             .SaveSettings { settings } => .SettingsSaved { settings }
             .LoadIcon { entry } => .IconLoaded { path: entry.file_path.clone(), signature: app_icon_signature(entry), data: .None }
+            .CheckUpdates { .. } => .UpdatesChecked { available: [], offline: false }
+            .UpdateApp { entry, .. } => .Updated {
+                path: entry.file_path.clone()
+                entry: .None
+                failure: .Some(.Cancelled)
+            }
         }
         return cancelled_event(empty)
     }
@@ -334,6 +384,67 @@ priv fn execute_job(move request: JobRequest, flag: gearpulse.core.CancelFlag) -
             }
             ok_event(.IconLoaded { path, signature, data })
         }
+        .CheckUpdates { entries, host_arch } => {
+            let config_path = gearpulse.core.apps_config_path()
+            let available: Vec<str> = []
+            let offline = false
+            for entry in entries {
+                if flag.is_cancelled() {
+                    return cancelled_event(.UpdatesChecked { available, offline })
+                }
+                let check = try {
+                    gearpulse.core.check_app_update(entry, config_path, gearpulse.core.HttpOptions {}, host_arch, flag)?
+                } catch {
+                    gearpulse.core.UpdateError { failure, offline: is_offline, .. } => {
+                        if failure is .Cancelled {
+                            return cancelled_event(.UpdatesChecked { available, offline })
+                        }
+                        if is_offline {
+                            offline = true
+                            break
+                        }
+                        continue
+                    }
+                }
+                match check {
+                    .Available(_) => { available.push(entry.file_path.clone()) }
+                    .UpToDate => {}
+                    .Unavailable { .. } => {}
+                }
+            }
+            ok_event(.UpdatesChecked { available, offline })
+        }
+        .UpdateApp { entry, settings } => {
+            let path = entry.file_path.clone()
+            let outcome = try {
+                gearpulse.core.update_app_cancel(
+                    entry,
+                    settings,
+                    gearpulse.core.UpdateOptions {},
+                    { received, total => JobProgressCell.set(progress, update_download_percent(received, total)) },
+                    flag,
+                )?
+            } catch {
+                gearpulse.core.UpdateError { failure, message, .. } => {
+                    let result = JobOutcome.Updated {
+                        path: path.clone()
+                        entry: .None
+                        failure: .Some(failure)
+                    }
+                    if failure is .Cancelled {
+                        return cancelled_event(result)
+                    }
+                    return error_event(result, message)
+                }
+            }
+            match outcome {
+                .Updated(updated) => {
+                    JobProgressCell.set(progress, 100u64)
+                    ok_event(.Updated { path, entry: .Some(updated), failure: .None })
+                }
+                .UpToDate => ok_event(.Updated { path, entry: .None, failure: .None, up_to_date: true })
+            }
+        }
     }
 }
 
@@ -344,6 +455,7 @@ struct JobEnvelope {
     request: JobRequest
     env: std.sys.EnvMap
     cancel: gearpulse.core.CancelFlag
+    progress: JobProgressCell
 }
 
 struct WorkerArg {
@@ -354,6 +466,7 @@ struct WorkerArg {
 struct ActiveJob {
     id: u64
     cancel: gearpulse.core.CancelFlag
+    progress: JobProgressCell
 }
 
 pub struct LiveState {
@@ -367,35 +480,45 @@ pub struct LiveState {
 
 priv fn drop_envelope(move item: JobEnvelope) {
     gearpulse.core.CancelFlag.release(move item.cancel)
+    JobProgressCell.release(move item.progress)
 }
 
-priv fn live_worker_loop(move arg: WorkerArg) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn live_worker_loop(move arg: WorkerArg) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, tls.awslc.Sys } {
     let requests = arg.requests
     let events = arg.events
-    while true {
-        let envelope = std.sync.Channel.recv(requests) catch {
-            std.sync.ChannelClosed { .. } => break
+    provide { tls.awslc.Live } {
+        provide {
+            http.Client.Reactor(gearpulse.core.live_client_config())
+            http.Client.Redirects(http.RedirectConfig {})
+        } {
+            while true {
+                let envelope = std.sync.Channel.recv(requests) catch {
+                    std.sync.ChannelClosed { .. } => break
+                }
+                let id = envelope.id
+                let cancel = envelope.cancel
+                let request = envelope.request
+                let env = envelope.env
+                let progress = envelope.progress
+                let event = provide { std.sys.Env = std.sys.Env.Fixed(move env) } {
+                    execute_job(request, cancel, progress)
+                }
+                let out = event
+                out.id = id
+                match std.sync.Sink.send(events, out) {
+                    .Ok(()) => {}
+                    .Err(_) => {}
+                }
+                gearpulse.core.CancelFlag.release(move cancel)
+                JobProgressCell.release(move progress)
+            }
+            std.sync.Sink.release(move events)
+            std.sync.Channel.close_drain(move requests, |move item| { drop_envelope(item) })
         }
-        let id = envelope.id
-        let cancel = envelope.cancel
-        let request = envelope.request
-        let env = envelope.env
-        let event = provide { std.sys.Env = std.sys.Env.Fixed(move env) } {
-            execute_job(request, cancel)
-        }
-        let out = event
-        out.id = id
-        match std.sync.Sink.send(events, out) {
-            .Ok(()) => {}
-            .Err(_) => {}
-        }
-        gearpulse.core.CancelFlag.release(move cancel)
     }
-    std.sync.Sink.release(move events)
-    std.sync.Channel.close_drain(move requests, |move item| { drop_envelope(item) })
 }
 
-pub fn start_live_jobs() -> std.sync.Mutex<LiveState> needs { std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn start_live_jobs() -> std.sync.Mutex<LiveState> needs { std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, tls.awslc.Sys } {
     let events = std.sync.Channel.new<JobEvent>(0u64)
     let senders: Vec<std.sync.Sink<JobEnvelope>> = Vec.new_linear<std.sync.Sink<JobEnvelope>>()
     let handles: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
@@ -446,14 +569,16 @@ priv fn shutdown_live_state(mut state: LiveState) {
     }
     while !std.Vec.is_empty_linear(state.active) {
         let job = std.Vec.pop_linear(mut state.active) catch { std.NotFound { .. } => break }
-        let ActiveJob { cancel, .. } = job
+        let ActiveJob { cancel, progress, .. } = job
         gearpulse.core.CancelFlag.release(move cancel)
+        JobProgressCell.release(move progress)
     }
 }
 
 priv fn release_active_job(move job: ActiveJob) {
-    let ActiveJob { cancel, .. } = job
+    let ActiveJob { cancel, progress, .. } = job
     gearpulse.core.CancelFlag.release(move cancel)
+    JobProgressCell.release(move progress)
 }
 
 priv fn release_sender(move sender: std.sync.Sink<JobEnvelope>) {
@@ -491,11 +616,13 @@ pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
                 return id
             }
             let cancel = gearpulse.core.CancelFlag.new()
+            let progress = JobProgressCell.new()
             let envelope = JobEnvelope {
                 id
                 request: request.clone()
                 env: env.clone()
                 cancel: cancel.share()
+                progress: JobProgressCell.share(progress)
             }
             let popped: Option<std.sync.Sink<JobEnvelope>> = try {
                 Option.Some(std.Vec.pop_linear(mut st.senders)?)
@@ -507,6 +634,7 @@ pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
                 .None => {
                     drop_envelope(envelope)
                     gearpulse.core.CancelFlag.release(move cancel)
+                    JobProgressCell.release(move progress)
                     return id
                 }
             }
@@ -514,12 +642,14 @@ pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
             std.Vec.push_linear(mut st.senders, sender)
             match sent {
                 .Ok(()) => {
-                    std.Vec.push_linear(mut st.active, ActiveJob { id, cancel })
+                    std.Vec.push_linear(mut st.active, ActiveJob { id, cancel, progress })
                 }
                 .Err(.Full { item }) => {
                     let failed = item
                     gearpulse.core.CancelFlag.release(move failed.cancel)
+                    JobProgressCell.release(move failed.progress)
                     gearpulse.core.CancelFlag.release(move cancel)
+                    JobProgressCell.release(move progress)
                     st.local_events.push(JobEvent {
                         id
                         status: .Failed { message: "Background job queue is full" }
@@ -529,7 +659,9 @@ pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
                 .Err(.Closed { item }) => {
                     let failed = item
                     gearpulse.core.CancelFlag.release(move failed.cancel)
+                    JobProgressCell.release(move failed.progress)
                     gearpulse.core.CancelFlag.release(move cancel)
+                    JobProgressCell.release(move progress)
                     st.local_events.push(JobEvent {
                         id
                         status: .Failed { message: "Background workers are not running" }
@@ -584,8 +716,9 @@ pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
                     false
                 }
                 if done {
-                    let ActiveJob { cancel, .. } = job
+                    let ActiveJob { cancel, progress, .. } = job
                     gearpulse.core.CancelFlag.release(move cancel)
+                    JobProgressCell.release(move progress)
                 } else {
                     std.Vec.push_linear(mut keep, job)
                 }
@@ -595,6 +728,20 @@ pub layer Jobs.Live(move state: std.sync.Mutex<LiveState>): Jobs {
             std.Vec.drain_with(move old_active, |move job| { release_active_job(job) })
         }
         out
+    }
+    fn progress(id: u64) -> Option<u8> {
+        state.with { st =>
+            let found: Option<u8> = .None
+            for job in std.Vec.view_linear(st.active) {
+                if job.id == id {
+                    let value = JobProgressCell.get(job.progress)
+                    let clamped = if value > 100u64 { 100u64 } else { value }
+                    found = .Some(clamped.to_u8())
+                    break
+                }
+            }
+            found
+        }
     }
     fn pending() -> u64 {
         state.with { st => std.Vec.len_linear(st.active) }
@@ -626,7 +773,7 @@ priv fn manual_cleanup(move state: std.sync.Mutex<ManualState>) {
     let _inner = std.sync.Mutex.into_inner(move state)
 }
 
-pub layer Jobs.Manual: Jobs needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub layer Jobs.Manual: Jobs needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     let state: std.sync.Mutex<ManualState> = std.sync.Mutex.new(ManualState {})
     defer manual_cleanup(move state)
     fn submit(request: JobRequest, env: std.sys.EnvMap) -> u64 {
@@ -662,6 +809,10 @@ pub layer Jobs.Manual: Jobs needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
         }
         out
     }
+    fn progress(id: u64) -> Option<u8> {
+        let _ = id
+        Option.None
+    }
     fn pending() -> u64 {
         state.with { st => st.queue.len() }
     }
@@ -683,10 +834,12 @@ pub layer Jobs.Manual: Jobs needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
             gearpulse.core.CancelFlag.cancel(flag)
         }
         let job_id = job.id
+        let progress = JobProgressCell.new()
         let event = provide { std.sys.Env = std.sys.Env.Fixed(job.env) } {
-            execute_job(job.request, flag)
+            execute_job(job.request, flag, progress)
         }
         event.id = job_id
+        JobProgressCell.release(move progress)
         gearpulse.core.CancelFlag.release(move flag)
         state.with { mut st =>
             st.events.push(event)

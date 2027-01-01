@@ -469,7 +469,7 @@ test "shell draws the installed heading, actions and empty state" {
 }
 
 test "menu opens, closes with Escape, and routes to preferences" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State {}
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -498,7 +498,7 @@ test "menu opens, closes with Escape, and routes to preferences" {
 }
 
 test "about dialog opens from the menu and closes" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State {}
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -519,7 +519,7 @@ test "about dialog opens from the menu and closes" {
 }
 
 test "search button opens the filter bar" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State {}
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -582,7 +582,7 @@ test "default appearance is dark and blood-themed" {
 }
 
 test "button labels are optically centered with cap trim" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State {}
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -697,7 +697,7 @@ test "icon cache signatures change when reloaded metadata changes icon path" {
     let new_signature = app_icon_signature(reloaded)
     assert old_signature != new_signature
 
-    provide { std.sys.Host, Jobs = Jobs.Manual, ui.WindowHost } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual, ui.WindowHost } {
         let s = State { apps: [application] }
         s.icons.insert("/a/demo.AppImage", IconTexture {
             signature: old_signature
@@ -767,7 +767,7 @@ test "every route draws its header title and back control" {
 }
 
 test "selecting an app pushes details and back returns through the history stack" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State { apps: sample_apps() }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -808,7 +808,7 @@ test "selecting an app pushes details and back returns through the history stack
 }
 
 test "menu routes tutorial and disabled log action stays inert" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State {}
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -826,7 +826,7 @@ test "menu routes tutorial and disabled log action stays inert" {
 }
 
 test "shortcuts drive search, preferences, welcome, back and quit" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State {
             apps: sample_apps()
             screen: .Preferences
@@ -865,7 +865,7 @@ test "shortcuts drive search, preferences, welcome, back and quit" {
 }
 
 test "escape follows modal, menu, search, back priority" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State { modal: .Some(.About), menu_open: true, search: .Open { query: "" } }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -903,7 +903,7 @@ test "escape follows modal, menu, search, back priority" {
 }
 
 test "modal isolates background shortcuts and actions" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State { apps: sample_apps(), modal: .Some(.About) }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -931,7 +931,7 @@ test "modal isolates background shortcuts and actions" {
 }
 
 test "unwired controls are disabled without placeholder toasts" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State { apps: sample_apps() }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -954,7 +954,7 @@ test "unwired controls are disabled without placeholder toasts" {
 
 
 test "open button and Ctrl+O choose files from the installed screen" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-open")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1118,7 +1118,7 @@ printf '%s\n' '__OUT__'
 }
 
 test "toast queue shows one toast at a time and schedules timers" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State {}
         let cmds = ui.Cmds.new<Msg>()
         notify(mut s, mut cmds, "first")
@@ -1156,7 +1156,7 @@ test "toast queue shows one toast at a time and schedules timers" {
 }
 
 test "window size settings clamp, update and persist on close" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State { settings: gearpulse.core.Settings { window_width: 900u32, window_height: 650u32 } }
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .WindowChanged { width: 1000u32, height: 500u32 }, mut cmds)
@@ -1181,7 +1181,7 @@ test "window size settings clamp, update and persist on close" {
 }
 
 test "installed refresh loads sorted fixture apps and follows settings folder changes" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-refresh")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1241,7 +1241,7 @@ test "installed refresh loads sorted fixture apps and follows settings folder ch
 }
 
 test "long row text ellipsizes and narrow resize keeps controls inside the viewport" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let long_name = "Mozilla Firefox Developer Edition Nightly Build With A Very Long Name That Exceeds Row Space"
         let long_desc = "A privacy focused browser with many extensions and a description that keeps going well beyond the text column width of the installed apps list row"
         let apps: Vec<gearpulse.core.AppEntry> = [
@@ -1292,7 +1292,7 @@ test "update badge renders only for apps in the update set" {
 }
 
 test "search miss shows no-results state distinct from the empty state and focuses the field" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State { apps: sample_apps() }
         let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
         w.prefer(.Instant)
@@ -1327,7 +1327,7 @@ test "search miss shows no-results state distinct from the empty state and focus
 }
 
 test "large installed list scrolls and keeps stable scene size across resize" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let apps: Vec<gearpulse.core.AppEntry> = []
         for i in 0..120u64 {
             apps.push(gearpulse.core.AppEntry {
@@ -1488,7 +1488,7 @@ priv fn write_script(path: str, content: str) -> () needs { std.sys.Fs } fails {
 }
 
 test "details screen renders identity pills actions and rows for installed app" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let app = gearpulse.core.AppEntry {
             name: "LibreWolf"
             description: "A privacy-focused browser"
@@ -1606,7 +1606,7 @@ test "details banners show arch mismatch and external folder states" {
 }
 
 test "details terminal app label disables launch and launch guard reports errors" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let app = gearpulse.core.AppEntry {
             name: "CliTool"
             file_path: "/opt/cli.AppImage"
@@ -1647,7 +1647,7 @@ test "details terminal app label disables launch and launch guard reports errors
 }
 
 test "details remove confirm dialog cancels and confirmed removal returns home" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-remove")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1723,7 +1723,7 @@ test "details remove confirm dialog cancels and confirmed removal returns home" 
 }
 
 test "details reload and open-folder failures surface error dialogs" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-details-errors")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1775,7 +1775,7 @@ test "details reload and open-folder failures surface error dialogs" {
 }
 
 test "details launch failure opens an error dialog with a close action" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-launch-error")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1819,8 +1819,8 @@ test "details launch failure opens an error dialog with a close action" {
     }
 }
 
-test "details update button drives progress cancel finish and failure states" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+test "details update button starts background update, shows progress, cancels cleanly and reports failures" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let path = "/home/u/AppImages/librewolf.appimage"
         let s = State {
             apps: sample_apps()
@@ -1834,9 +1834,10 @@ test "details update button drives progress cancel finish and failure states" {
         assert w.rect_of(details_update_id()) is .Some(_)
         let sh = ui.FakeShell {}
         let text = ui.OutlineText {}
-        w.input_with(mut s, .Activate { id: details_update_id() }, draw, scene_on)
+        w.input_with(mut s, .Activate { id: details_update_id() }, draw, scene_on_deferred)
         assert s.apps[0u64].status is .Updating
         assert update_percent_of(s) == 0u8
+        assert Jobs.pending() == 1u64
         let _ = w.step_with(s, mut sh, text, draw)
         let updating = painted_texts(w)
         assert has_text(updating, "0 %")
@@ -1853,9 +1854,16 @@ test "details update button drives progress cancel finish and failure states" {
         let _ = w.step_with(s, mut sh, text, draw)
         assert has_text(painted_texts(w), "100 %")
 
-        w.input_with(mut s, .Activate { id: details_launch_id() }, draw, scene_on)
+        w.input_with(mut s, .Activate { id: details_launch_id() }, draw, scene_on_deferred)
+        assert s.apps[0u64].status is .Updating
+        assert s.update_jobs.lookup_str(path) is .Some(.Cancelling { .. })
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert has_text(painted_texts(w), "Cancelling...")
+        pump_manual_jobs(mut s, mut cmds)
         assert s.apps[0u64].status is .Installed
         assert update_percent_of(s) == 0u8
+        assert s.update is .None
         assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Update cancelled"
         w.invalidate()
         let _ = w.step_with(s, mut sh, text, draw)
@@ -1863,31 +1871,20 @@ test "details update button drives progress cancel finish and failure states" {
         assert w.rect_of(details_update_id()) is .Some(_)
 
         w.input_with(mut s, .Activate { id: details_update_id() }, draw, scene_on)
-        assert s.apps[0u64].status is .Updating
-        on(mut s, .FinishUpdate { index: 0u64 }, mut cmds)
         assert s.apps[0u64].status is .Installed
-        assert !s.updates.contains(path)
-        assert s.toasts.len() == 2u64 && s.toasts[1u64].text == "Updated LibreWolf"
-        w.invalidate()
-        let _ = w.step_with(s, mut sh, text, draw)
-        assert w.rect_of(details_update_id()) is .None
-
-        s.updates.insert(path.clone())
-        on(mut s, .StartUpdate { index: 0u64 }, mut cmds)
-        assert s.apps[0u64].status is .Updating
-        on(mut s, .UpdateFailed { index: 0u64, message: "network down" }, mut cmds)
-        assert s.apps[0u64].status is .Installed
+        assert s.update is .None
         assert s.modal is .Some(.Error { .. })
-        assert modal_error_title(s) == "Update error" && modal_error_message(s) == "network down"
+        assert modal_error_title(s) == "Update error"
+        assert modal_error_message(s).contains("No update method")
         let w2 = render(s, 700.0, 700.0)
         let err_texts = painted_texts(w2)
         assert has_text(err_texts, "Update error")
-        assert has_text(err_texts, "network down")
+        assert has_text(err_texts, "No update method")
     }
 }
 
 test "arguments editor saves explicitly on button or Enter and keeps invalid input off disk" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-args")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1960,7 +1957,7 @@ test "arguments editor saves explicitly on button or Enter and keeps invalid inp
 }
 
 test "website editor validates saves on button or Enter and opens the current URL" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-website")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2059,7 +2056,7 @@ exit 0
 }
 
 test "version editor saves version and displays it before size badge" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-version")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2142,7 +2139,7 @@ test "version editor saves version and displays it before size badge" {
 }
 
 test "environment variables editor stages changes validates duplicates and saves atomically" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-env")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2320,7 +2317,7 @@ priv fn preview_state(name: str, path: str, trusted: bool) -> State {
 }
 
 test "local preview opens untrusted with spinner and computes hashes" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2406,7 +2403,7 @@ test "local preview opens untrusted with spinner and computes hashes" {
 }
 
 test "preview unlock starts metadata load shows spinner and reports extractor failure" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-unlock")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2464,7 +2461,7 @@ test "preview unlock starts metadata load shows spinner and reports extractor fa
 }
 
 test "trusted preview renders loaded metadata and enabled actions" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = preview_state("Demo Desktop", "/home/u/AppImages/demo.AppImage", true)
         let entry = preview_entry(s)
         entry.description = "Loaded comment"
@@ -2508,7 +2505,7 @@ test "trusted preview renders loaded metadata and enabled actions" {
 }
 
 test "preview launch guard rejects untrusted and terminal entries" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let path = "/tmp/Preview.AppImage"
         let s = preview_state("Preview", path, false)
         let cmds = ui.Cmds.new<Msg>()
@@ -2528,7 +2525,7 @@ test "preview launch guard rejects untrusted and terminal entries" {
 }
 
 test "preview conflict cancels keeps both and installs into compact installed details" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-conflict")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2645,7 +2642,7 @@ test "preview conflict cancels keeps both and installs into compact installed de
 }
 
 test "preview replace branch updates existing app in place" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-replace")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2716,7 +2713,7 @@ test "preview replace branch updates existing app in place" {
 }
 
 test "preview install failure restores state and reports the error" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-install-error")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2764,7 +2761,7 @@ test "positional args and local file open routing" {
     assert flagged.len() == 1u64 && flagged[0u64] == "a.AppImage"
     assert positional_file_args(["--"]).is_empty()
 
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-open")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2847,7 +2844,7 @@ priv fn multi_confirm_action_id(key: str) -> ui.Id {
 }
 
 test "multi-install loads files incrementally with progress and details route" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-load")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -2955,7 +2952,7 @@ test "multi-install loads files incrementally with progress and details route" {
 }
 
 test "multi-install disables move all when every app is already installed" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-all-installed")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3003,7 +3000,7 @@ test "multi-install disables move all when every app is already installed" {
 }
 
 test "multi-install checkbox-gated confirmation installs outstanding apps and returns home" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-install")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3102,7 +3099,7 @@ test "multi-install checkbox-gated confirmation installs outstanding apps and re
 }
 
 test "preferences screen renders groups, controls and narrow layout" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = State { screen: .Preferences }
         let w = render(s, 700.0, 700.0)
         let texts = painted_texts(w)
@@ -3144,7 +3141,7 @@ test "preferences screen renders groups, controls and narrow layout" {
 }
 
 test "preference toggles save live to settings json" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-pref-save")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3207,7 +3204,7 @@ test "preference toggles save live to settings json" {
 }
 
 test "preference save failure reverts the setting and shows an error dialog" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-pref-fail")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3236,7 +3233,7 @@ test "preference save failure reverts the setting and shows an error dialog" {
 }
 
 test "preferences folder picker updates settings refreshes and handles cancel and errors" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-pref-folder")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3326,7 +3323,7 @@ exit 0
 }
 
 test "welcome tutorial navigates pages with bounded controls and closes to home" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-welcome")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3411,7 +3408,7 @@ test "welcome tutorial navigates pages with bounded controls and closes to home"
 }
 
 test "welcome location button links to preferences and back keeps the tutorial page" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-welcome-pref")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3449,7 +3446,7 @@ test "welcome location button links to preferences and back keeps the tutorial p
 }
 
 test "first-run trigger opens the tutorial and marks it done only on exit" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-first-run")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3502,7 +3499,7 @@ test "first-run trigger opens the tutorial and marks it done only on exit" {
 }
 
 test "multi-install failure keeps the list and reports the error" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-error")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3574,7 +3571,7 @@ priv fn multi_cancel_install_id() -> ui.Id {
 }
 
 test "reload metadata runs off-frame with busy state, responsiveness and cancel" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-reload-async")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3657,7 +3654,7 @@ test "reload metadata runs off-frame with busy state, responsiveness and cancel"
 }
 
 test "remove runs off-frame with busy state and cancellation leaves app intact" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-remove-async")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3741,7 +3738,7 @@ test "remove runs off-frame with busy state and cancellation leaves app intact" 
 }
 
 test "preview install shows busy state and can be cancelled without installing" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let s = preview_state("Demo", "/home/u/AppImages/demo.AppImage", true)
         let w = render(s, 700.0, 700.0)
         w.input_with(mut s, .Activate { id: preview_install_id() }, draw, scene_on_deferred)
@@ -3771,7 +3768,7 @@ test "preview install shows busy state and can be cancelled without installing" 
 }
 
 test "multi-install shows busy state and cancels outstanding installs" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-multi-cancel")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3832,7 +3829,7 @@ test "multi-install shows busy state and cancels outstanding installs" {
 }
 
 test "preview hashing shows busy state and cancels cleanly" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-cancel")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3876,7 +3873,7 @@ test "preview hashing shows busy state and cancels cleanly" {
 }
 
 test "action busy labels disable duplicate triggers" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-busy-actions")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -3962,7 +3959,7 @@ test "action busy labels disable duplicate triggers" {
 }
 
 test "icons decode off-frame and upload outside draw" {
-    provide { std.sys.Host, Jobs = Jobs.Manual, ui.WindowHost } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual, ui.WindowHost } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-icon-async")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -4047,7 +4044,7 @@ test "icons decode off-frame and upload outside draw" {
 }
 
 test "single file open runs off-frame with an opening status" {
-    provide { std.sys.Host, Jobs = Jobs.Manual } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-open-async")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -4093,8 +4090,473 @@ test "single file open runs off-frame with an opening status" {
     }
 }
 
+priv fn update_fixture_sha1(bytes: [u8]) -> str {
+    let digest = std.crypto.sha1(bytes)
+    let vals: Vec<u8> = []
+    for b in digest { vals.push(b) }
+    std.text.to_hex(vals)
+}
+
+priv fn write_executable_bytes(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv struct StaticUpdateFixture {
+    pub root: str
+    pub app_path: str
+    pub desktop_path: str
+    pub config_path: str
+    pub tools_dir: str
+    pub new_path: str
+    pub cfg: str
+    pub xdg: str
+    pub cache: str
+    pub new_len: u64
+    pub new_sha1: str
+    pub old_len: u64
+}
+
+priv fn setup_static_update_fixture(root: str) -> StaticUpdateFixture needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let cfg = std.path.join(root, "config")
+    let xdg = std.path.join(root, "xdg")
+    let cache = std.path.join(root, "cache")
+    let folder = std.path.join(root, "AppImages")
+    let tools_dir = std.path.join(root, "bin")
+    let fixture_dir = std.path.join(root, "fixture")
+    let apps_dir = std.path.join(xdg, "applications")
+    std.sys.Fs.make_dir_all(apps_dir)?
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.make_dir_all(std.path.join(cfg, "gearpulse"))?
+    std.sys.Fs.make_dir_all(tools_dir)?
+    std.sys.Fs.make_dir_all(fixture_dir)?
+    std.sys.Fs.make_dir_all(cache)?
+
+    let app_path = std.path.join(folder, "Demo.AppImage")
+    let old_bytes = fixture_appimage_bytes(2u8, [0x3eu8, 0x00u8])
+    let old_len = old_bytes.len()
+    write_executable_bytes(app_path, old_bytes.view_of())?
+    let desktop_path = std.path.join(apps_dir, "demo.desktop")
+    write_fixture_desktop(desktop_path, "Demo", app_path, "Old demo", "1.0.0")?
+
+    std.sys.write_text(
+        std.path.join(fixture_dir, "demo.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Demo Updated\nComment=Updated demo\nExec=/opt/demo --new %F\nIcon=demo\nX-AppImage-Version=2.0.0\n",
+    )?
+    std.sys.write_text(
+        std.path.join(fixture_dir, "demo.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#,
+    )?
+
+    write_script(std.path.join(tools_dir, "dwarfsck"), "#!/bin/sh\nexit 0\n")?
+    write_script(std.path.join(tools_dir, "7zz"), "#!/bin/sh\nexit 1\n")?
+    write_script(std.path.join(tools_dir, "update-desktop-database"), "#!/bin/sh\nexit 0\n")?
+    write_script(std.path.join(tools_dir, "ps"), "#!/bin/sh\nexit 0\n")?
+    let extract_template = r#"#!/bin/sh
+out=""
+for a in "$@"; do
+  case "$a" in
+    --output=*) out="${a#--output=}" ;;
+  esac
+done
+mkdir -p "$out"
+cp -a '__FIXTURE__/.' "$out"/
+exit 0
+"#
+    write_script(
+        std.path.join(tools_dir, "dwarfsextract"),
+        extract_template.replace("__FIXTURE__", fixture_dir),
+    )?
+
+    let new_bytes = fixture_appimage_bytes(2u8, [0x3eu8, 0x00u8])
+    new_bytes.push(0x5au8)
+    new_bytes.push(0xa5u8)
+    let new_len = new_bytes.len()
+    let new_sha1 = update_fixture_sha1(new_bytes.view_of())
+    let new_path = std.path.join(root, "new.bin")
+    std.sys.Fs.write(new_path, new_bytes)?
+
+    let config_path = std.path.join(std.path.join(cfg, "gearpulse"), "apps.json")
+    let options: Map<str, str> = Map.new()
+    options.insert("url", "https://updates.example.test/Demo.AppImage.zsync")
+    let config = gearpulse.core.get_app_config(config_path, app_path)
+    config.update_manager = .Some(gearpulse.core.UpdateManagerConfig {
+        manager: gearpulse.core.STATIC_MANAGER
+        options
+    })
+    gearpulse.core.set_app_config(config_path, app_path, config)?
+    StaticUpdateFixture {
+        root: root.clone()
+        app_path
+        desktop_path
+        config_path
+        tools_dir
+        new_path
+        cfg
+        xdg
+        cache
+        new_len
+        new_sha1
+        old_len
+    }
+}
+
+priv fn update_fixture_env(fx: StaticUpdateFixture) -> std.sys.EnvMap {
+    let path = "${fx.tools_dir}:/usr/bin:/bin"
+    std.sys.EnvMap.from([
+        ("HOME", fx.root.clone()),
+        ("XDG_CONFIG_HOME", fx.cfg.clone()),
+        ("XDG_DATA_HOME", fx.xdg.clone()),
+        ("XDG_CACHE_HOME", fx.cache.clone()),
+        ("PATH", path),
+    ]) ?? std.sys.EnvMap.empty()
+}
+
+priv fn update_fixture_state(fx: StaticUpdateFixture) -> State {
+    let app = gearpulse.core.AppEntry {
+        name: "Demo"
+        description: "Old demo"
+        file_path: fx.app_path.clone()
+        desktop_file_path: .Some(fx.desktop_path.clone())
+        version: .Some("1.0.0")
+        size: fx.old_len
+        status: .Installed
+        trusted: true
+        appimage_type: 2u8
+    }
+    State {
+        apps: [app]
+        host_arch: .X86_64
+        settings: gearpulse.core.Settings {
+            appimages_default_folder: std.path.join(fx.root, "AppImages")
+            block_unsafe_extractor: true
+        }
+    }
+}
+
+priv fn update_stub_for_fixture(fx: StaticUpdateFixture) -> http.ClientStubConfig needs { std.sys.Fs } fails { std.sys.IoError } {
+    let new_bytes = std.sys.Fs.read(fx.new_path)?
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Length", "${fx.new_len}") ?? ()
+    let zsync_body = "zsync: 0.6.2\nURL: https://updates.example.test/Demo.AppImage\nSHA-1: ${fx.new_sha1}\n\n"
+    let zsync = http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/Demo.AppImage.zsync" },
+        200u16,
+        zsync_body,
+    )
+    let binary = http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/Demo.AppImage" },
+        200u16,
+        headers,
+        new_bytes,
+    )
+    http.ClientStubConfig.empty().with_route(zsync).with_route(binary)
+}
+
+priv fn update_all_id() -> ui.Id {
+    ui.key("root").child("main").child("installed").child("toolbar").child("update_all")
+}
+
+priv fn multi_update_id() -> ui.Id {
+    ui.key("root").child("main").child("multi_update")
+}
+
+priv fn multi_update_cancel_id() -> ui.Id {
+    multi_update_id().child("update_cancel_row").child("cancel_multi_update_button")
+}
+
+priv fn multi_update_progress_id() -> ui.Id {
+    multi_update_id().child("update_progress_bar")
+}
+
+priv fn multi_update_row_id(index: u64) -> ui.Id {
+    multi_update_id().child("update_scroll").child("update_card").index(index)
+}
+
+test "check updates button shows checking then no updates found" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
+        let s = State { apps: sample_apps(), host_arch: .X86_64 }
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .CheckUpdates, mut cmds)
+        assert s.check_status is .Checking
+        assert s.check_job is .Some(_)
+        let w_checking = render(s, 700.0, 700.0)
+        let checking_texts = painted_texts(w_checking)
+        assert has_text(checking_texts, "Checking updates...")
+        assert !has_text(checking_texts, "Update all")
+
+        pump_manual_jobs(mut s, mut cmds)
+        assert s.check_status is .NoUpdates
+        assert s.check_job is .None
+        assert s.updates.len() == 0u64
+        let w_done = render(s, 700.0, 700.0)
+        let done_texts = painted_texts(w_done)
+        assert has_text(done_texts, "No updates found")
+        assert !has_text(done_texts, "Update all")
+        assert w_done.rect_of(check_updates_id()) is .Some(_)
+    }
+}
+
+test "check updates shows no connection and resets after the timer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-update-offline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fx = setup_static_update_fixture(dir.path())?
+        let offline_route = http.StubRoute.err(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Demo.AppImage.zsync" },
+            http.RequestError.Connect { detail: "updates.example.test: Network is unreachable" },
+        )
+        let stub = http.ClientStubConfig.empty().with_route(offline_route)
+        let env = update_fixture_env(fx)
+        provide { http.Client.Stub(stub), Jobs = Jobs.Manual } {
+            provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+                let s = update_fixture_state(fx)
+                let cmds = ui.Cmds.new<Msg>()
+                on(mut s, .CheckUpdates, mut cmds)
+                assert s.check_status is .Checking
+                let ran = Jobs.run_next()
+                assert ran
+                on(mut s, .PollJobs, mut cmds)
+                assert s.check_status is .NoConnection
+                assert s.check_job is .None
+                let w = render(s, 700.0, 700.0)
+                assert has_text(painted_texts(w), "No connection")
+
+                let reset_seq = 0u64
+                let reset_delay = 0u64
+                while !cmds.is_empty() {
+                    match cmds.pop() {
+                        .Some(.After { delay_ns, msg }) => match msg {
+                            .ResetCheckConnection { seq } => {
+                                reset_seq = seq
+                                reset_delay = delay_ns
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+                assert reset_seq == s.check_reset_seq
+                assert reset_delay == 3_000_000_000u64
+                let cmds2 = ui.Cmds.new<Msg>()
+                on(mut s, .ResetCheckConnection { seq: reset_seq - 1u64 }, mut cmds2)
+                assert s.check_status is .NoConnection
+                on(mut s, .ResetCheckConnection { seq: reset_seq }, mut cmds2)
+                assert s.check_status is .Idle
+                let w2 = render(s, 700.0, 700.0)
+                assert has_text(painted_texts(w2), "Check for updates")
+            }
+        }
+    }
+}
+
+test "check updates finds an update and update all installs it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-update-all")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fx = setup_static_update_fixture(dir.path())?
+        let stub = update_stub_for_fixture(fx)?
+        let env = update_fixture_env(fx)
+        let new_len = fx.new_len
+        let app_path = fx.app_path.clone()
+        let desktop_path = fx.desktop_path.clone()
+        provide { http.Client.Stub(stub), Jobs = Jobs.Manual } {
+            provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+                let s = update_fixture_state(fx)
+                let w = render(s, 700.0, 700.0)
+                w.input_with(mut s, .Activate { id: check_updates_id() }, draw, scene_on)
+                assert s.check_status is .Available
+                assert s.updates.contains(app_path.clone())
+                let w_available = render(s, 700.0, 700.0)
+                let available_texts = painted_texts(w_available)
+                assert has_text(available_texts, "Check for updates")
+                assert has_text(available_texts, "Update all")
+                assert w_available.rect_of(app_badge_id(0u64)) is .Some(_)
+                assert w_available.rect_of(check_updates_id().child("icon_slot").child("icon")) is .Some(_)
+                let .Some(update_ix) = w_available.slab.shown.find(update_all_id()) else { assert false; return }
+                assert w_available.slab.shown.style[update_ix].text_trim is .Cap
+
+                w_available.input_with(mut s, .Activate { id: update_all_id() }, draw, scene_on_deferred)
+                assert s.screen is .MultiUpdate
+                assert s.multi_update.items.len() == 1u64
+                assert s.multi_update.stage is .Running { .. }
+                assert Jobs.pending() == 1u64
+                let w_running = render(s, 700.0, 700.0)
+                let running_texts = painted_texts(w_running)
+                assert has_text(running_texts, "Updating 1 of 1 (0%)...")
+                assert has_text(running_texts, "Cancel update")
+                assert has_text(running_texts, "Demo")
+                assert w_running.rect_of(multi_update_progress_id()) is .Some(_)
+                assert w_running.rect_of(multi_update_cancel_id()) is .Some(_)
+                assert w_running.rect_of(multi_update_row_id(0u64)) is .Some(_)
+                let .Some(row_ix) = w_running.slab.shown.find(multi_update_row_id(0u64)) else { assert false; return }
+                assert w_running.slab.shown.style[row_ix].opacity < 0.6
+
+                let cmds = ui.Cmds.new<Msg>()
+                on(mut s, .MultiUpdateProgress { percent: 42u8 }, mut cmds)
+                assert multi_update_fraction(s) > 0.4 && multi_update_fraction(s) < 0.45
+                let w_progress = render(s, 700.0, 700.0)
+                assert has_text(painted_texts(w_progress), "42%")
+
+                pump_manual_jobs(mut s, mut cmds)
+                assert s.screen is .Installed
+                assert s.history.len() == 0u64
+                assert modal_error_message(s) == ""
+                assert s.multi_update.stage is .Idle
+                assert s.multi_update.items.len() == 0u64
+                assert s.updates.len() == 0u64
+                assert s.check_status is .Idle
+                assert s.update_jobs.len() == 0u64
+                assert s.apps[0u64].name == "Demo Updated"
+                assert s.apps[0u64].version == .Some("2.0.0")
+                assert s.apps[0u64].status is .Installed
+                let app_bytes = std.sys.Fs.read(app_path)?
+                assert app_bytes.len() == new_len
+                assert std.sys.Fs.read_text(desktop_path)?.contains("X-AppImage-Version=2.0.0")
+                assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Updated 1 app"
+                assert s.modal is .None
+                let w_done = render(s, 700.0, 700.0)
+                let done_texts = painted_texts(w_done)
+                assert has_text(done_texts, "Check for updates")
+                assert !has_text(done_texts, "Update all")
+            }
+        }
+    }
+}
+
+test "multi update cancel leaves the app intact and returns to installed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-update-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fx = setup_static_update_fixture(dir.path())?
+        let stub = update_stub_for_fixture(fx)?
+        let env = update_fixture_env(fx)
+        let old_len = fx.old_len
+        let app_path = fx.app_path.clone()
+        provide { http.Client.Stub(stub), Jobs = Jobs.Manual } {
+            provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+                let s = update_fixture_state(fx)
+                s.updates.insert(app_path.clone())
+                let w = render(s, 700.0, 700.0)
+                w.input_with(mut s, .Activate { id: update_all_id() }, draw, scene_on_deferred)
+                assert s.screen is .MultiUpdate
+                assert Jobs.pending() == 1u64
+                let w_multi = render(s, 700.0, 700.0)
+                w_multi.input_with(mut s, .Activate { id: multi_update_cancel_id() }, draw, scene_on_deferred)
+                match s.multi_update.stage {
+                    .Running { progress } => {
+                        match progress.job {
+                            .Some(job) => assert job.is_cancelling()
+                            .None => assert false
+                        }
+                    }
+                    .Idle => assert false
+                }
+                let w_cancelling = render(s, 700.0, 700.0)
+                assert has_text(painted_texts(w_cancelling), "Cancelling...")
+                let cmds = ui.Cmds.new<Msg>()
+                pump_manual_jobs(mut s, mut cmds)
+                assert s.screen is .Installed
+                assert s.multi_update.stage is .Idle
+                assert s.multi_update.items.len() == 0u64
+                assert s.update_jobs.len() == 0u64
+                assert s.updates.contains(app_path.clone())
+                assert std.sys.Fs.read(app_path)?.len() == old_len
+                assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Update cancelled"
+                assert s.modal is .None
+            }
+        }
+    }
+}
+
+test "multi update skips apps that are running" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-update-running")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fx = setup_static_update_fixture(dir.path())?
+        let stub = update_stub_for_fixture(fx)?
+        let env = update_fixture_env(fx)
+        let old_len = fx.old_len
+        let app_path = fx.app_path.clone()
+        let ps_path = std.path.join(fx.tools_dir, "ps")
+        provide { http.Client.Stub(stub), Jobs = Jobs.Manual } {
+            provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+                std.sys.Fs.remove(ps_path) ?? ()
+                write_script(ps_path, "#!/bin/sh\nprintf '%s\\n' '${app_path}'\n")?
+                let s = update_fixture_state(fx)
+                s.updates.insert(app_path.clone())
+                let w = render(s, 700.0, 700.0)
+                w.input_with(mut s, .Activate { id: update_all_id() }, draw, scene_on_deferred)
+                assert Jobs.pending() == 1u64
+                let cmds = ui.Cmds.new<Msg>()
+                pump_manual_jobs(mut s, mut cmds)
+                assert s.screen is .Installed
+                assert s.multi_update.stage is .Idle
+                assert s.multi_update.items.len() == 0u64
+                assert s.updates.contains(app_path.clone())
+                assert std.sys.Fs.read(app_path)?.len() == old_len
+                assert modal_error_message(s) == ""
+                assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "No apps were updated"
+                assert s.modal is .None
+            }
+        }
+    }
+}
+
+test "details update installs an update and refreshes app details" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-details-update")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fx = setup_static_update_fixture(dir.path())?
+        let stub = update_stub_for_fixture(fx)?
+        let env = update_fixture_env(fx)
+        let new_len = fx.new_len
+        let app_path = fx.app_path.clone()
+        provide { http.Client.Stub(stub), Jobs = Jobs.Manual } {
+            provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+                let s = update_fixture_state(fx)
+                s.screen = .Details
+                s.details = .Installed { index: 0u64, drafts: DetailsDrafts {} }
+                s.updates.insert(app_path.clone())
+                let w = render(s, 700.0, 700.0)
+                w.input_with(mut s, .Activate { id: details_update_id() }, draw, scene_on_deferred)
+                assert s.apps[0u64].status is .Updating
+                assert update_percent_of(s) == 0u8
+                assert Jobs.pending() == 1u64
+                let cmds = ui.Cmds.new<Msg>()
+                on(mut s, .UpdateProgress { index: 0u64, percent: 42u8 }, mut cmds)
+                let w_progress = render(s, 700.0, 700.0)
+                assert has_text(painted_texts(w_progress), "42 %")
+                pump_manual_jobs(mut s, mut cmds)
+                assert s.screen is .Details
+                assert modal_error_message(s) == ""
+                assert s.apps[0u64].name == "Demo Updated"
+                assert s.apps[0u64].version == .Some("2.0.0")
+                assert s.apps[0u64].status is .Installed
+                assert s.update is .None
+                assert s.update_jobs.len() == 0u64
+                assert s.updates.len() == 0u64
+                assert std.sys.Fs.read(app_path)?.len() == new_len
+                assert drafts_of(s).version.text == "2.0.0"
+                assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Updated Demo Updated"
+                assert s.modal is .None
+            }
+        }
+    }
+}
+
 test "live jobs use threads, report completion and cancel helper processes" {
-    provide { std.sys.Host, std.sys.Threads.Live } {
+    provide {
+        std.sys.Host
+        std.sys.Threads.Live
+        std.tasks.PoolTasks
+        tls.awslc.Sys
+        http.DnsLookup
+    } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-live-jobs")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
