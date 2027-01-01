@@ -1,0 +1,328 @@
+namespace gearpulse.core
+
+@derive(Copy, Eq, Show)
+pub enum UpdateFailure {
+    NotInstalled
+    NoSource
+    UnsupportedManager
+    InvalidSource
+    Unavailable
+    Running
+    Download
+    InvalidDownload
+    Extract
+    Install
+    Cancelled
+}
+
+@derive(Eq, Show)
+pub struct UpdateError {
+    pub failure: UpdateFailure
+    pub message: str
+}
+
+pub enum UpdatePlan {
+    Static {
+        source: StaticSource
+        update: StaticUpdate
+    }
+    Github {
+        update: GithubUpdate
+    }
+}
+
+pub enum UpdateCheck {
+    Available(UpdatePlan)
+    UpToDate
+    Unavailable { message: str }
+}
+
+pub enum UpdateOutcome {
+    Updated(AppEntry)
+    UpToDate
+}
+
+@derive(Copy, Eq, Show)
+pub struct UpdateOptions {
+    pub allow_running: bool = false
+}
+
+@derive(Eq, Show)
+pub struct UpdateTools {
+    pub extract_tools: ExtractTools = ExtractTools {}
+    pub install_tools: InstallTools = InstallTools {}
+    pub launch_tools: LaunchTools = LaunchTools {}
+    pub http_options: HttpOptions = HttpOptions {}
+    pub extraction_root: str = ""
+    pub host_arch: Arch = .Unknown
+}
+
+priv enum UpdateSource {
+    Static(StaticSource)
+    Github(GithubSource)
+}
+
+pub fn check_app_update(
+    entry: AppEntry,
+    config_path: str,
+    http_options: HttpOptions,
+    host_arch: Arch,
+    cancel: CancelFlag,
+) -> UpdateCheck needs { http.Client, std.sys.Fs } fails { UpdateError } {
+    if entry.status != .Installed || entry.file_path.is_empty() {
+        fail UpdateError { failure: .NotInstalled, message: "App is not installed: ${entry.file_path}" }
+    }
+    if cancel.is_cancelled() {
+        fail UpdateError { failure: .Cancelled, message: "Cancelled" }
+    }
+    let source = resolve_update_source(entry, config_path)?
+    match source {
+        .Static(static_source) => {
+            let update = check_static_update(entry.file_path, static_source, http_options, cancel) catch {
+                err => fail update_error_from_http(move err)
+            }
+            match update {
+                .Some(found) => UpdateCheck.Available(.Static {
+                    source: static_source
+                    update: found
+                })
+                .None => UpdateCheck.UpToDate
+            }
+        }
+        .Github(github_source) => {
+            let check = check_github_update(entry.file_path, github_source, http_options, host_arch, cancel) catch {
+                err => fail update_error_from_github(move err)
+            }
+            match check {
+                .Update(found) => UpdateCheck.Available(.Github { update: found })
+                .UpToDate => UpdateCheck.UpToDate
+                .Unavailable(reason) => UpdateCheck.Unavailable { message: reason.message }
+            }
+        }
+    }
+}
+
+pub fn update_app_cancel(
+    move entry: AppEntry,
+    settings: Settings,
+    options: UpdateOptions,
+    on_progress: (u64, Option<u64>) -> (),
+    cancel: CancelFlag,
+) -> UpdateOutcome needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UpdateError } {
+    let paths = InstallPaths {
+        appimages_dir: expand_tilde(settings.appimages_default_folder)
+        applications_dir: applications_dir()
+        apps_config_path: apps_config_path()
+    }
+    let tools = UpdateTools {
+        extract_tools: ExtractTools {}
+        install_tools: InstallTools {}
+        launch_tools: LaunchTools {}
+        http_options: HttpOptions {}
+        extraction_root: default_extraction_root()
+        host_arch: host_arch()
+    }
+    update_app_with_cancel(move entry, settings, options, paths, tools, on_progress, cancel)?
+}
+
+pub fn update_app_with_cancel(
+    move entry: AppEntry,
+    settings: Settings,
+    options: UpdateOptions,
+    paths: InstallPaths,
+    tools: UpdateTools,
+    on_progress: (u64, Option<u64>) -> (),
+    cancel: CancelFlag,
+) -> UpdateOutcome needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UpdateError } {
+    if entry.status != .Installed || entry.file_path.is_empty() {
+        fail UpdateError { failure: .NotInstalled, message: "App is not installed: ${entry.file_path}" }
+    }
+    if cancel.is_cancelled() {
+        fail UpdateError { failure: .Cancelled, message: "Cancelled" }
+    }
+    if !options.allow_running && is_app_running_with(entry, tools.launch_tools) is .Some(true) {
+        let app_label = if entry.name.is_empty() { entry.file_path.clone() } else { entry.name.clone() }
+        fail UpdateError {
+            failure: .Running
+            message: "${app_label} is running, please close it before proceeding with the update"
+        }
+    }
+    let check = check_app_update(entry, paths.apps_config_path, tools.http_options, tools.host_arch, cancel)?
+    let plan = match check {
+        .Available(found) => found
+        .UpToDate => return UpdateOutcome.UpToDate
+        .Unavailable { message } => fail UpdateError { failure: .Unavailable, message }
+    }
+    let downloaded = download_update_plan(move plan, tools, on_progress, cancel)?
+    let downloaded_path = downloaded.path.clone()
+    defer remove_download_quiet(downloaded_path)
+    if cancel.is_cancelled() {
+        fail UpdateError { failure: .Cancelled, message: "Cancelled" }
+    }
+    if !can_install_file(downloaded_path) {
+        fail invalid_download_error()
+    }
+    let base = create_list_element_from_file(downloaded_path) catch {
+        std.sys.IoError { .. } => fail invalid_download_error()
+        UnsupportedFile { .. } => fail invalid_download_error()
+    }
+    base.name = entry.name.clone()
+    base.description = entry.description.clone()
+    base.terminal = entry.terminal
+
+    let extraction_root = if tools.extraction_root.is_empty() {
+        default_extraction_root()
+    } else {
+        tools.extraction_root.clone()
+    }
+    if cancel.is_cancelled() {
+        fail UpdateError { failure: .Cancelled, message: "Cancelled" }
+    }
+    std.sys.Fs.make_dir_all(extraction_root) catch {
+        std.sys.IoError { .. } => fail UpdateError { failure: .Extract, message: "Cannot create extraction folder: ${extraction_root}" }
+    }
+    let meta = extract_metadata_with_cancel(
+        downloaded_path,
+        extraction_root,
+        settings.block_unsafe_extractor,
+        tools.extract_tools,
+        cancel,
+    ) catch {
+        err => fail update_error_from_extract(move err)
+    }
+    let cache_dir = meta.cache_dir.clone()
+    defer remove_cache_quiet(cache_dir)
+    let prepared = apply_extracted_metadata(move base, move meta)
+    if cancel.is_cancelled() {
+        fail UpdateError { failure: .Cancelled, message: "Cancelled" }
+    }
+    let install_options = InstallOptions {
+        source: .Update { previous: entry }
+    }
+    let updated = install_app_with_cancel(
+        move prepared,
+        settings,
+        move install_options,
+        paths,
+        tools.install_tools,
+        cancel,
+    ) catch {
+        err => fail update_error_from_install(move err)
+    }
+    UpdateOutcome.Updated(updated)
+}
+
+priv fn download_update_plan(
+    move plan: UpdatePlan,
+    tools: UpdateTools,
+    on_progress: (u64, Option<u64>) -> (),
+    cancel: CancelFlag,
+) -> DownloadedFile needs { http.Client, std.sys.Fs, std.sys.Env } fails { UpdateError } {
+    match move plan {
+        .Static { source, .. } => download_static_update(source, tools.http_options, on_progress, cancel) catch {
+            err => fail update_error_from_http(move err)
+        }
+        .Github { update } => download_github_update(update, tools.http_options, on_progress, cancel) catch {
+            err => fail update_error_from_github(move err)
+        }
+    }
+}
+
+priv fn resolve_update_source(entry: AppEntry, config_path: str) -> UpdateSource needs { std.sys.Fs } fails { UpdateError } {
+    let config = get_app_config(config_path, entry.file_path)
+    match config.update_manager {
+        .Some(saved) => {
+            if !saved.manager.is_empty() && find_update_manager(saved.manager) is .Some(_) {
+                return update_source_from_config(saved)?
+            }
+        }
+        .None => {}
+    }
+    if detect_embedded_source(entry.file_path) is .Some(embedded) {
+        return update_source_from_embedded(embedded)?
+    }
+    fail UpdateError { failure: .NoSource, message: "No update method was found for this AppImage" }
+}
+
+priv fn update_source_from_config(config: UpdateManagerConfig) -> UpdateSource fails { UpdateError } {
+    if config.manager == STATIC_MANAGER {
+        let normalized = validate_update_config(STATIC_MANAGER, config.options) catch {
+            err => fail update_error_from_config(move err)
+        }
+        let raw_url = normalized.options.lookup_str("url") ?? ""
+        let url = raw_url.trim().clone()
+        return .Static(StaticSource { url, embedded: false })
+    }
+    if config.manager == GITHUB_MANAGER {
+        let source = github_source_from_config(config) catch {
+            err => fail update_error_from_config(move err)
+        }
+        return .Github(source)
+    }
+    fail unsupported_manager_error(config.manager)
+}
+
+priv fn update_source_from_embedded(embedded: EmbeddedSource) -> UpdateSource fails { UpdateError } {
+    if embedded.manager == STATIC_MANAGER {
+        if static_source_from_embedded(embedded.embedded) is .Some(source) {
+            return .Static(source)
+        }
+    } else if embedded.manager == GITHUB_MANAGER {
+        if github_source_from_embedded(embedded.embedded) is .Some(source) {
+            return .Github(source)
+        }
+    } else {
+        fail unsupported_manager_error(embedded.manager)
+    }
+    fail UpdateError { failure: .InvalidSource, message: "Invalid embedded update source" }
+}
+
+priv fn unsupported_manager_error(manager: str) -> UpdateError {
+    UpdateError {
+        failure: .UnsupportedManager
+        message: "Update manager ${manager} is not implemented yet"
+    }
+}
+
+priv fn invalid_download_error() -> UpdateError {
+    UpdateError {
+        failure: .InvalidDownload
+        message: "The downloaded file is not a valid AppImage, please check if the provided URL is correct"
+    }
+}
+
+priv fn update_error_from_http(move err: HttpError) -> UpdateError {
+    let failure: UpdateFailure = if err.kind is .Cancelled { .Cancelled } else { .Download }
+    UpdateError { failure, message: err.message }
+}
+
+priv fn update_error_from_github(move err: GithubError) -> UpdateError {
+    let failure: UpdateFailure = match err.failure {
+        .Cancelled => .Cancelled
+        .InvalidSource => .InvalidSource
+        _ => .Download
+    }
+    UpdateError { failure, message: err.message }
+}
+
+priv fn update_error_from_config(move err: UpdateConfigError) -> UpdateError {
+    UpdateError { failure: .InvalidSource, message: err.message }
+}
+
+priv fn update_error_from_extract(move err: ExtractError) -> UpdateError {
+    let failure: UpdateFailure = if err.failure is .Cancelled { .Cancelled } else { .Extract }
+    UpdateError { failure, message: err.message }
+}
+
+priv fn update_error_from_install(move err: InstallError) -> UpdateError {
+    let failure: UpdateFailure = if err.failure is .Cancelled { .Cancelled } else { .Install }
+    UpdateError { failure, message: err.message }
+}
+
+priv fn remove_download_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn remove_cache_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) ?? ()
+}

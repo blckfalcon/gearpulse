@@ -1,0 +1,1040 @@
+namespace gearpulse.core
+
+priv fn up_write_exec(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+}
+
+priv fn up_appimage_bytes(marker: u8, extra: u64) -> Vec<u8> {
+    let raw: [u8; 64] = [0u8; 64]
+    raw[0] = 0x7fu8
+    raw[1] = 0x45u8
+    raw[2] = 0x4cu8
+    raw[3] = 0x46u8
+    raw[4] = 2u8
+    raw[5] = 1u8
+    raw[8] = 0x41u8
+    raw[9] = 0x49u8
+    raw[10] = 2u8
+    raw[18] = 0x3eu8
+    raw[19] = 0x00u8
+    raw[32] = marker
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 64u64 {
+        out.push(raw[i])
+        i += 1u64
+    }
+    let k = 0u64
+    while k < extra {
+        out.push(0u8)
+        k += 1u64
+    }
+    out
+}
+
+priv fn up_write_appimage(path: str, marker: u8, extra: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = up_appimage_bytes(marker, extra)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn up_marker(path: str) -> u8 needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 0u8 }
+    if bytes.len() <= 32u64 { return 0u8 }
+    bytes[32]
+}
+
+priv fn up_sha1_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha1(bytes)
+    let vals: Vec<u8> = []
+    for b in digest {
+        vals.push(b)
+    }
+    std.text.to_hex(vals)
+}
+
+priv fn up_length_headers(length: u64) -> http.ClientHeaders {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("Content-Length", std.text.show(length)) ?? ()
+    headers
+}
+
+priv fn up_env(root: str) -> std.sys.EnvMap {
+    let cache = std.path.join(root, "cache")
+    std.sys.EnvMap.from([
+        ("HOME", root.clone()),
+        ("XDG_CACHE_HOME", cache),
+    ]) ?? std.sys.EnvMap.empty()
+}
+
+priv fn up_downloads_dir(root: str) -> str {
+    let cache = std.path.join(root, "cache")
+    std.path.join(std.path.join(cache, "gearpulse"), "tmp/downloads")
+}
+
+priv fn up_dir_empty(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return true }
+    if !exists { return true }
+    let listing = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return false }
+    listing.len() == 0u64
+}
+
+priv fn up_paths(root: str) -> InstallPaths {
+    InstallPaths {
+        appimages_dir: std.path.join(root, "AppImages")
+        applications_dir: std.path.join(std.path.join(root, ".local/share"), "applications")
+        apps_config_path: std.path.join(std.path.join(root, ".config/gearpulse"), "apps.json")
+    }
+}
+
+priv fn up_settings(paths: InstallPaths) -> Settings {
+    Settings {
+        appimages_default_folder: paths.appimages_dir.clone()
+        move_appimage_on_integration: false
+        block_unsafe_extractor: true
+    }
+}
+
+priv fn up_static_manager(url: str) -> UpdateManagerConfig {
+    let options: Map<str, str> = Map.new()
+    options.insert("url", url.clone())
+    UpdateManagerConfig {
+        manager: STATIC_MANAGER
+        options
+    }
+}
+
+priv fn up_github_manager(repo: str, filename: str) -> UpdateManagerConfig {
+    let options: Map<str, str> = Map.new()
+    options.insert("repo", repo.clone())
+    options.insert("repo_filename", filename.clone())
+    options.insert("allow_prereleases", "false")
+    UpdateManagerConfig {
+        manager: GITHUB_MANAGER
+        options
+    }
+}
+
+priv fn up_set_manager(config_path: str, app_path: str, manager: UpdateManagerConfig) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let config = get_app_config(config_path, app_path)
+    config.update_manager = .Some(manager.clone())
+    set_app_config(config_path, app_path, config)?
+}
+
+priv fn up_stub_prelude(name: str, log_path: str) -> str {
+    let template = r#"#!/bin/sh
+echo '__NAME__' >> '__LOG__'
+for a in "$@"; do
+  echo "$a" >> '__LOG__'
+done
+"#
+    template.replace("__NAME__", name).replace("__LOG__", log_path)
+}
+
+priv fn up_write_success_tool(path: str, name: str, log_path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = up_stub_prelude(name, log_path)
+    text.push("exit 0\n")
+    up_write_exec(path, text)?
+}
+
+priv fn up_write_fail_tool(path: str, name: str, log_path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = up_stub_prelude(name, log_path)
+    text.push("exit 1\n")
+    up_write_exec(path, text)?
+}
+
+priv fn up_write_dwarfsextract_stub(path: str, log_path: str, fixture: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = up_stub_prelude("dwarfsextract", log_path)
+    let template = r#"out=""
+for a in "$@"; do
+  case "$a" in
+    --output=*) out="${a#--output=}" ;;
+  esac
+done
+mkdir -p "$out"
+cp -a '__FIXTURE__/.' "$out"/
+exit 0
+"#
+    text.push(template.replace("__FIXTURE__", fixture))
+    up_write_exec(path, text)?
+}
+
+priv fn up_extract_tools_in(dir: str) -> ExtractTools {
+    ExtractTools {
+        dwarfsck: std.path.join(dir, "dwarfsck")
+        dwarfsextract: std.path.join(dir, "dwarfsextract")
+        sevenzip: std.path.join(dir, "7zz")
+        get_appimage_offset: std.path.join(dir, "get_appimage_offset")
+        unsquashfs: std.path.join(dir, "unsquashfs")
+    }
+}
+
+priv fn up_good_extract_tools(root: str, tag: str, fixture: str) -> ExtractTools needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tools_dir = std.path.join(root, "extract-tools-${tag}")
+    std.sys.Fs.make_dir_all(tools_dir)?
+    let tools = up_extract_tools_in(tools_dir)
+    let log = std.path.join(root, "extract-${tag}.log")
+    up_write_success_tool(tools.dwarfsck, "dwarfsck", log)?
+    up_write_dwarfsextract_stub(tools.dwarfsextract, log, fixture)?
+    up_write_fail_tool(tools.sevenzip, "7zz", log)?
+    up_write_fail_tool(tools.get_appimage_offset, "get_appimage_offset", log)?
+    up_write_fail_tool(tools.unsquashfs, "unsquashfs", log)?
+    tools
+}
+
+priv fn up_failing_extract_tools(root: str, tag: str) -> ExtractTools needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tools_dir = std.path.join(root, "extract-tools-${tag}")
+    std.sys.Fs.make_dir_all(tools_dir)?
+    let tools = up_extract_tools_in(tools_dir)
+    let log = std.path.join(root, "extract-${tag}.log")
+    up_write_fail_tool(tools.dwarfsck, "dwarfsck", log)?
+    up_write_fail_tool(tools.dwarfsextract, "dwarfsextract", log)?
+    up_write_fail_tool(tools.sevenzip, "7zz", log)?
+    up_write_fail_tool(tools.get_appimage_offset, "get_appimage_offset", log)?
+    up_write_fail_tool(tools.unsquashfs, "unsquashfs", log)?
+    tools
+}
+
+priv fn up_write_fixture(fixture: str, name: str, comment: str, version: str, desktop_exec: str, icon_ext: str, icon_marker: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(fixture)?
+    let desktop_text = std.text.Builder.with_capacity(192u64)
+    desktop_text.push_str("[Desktop Entry]\nType=Application\nName=")
+    desktop_text.push_str(encode_desktop_value(name))
+    desktop_text.push_str("\nComment=")
+    desktop_text.push_str(encode_desktop_value(comment))
+    desktop_text.push_str("\nExec=")
+    desktop_text.push_str(encode_desktop_value(desktop_exec))
+    desktop_text.push_str("\nIcon=demo\nTerminal=false\n")
+    if !version.is_empty() {
+        desktop_text.push_str("X-AppImage-Version=")
+        desktop_text.push_str(encode_desktop_value(version))
+        desktop_text.push_str("\n")
+    }
+    std.sys.write_text(std.path.join(fixture, "demo.desktop"), desktop_text.finish())?
+    if icon_ext == "svg" {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- ${icon_marker} --></svg>"
+        std.sys.write_text(std.path.join(fixture, "demo.svg"), svg)?
+    } else {
+        let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+        std.sys.Fs.write(std.path.join(fixture, "demo.png"), png)?
+    }
+}
+
+priv fn up_prepared(root: str, tag: str, source: str, icon_ext: str, icon_marker: str) -> AppEntry needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cache = std.path.join(root, "cache-${tag}")
+    std.sys.Fs.make_dir_all(cache)?
+    let desktop_text = std.text.Builder.with_capacity(192u64)
+    desktop_text.push_str("[Desktop Entry]\nType=Application\nName=Demo\nComment=Old Demo comment\nExec=env FOO=bar /opt/demo --old %F\nIcon=demo\nTerminal=false\nX-Custom-Key=keep me\nX-AppImage-Version=1.0.0\n")
+    std.sys.write_text(std.path.join(cache, "app.desktop"), desktop_text.finish())?
+    let icon_path = std.path.join(cache, "icon.${icon_ext}")
+    if icon_ext == "svg" {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- ${icon_marker} --></svg>"
+        std.sys.write_text(icon_path, svg)?
+    } else {
+        let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+        std.sys.Fs.write(icon_path, png)?
+    }
+    AppEntry {
+        name: "Demo"
+        description: "Old Demo comment"
+        file_path: source.clone()
+        desktop_file_path: .Some(std.path.join(cache, "app.desktop"))
+        icon_path: .Some(icon_path.clone())
+        version: .Some("1.0.0")
+        size: 64u64
+        arch: .X86_64
+        status: .NotInstalled
+        trusted: true
+        terminal: false
+        appimage_type: 2u8
+    }
+}
+
+priv fn up_install_initial(root: str, paths: InstallPaths, settings: Settings, install_tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, InstallError } {
+    let source = std.path.join(root, "Demo-1.AppImage")
+    up_write_appimage(source, 1u8, 0u64)?
+    let entry = up_prepared(root, "initial", source, "svg", "old-icon")?
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    install_app_with_cancel(move entry, settings, InstallOptions {}, paths, install_tools, flag)?
+}
+
+priv fn up_install_tools(root: str) -> InstallTools {
+    InstallTools { update_desktop_database: std.path.join(root, "missing-update-desktop-database") }
+}
+
+priv fn up_tools(root: str, extract_tools: ExtractTools, extraction_root: str, launch_tools: LaunchTools) -> UpdateTools {
+    UpdateTools {
+        extract_tools: extract_tools.clone()
+        install_tools: up_install_tools(root)
+        launch_tools: launch_tools.clone()
+        http_options: HttpOptions {}
+        extraction_root: extraction_root.clone()
+        host_arch: .X86_64
+    }
+}
+
+priv fn up_launch_tools_missing(root: str) -> LaunchTools {
+    LaunchTools { ps: std.path.join(root, "missing-ps") }
+}
+
+priv fn up_update(
+    move entry: AppEntry,
+    settings: Settings,
+    options: UpdateOptions,
+    paths: InstallPaths,
+    tools: UpdateTools,
+    cancel: CancelFlag,
+) -> UpdateOutcome needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UpdateError } {
+    update_app_with_cancel(move entry, settings, options, paths, tools, { _, _ => () }, cancel)?
+}
+
+priv fn up_update_error(
+    move entry: AppEntry,
+    settings: Settings,
+    options: UpdateOptions,
+    paths: InstallPaths,
+    tools: UpdateTools,
+    cancel: CancelFlag,
+) -> UpdateError needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    try {
+        let _ = update_app_with_cancel(move entry, settings, options, paths, tools, { _, _ => () }, cancel)?
+        UpdateError { failure: .NotInstalled, message: "expected update failure" }
+    } catch {
+        err => err
+    }
+}
+
+priv fn up_updated(move outcome: UpdateOutcome) -> AppEntry {
+    match move outcome {
+        .Updated(entry) => entry
+        .UpToDate => {
+            assert false
+            AppEntry { name: "", file_path: "" }
+        }
+    }
+}
+
+priv fn up_is_up_to_date(move outcome: UpdateOutcome) -> bool {
+    match move outcome {
+        .UpToDate => true
+        .Updated(_) => false
+    }
+}
+
+priv fn up_check_error(
+    entry: AppEntry,
+    config_path: str,
+    cancel: CancelFlag,
+) -> UpdateError needs { http.Client, std.sys.Fs } {
+    try {
+        let _ = check_app_update(entry, config_path, HttpOptions {}, .X86_64, cancel)?
+        UpdateError { failure: .NotInstalled, message: "expected check failure" }
+    } catch {
+        err => err
+    }
+}
+
+priv fn up_github_release_json(tag: str, asset_name: str, asset_url: str, size: u64) -> str {
+    let out = std.text.Builder.with_capacity(256u64)
+    out.push_str("{\"tag_name\":\"")
+    out.push_str(tag)
+    out.push_str("\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"")
+    out.push_str(asset_name)
+    out.push_str("\",\"browser_download_url\":\"")
+    out.push_str(asset_url)
+    out.push_str("\",\"size\":")
+    out.push_u64(size)
+    out.push_str("}]}")
+    out.finish()
+}
+
+priv fn up_elf_with_section(info: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_byte(0x7fu8)
+    b.push_byte(0x45u8)
+    b.push_byte(0x4cu8)
+    b.push_byte(0x46u8)
+    b.push_byte(binfmt.ELF_CLASS64)
+    b.push_byte(binfmt.ELF_DATA_2LSB)
+    b.push_byte(binfmt.ELF_VERSION_CURRENT)
+    b.push_byte(0u8)
+    b.push_byte(0x41u8)
+    b.push_byte(0x49u8)
+    b.push_byte(2u8)
+    while b.len() < 64u64 {
+        b.push_byte(0u8)
+    }
+    let names_off = b.len()
+    b.push_byte(0u8)
+    let info_name = b.len() - names_off
+    b.push_str(".upd_info")
+    b.push_byte(0u8)
+    let shstr_name = b.len() - names_off
+    b.push_str(".shstrtab")
+    b.push_byte(0u8)
+    let names_len = b.len() - names_off
+    let info_off = b.len()
+    b.push_str(info)
+    while b.len() - info_off < 64u64 {
+        b.push_byte(0u8)
+    }
+    let info_size = b.len() - info_off
+    let table_off = b.len()
+    let section_count = 3u64
+    let t = 0u64
+    while t < section_count * 64u64 {
+        b.push_byte(0u8)
+        t += 1u64
+    }
+    let shstr_index = section_count - 1u64
+    b.put_u64_le(40u64, table_off)
+    b.put_u16_le(58u64, 64u16)
+    b.put_u16_le(60u64, section_count.to_u16())
+    b.put_u16_le(62u64, shstr_index.to_u16())
+    let shstr_hdr = table_off + shstr_index * 64u64
+    b.put_u32_le(shstr_hdr, shstr_name.to_u32())
+    b.put_u32_le(shstr_hdr + 4u64, 3u32)
+    b.put_u64_le(shstr_hdr + 24u64, names_off)
+    b.put_u64_le(shstr_hdr + 32u64, names_len)
+    b.put_u64_le(shstr_hdr + 48u64, 1u64)
+    let info_hdr = table_off + 64u64
+    b.put_u32_le(info_hdr, info_name.to_u32())
+    b.put_u32_le(info_hdr + 4u64, 1u32)
+    b.put_u64_le(info_hdr + 24u64, info_off)
+    b.put_u64_le(info_hdr + 32u64, info_size)
+    b.put_u64_le(info_hdr + 48u64, 1u64)
+    b.into_vec()
+}
+
+test "update pipeline installs static update and preserves customizations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-pipeline-static")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let env = up_env(root)
+        let paths = up_paths(root)
+        let settings = up_settings(paths)
+        let install_tools = up_install_tools(root)
+        let initial = up_install_initial(root, paths, settings, install_tools)?
+        let dest_app = initial.file_path.clone()
+        let dest_desktop = (initial.desktop_file_path ?? "").clone()
+        let dest_icon = (initial.icon_path ?? "").clone()
+        let entry = update_exec_arguments(initial, r#"--custom "two words""#)?
+        let entry = update_env_variables(entry, ["FOO=bar", "EXTRA=1", "DESKTOPINTEGRATION=1"])?
+
+        let options: Map<str, str> = Map.new()
+        options.insert("url", "https://updates.example.test/Demo.AppImage")
+        let config = get_app_config(paths.apps_config_path, dest_app)
+        config.website = "https://example.com/demo"
+        config.folder = "/srv/apps"
+        config.update_manager = .Some(UpdateManagerConfig { manager: STATIC_MANAGER, options })
+        set_app_config(paths.apps_config_path, dest_app, config)?
+
+        let fixture = std.path.join(root, "fixture-v2")
+        up_write_fixture(fixture, "Demo Renamed", "New comment", "2.0.0", "/opt/demo --new %F %U", "svg", "new-icon")?
+        let extract_tools = up_good_extract_tools(root, "v2", fixture)?
+        let extraction_root = std.path.join(root, "extract-v2")
+        let new_bytes = up_appimage_bytes(2u8, 32u64)
+        let new_len = new_bytes.len()
+        let head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Demo.AppImage" },
+            200u16,
+            up_length_headers(new_len),
+            [],
+        )
+        let get = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Demo.AppImage" },
+            200u16,
+            up_length_headers(new_len),
+            move new_bytes,
+        )
+        let stub = http.ClientStubConfig.empty().with_route(head).with_route(get)
+
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { http.Client.Stub(stub) } {
+                let tools = up_tools(root, extract_tools, extraction_root, up_launch_tools_missing(root))
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let updated = up_updated(up_update(move entry, settings, UpdateOptions {}, paths, tools, flag)?)
+                assert updated.name == "Demo Renamed"
+                assert updated.description == "New comment"
+                assert updated.version == .Some("2.0.0")
+                assert updated.file_path == dest_app
+                assert updated.desktop_file_path == .Some(dest_desktop.clone())
+                assert updated.icon_path == .Some(dest_icon.clone())
+                assert updated.status == .Installed
+                assert updated.size == new_len
+                assert up_marker(dest_app) == 2u8
+                assert std.sys.Fs.read_text(dest_icon)?.contains("new-icon")
+
+                let desktop = parse_desktop_entry(std.sys.Fs.read_text(dest_desktop)?)
+                assert desktop.name == "Demo Renamed"
+                assert desktop.comment == "New comment"
+                assert desktop.try_exec == dest_app
+                assert desktop.icon == dest_icon
+                assert desktop.x_keys.get_str("X-AppImage-Version")? == "2.0.0"
+                let parts = extract_exec_parts(desktop.exec)
+                assert parts.executable == dest_app
+                assert parts.env_vars.len() == 3u64
+                assert parts.env_vars[0] == "FOO=bar"
+                assert parts.env_vars[1] == "EXTRA=1"
+                assert parts.env_vars[2] == "DESKTOPINTEGRATION=1"
+                assert parts.arguments.len() == 2u64
+                assert parts.arguments[0] == "--custom"
+                assert parts.arguments[1] == "two words"
+
+                let saved = get_app_config(paths.apps_config_path, dest_app)
+                assert saved.website == "https://example.com/demo"
+                assert saved.folder == "/srv/apps"
+                assert saved.default_exec_arguments == "--new"
+                let .Some(manager) = saved.update_manager else { assert false; return }
+                assert manager.manager == STATIC_MANAGER
+                assert manager.options.get_str("url")? == "https://updates.example.test/Demo.AppImage"
+
+                assert up_dir_empty(up_downloads_dir(root))
+                assert up_dir_empty(extraction_root)
+                assert http.ClientStubCtrl.request_count() == 2u64
+            }
+        }
+    }
+}
+
+test "update pipeline installs github update from release api and asset" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-pipeline-github")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let env = up_env(root)
+        let paths = up_paths(root)
+        let settings = up_settings(paths)
+        let initial = up_install_initial(root, paths, settings, up_install_tools(root))?
+        let dest_app = initial.file_path.clone()
+        let dest_desktop = (initial.desktop_file_path ?? "").clone()
+        let entry = initial
+        up_set_manager(paths.apps_config_path, dest_app, up_github_manager("owner/repo", "Demo-*.AppImage"))?
+
+        let fixture = std.path.join(root, "fixture-gh")
+        up_write_fixture(fixture, "Demo", "GitHub update", "2.5.0", "/opt/demo --gh %F", "svg", "gh-icon")?
+        let extract_tools = up_good_extract_tools(root, "gh", fixture)?
+        let extraction_root = std.path.join(root, "extract-gh")
+        let new_bytes = up_appimage_bytes(2u8, 32u64)
+        let new_len = new_bytes.len()
+        let asset_url = "https://github.com/owner/repo/releases/download/v2.5.0/Demo-2.5-x86_64.AppImage"
+        let release = up_github_release_json("v2.5.0", "Demo-2.5-x86_64.AppImage", asset_url, new_len)
+        let api = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/repos/owner/repo/releases/latest" },
+            200u16,
+            release,
+        )
+        let asset = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/owner/repo/releases/download/v2.5.0/Demo-2.5-x86_64.AppImage" },
+            200u16,
+            up_length_headers(new_len),
+            move new_bytes,
+        )
+        let stub = http.ClientStubConfig.empty().with_route(api).with_route(asset)
+
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { http.Client.Stub(stub) } {
+                let tools = up_tools(root, extract_tools, extraction_root, up_launch_tools_missing(root))
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let updated = up_updated(up_update(move entry, settings, UpdateOptions {}, paths, tools, flag)?)
+                assert updated.file_path == dest_app
+                assert updated.desktop_file_path == .Some(dest_desktop.clone())
+                assert updated.name == "Demo"
+                assert updated.description == "GitHub update"
+                assert updated.version == .Some("2.5.0")
+                assert up_marker(dest_app) == 2u8
+                let desktop = parse_desktop_entry(std.sys.Fs.read_text(dest_desktop)?)
+                assert desktop.comment == "GitHub update"
+                assert desktop.x_keys.get_str("X-AppImage-Version")? == "2.5.0"
+                let parts = extract_exec_parts(desktop.exec)
+                assert parts.arguments.len() == 1u64
+                assert parts.arguments[0] == "--gh"
+                assert up_dir_empty(up_downloads_dir(root))
+                assert up_dir_empty(extraction_root)
+                assert http.ClientStubCtrl.request_count() == 2u64
+                let requests = http.ClientStubCtrl.requests()
+                assert requests[0].url == "https://api.github.com/repos/owner/repo/releases/latest"
+                assert requests[1].url == asset_url
+            }
+        }
+    }
+}
+
+test "update pipeline returns up-to-date for matching zsync sha1" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-pipeline-utd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let env = up_env(root)
+        let paths = up_paths(root)
+        let settings = up_settings(paths)
+        let bytes = up_appimage_bytes(1u8, 0u64)
+        let local_sha1 = up_sha1_hex(bytes.view_of())
+        let initial = up_install_initial(root, paths, settings, up_install_tools(root))?
+        let dest_app = initial.file_path.clone()
+        let dest_desktop = (initial.desktop_file_path ?? "").clone()
+        let desktop_before = std.sys.Fs.read_text(dest_desktop)?
+        let entry = initial
+        up_set_manager(
+            paths.apps_config_path,
+            dest_app,
+            up_static_manager("https://updates.example.test/Demo.AppImage.zsync"),
+        )?
+        let zsync_body = "zsync: 0.6.2\nURL: Demo.AppImage\nSHA-1: ${local_sha1}\n\n"
+        let route = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Demo.AppImage.zsync" },
+            200u16,
+            zsync_body,
+        )
+        let stub = http.ClientStubConfig.empty().with_route(route)
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { http.Client.Stub(stub) } {
+                let extraction_root = std.path.join(root, "extract-utd")
+                let tools = up_tools(root, ExtractTools {}, extraction_root, up_launch_tools_missing(root))
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                assert up_is_up_to_date(up_update(move entry, settings, UpdateOptions {}, paths, tools, flag)?)
+                assert up_marker(dest_app) == 1u8
+                assert std.sys.Fs.read_text(dest_desktop)? == desktop_before
+                assert up_dir_empty(up_downloads_dir(root))
+                assert up_dir_empty(extraction_root)
+                assert http.ClientStubCtrl.request_count() == 1u64
+            }
+        }
+    }
+}
+
+test "check_app_update resolves sources and reports unavailable or unsupported states" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-pipeline-check")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let config_path = std.path.join(root, "config/apps.json")
+        let plain_path = std.path.join(root, "Plain.AppImage")
+        let bytes = up_appimage_bytes(1u8, 0u64)
+        let local_sha1 = up_sha1_hex(bytes.view_of())
+        std.sys.Fs.write(plain_path, bytes)?
+        let embedded_path = std.path.join(root, "Embedded.AppImage")
+        let embedded_bytes = up_elf_with_section("zsync|https://updates.example.test/static/Demo.AppImage.zsync")
+        std.sys.Fs.write(embedded_path, embedded_bytes)?
+        let zsync_path = "https://updates.example.test/static/Demo.AppImage.zsync"
+        let zsync_body = "zsync: 0.6.2\nURL: Demo.AppImage\nSHA-1: ${local_sha1}\n\n"
+        let zsync_route = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/static/Demo.AppImage.zsync" },
+            200u16,
+            zsync_body,
+        )
+        let missing_release = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/repos/owner/repo/releases/latest" },
+            404u16,
+            "not found",
+        )
+        let stub = http.ClientStubConfig.empty().with_route(zsync_route).with_route(missing_release)
+
+        up_set_manager(config_path, plain_path, up_static_manager(zsync_path))?
+        let github_path = std.path.join(root, "Github.AppImage")
+        up_write_appimage(github_path, 1u8, 0u64)?
+        up_set_manager(config_path, github_path, up_github_manager("owner/repo", "Demo-*.AppImage"))?
+        let gitlab_path = std.path.join(root, "Gitlab.AppImage")
+        up_write_appimage(gitlab_path, 1u8, 0u64)?
+        let gitlab_options: Map<str, str> = Map.new()
+        gitlab_options.insert("repo_url", "https://gitlab.example.test/owner/repo")
+        gitlab_options.insert("repo_filename", "Demo-*.AppImage")
+        up_set_manager(config_path, gitlab_path, UpdateManagerConfig {
+            manager: GITLAB_MANAGER
+            options: gitlab_options
+        })?
+        let invalid_path = std.path.join(root, "Bad.AppImage")
+        up_write_appimage(invalid_path, 1u8, 0u64)?
+        up_set_manager(config_path, invalid_path, up_static_manager("ftp://bad.example.test/Demo.AppImage"))?
+
+        provide { http.Client.Stub(stub) } {
+            let flag = CancelFlag.new()
+            defer CancelFlag.release(move flag)
+            let plain_entry = AppEntry { name: "Plain", file_path: plain_path.clone(), status: .Installed, trusted: true }
+            let current = check_app_update(plain_entry, config_path, HttpOptions {}, .X86_64, flag)?
+            match current {
+                UpdateCheck.UpToDate => ()
+                _ => assert false
+            }
+
+            let embedded_entry = AppEntry { name: "Embedded", file_path: embedded_path, status: .Installed, trusted: true }
+            let embedded_check = check_app_update(embedded_entry, config_path, HttpOptions {}, .X86_64, flag)?
+            match embedded_check {
+                UpdateCheck.Available(.Static { source, update }) => {
+                    assert source.url == zsync_path
+                    assert update.download_url == "https://updates.example.test/static/Demo.AppImage"
+                }
+                _ => assert false
+            }
+
+            let github_entry = AppEntry { name: "Github", file_path: github_path, status: .Installed, trusted: true }
+            let github_check = check_app_update(github_entry, config_path, HttpOptions {}, .X86_64, flag)?
+            match github_check {
+                UpdateCheck.Unavailable { message } => assert message.contains("No GitHub release"),
+                _ => assert false
+            }
+
+            let no_source = AppEntry { name: "Plain", file_path: std.path.join(root, "Plain2.AppImage"), status: .Installed, trusted: true }
+            up_write_appimage(no_source.file_path, 1u8, 0u64)?
+            assert up_check_error(no_source, config_path, flag).failure == .NoSource
+
+            let not_installed = AppEntry { name: "Preview", file_path: plain_path.clone(), status: .NotInstalled, trusted: false }
+            assert up_check_error(not_installed, config_path, flag).failure == .NotInstalled
+
+            let gitlab_entry = AppEntry { name: "Gitlab", file_path: gitlab_path, status: .Installed, trusted: true }
+            let unsupported = up_check_error(gitlab_entry, config_path, flag)
+            assert unsupported.failure == .UnsupportedManager
+            assert unsupported.message.contains("not implemented")
+
+            let invalid_entry = AppEntry { name: "Bad", file_path: invalid_path, status: .Installed, trusted: true }
+            assert up_check_error(invalid_entry, config_path, flag).failure == .InvalidSource
+
+            let cancelled = CancelFlag.new()
+            CancelFlag.cancel(cancelled)
+            defer CancelFlag.release(move cancelled)
+            assert up_check_error(plain_entry, config_path, cancelled).failure == .Cancelled
+        }
+    }
+}
+
+test "update pipeline blocks running apps unless allowed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-pipeline-running")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let env = up_env(root)
+        let paths = up_paths(root)
+        let settings = up_settings(paths)
+        let initial = up_install_initial(root, paths, settings, up_install_tools(root))?
+        let dest_app = initial.file_path.clone()
+        let dest_desktop = (initial.desktop_file_path ?? "").clone()
+        let entry = initial
+        let options: Map<str, str> = Map.new()
+        options.insert("url", "https://updates.example.test/Demo.AppImage")
+        up_set_manager(
+            paths.apps_config_path,
+            dest_app,
+            UpdateManagerConfig { manager: STATIC_MANAGER, options },
+        )?
+        let ps = std.path.join(root, "ps-running")
+        let ps_script = "#!/bin/sh\necho '  ${dest_app}'\nexit 0\n"
+        up_write_exec(ps, ps_script)?
+
+        let fixture = std.path.join(root, "fixture-run")
+        up_write_fixture(fixture, "Demo", "Updated", "2.0.0", "/opt/demo --new", "svg", "run-icon")?
+        let extract_tools = up_good_extract_tools(root, "run", fixture)?
+        let extraction_root = std.path.join(root, "extract-run")
+        let new_bytes = up_appimage_bytes(2u8, 32u64)
+        let new_len = new_bytes.len()
+        let head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Demo.AppImage" },
+            200u16,
+            up_length_headers(new_len),
+            [],
+        )
+        let get = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Demo.AppImage" },
+            200u16,
+            up_length_headers(new_len),
+            move new_bytes,
+        )
+        let stub = http.ClientStubConfig.empty().with_route(head).with_route(get)
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { http.Client.Stub(stub) } {
+                let launch_tools = LaunchTools { ps: ps.clone() }
+                let tools = up_tools(root, extract_tools, extraction_root, launch_tools)
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let blocked = up_update_error(entry.clone(), settings, UpdateOptions {}, paths, tools, flag)
+                assert blocked.failure == .Running
+                assert blocked.message.contains("is running")
+                assert http.ClientStubCtrl.request_count() == 0u64
+                assert up_marker(dest_app) == 1u8
+                assert up_dir_empty(up_downloads_dir(root))
+
+                let updated = up_updated(up_update(entry, settings, UpdateOptions { allow_running: true }, paths, tools, flag)?)
+                assert up_marker(dest_app) == 2u8
+                assert updated.version == .Some("2.0.0")
+                let desktop = parse_desktop_entry(std.sys.Fs.read_text(dest_desktop)?)
+                assert desktop.comment == "Updated"
+                assert up_dir_empty(up_downloads_dir(root))
+                assert up_dir_empty(extraction_root)
+                assert http.ClientStubCtrl.request_count() == 2u64
+            }
+        }
+    }
+}
+
+test "update pipeline rejects invalid downloads and extraction failures without touching installed app" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-pipeline-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let env = up_env(root)
+        let paths = up_paths(root)
+        let settings = up_settings(paths)
+        let initial = up_install_initial(root, paths, settings, up_install_tools(root))?
+        let dest_app = initial.file_path.clone()
+        let dest_desktop = (initial.desktop_file_path ?? "").clone()
+        let dest_icon = (initial.icon_path ?? "").clone()
+        let desktop_before = std.sys.Fs.read_text(dest_desktop)?
+        let icon_before = std.sys.Fs.read_text(dest_icon)?
+        let entry = initial
+        let options: Map<str, str> = Map.new()
+        options.insert("url", "https://updates.example.test/Bad.AppImage")
+        up_set_manager(
+            paths.apps_config_path,
+            dest_app,
+            UpdateManagerConfig { manager: STATIC_MANAGER, options: options.clone() },
+        )?
+        let config_before = get_app_config(paths.apps_config_path, dest_app)
+
+        let bad_body = std.bytes.of_str("this is not an appimage")
+        let bad_len = bad_body.len()
+        let bad_head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Bad.AppImage" },
+            200u16,
+            up_length_headers(bad_len),
+            [],
+        )
+        let bad_get = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Bad.AppImage" },
+            200u16,
+            up_length_headers(bad_len),
+            move bad_body,
+        )
+
+        let fixture = std.path.join(root, "fixture-fail")
+        up_write_fixture(fixture, "Demo", "Broken update", "2.0.0", "/opt/demo --new", "svg", "fail-icon")?
+        let failing_extract = up_failing_extract_tools(root, "fail")?
+        let new_bytes = up_appimage_bytes(2u8, 32u64)
+        let new_len = new_bytes.len()
+        let good_head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Good.AppImage" },
+            200u16,
+            up_length_headers(new_len),
+            [],
+        )
+        let good_get = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Good.AppImage" },
+            200u16,
+            up_length_headers(new_len),
+            move new_bytes,
+        )
+        let stub = http.ClientStubConfig.empty()
+            .with_route(bad_head)
+            .with_route(bad_get)
+            .with_route(good_head)
+            .with_route(good_get)
+
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { http.Client.Stub(stub) } {
+                let invalid_root = std.path.join(root, "extract-invalid")
+                let invalid_tools = up_tools(root, ExtractTools {}, invalid_root, up_launch_tools_missing(root))
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let invalid = up_update_error(entry.clone(), settings, UpdateOptions {}, paths, invalid_tools, flag)
+                assert invalid.failure == .InvalidDownload
+                assert up_marker(dest_app) == 1u8
+                assert std.sys.Fs.read_text(dest_desktop)? == desktop_before
+                assert std.sys.Fs.read_text(dest_icon)? == icon_before
+                assert get_app_config(paths.apps_config_path, dest_app) == config_before
+                assert up_dir_empty(up_downloads_dir(root))
+                assert up_dir_empty(invalid_root)
+
+                options.insert("url", "https://updates.example.test/Good.AppImage")
+                up_set_manager(
+                    paths.apps_config_path,
+                    dest_app,
+                    UpdateManagerConfig { manager: STATIC_MANAGER, options },
+                )?
+                let extraction_config_before = get_app_config(paths.apps_config_path, dest_app)
+                let extraction_root = std.path.join(root, "extract-fail")
+                let tools = up_tools(root, failing_extract, extraction_root, up_launch_tools_missing(root))
+                let extract_error = up_update_error(entry, settings, UpdateOptions {}, paths, tools, flag)
+                assert extract_error.failure == .Extract
+                assert up_marker(dest_app) == 1u8
+                assert std.sys.Fs.read_text(dest_desktop)? == desktop_before
+                assert std.sys.Fs.read_text(dest_icon)? == icon_before
+                assert get_app_config(paths.apps_config_path, dest_app) == extraction_config_before
+                assert up_dir_empty(up_downloads_dir(root))
+                assert up_dir_empty(extraction_root)
+            }
+        }
+    }
+}
+
+test "update pipeline cancel during download leaves installed app untouched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-pipeline-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let env = up_env(root)
+        let paths = up_paths(root)
+        let settings = up_settings(paths)
+        let initial = up_install_initial(root, paths, settings, up_install_tools(root))?
+        let dest_app = initial.file_path.clone()
+        let dest_desktop = (initial.desktop_file_path ?? "").clone()
+        let dest_icon = (initial.icon_path ?? "").clone()
+        let desktop_before = std.sys.Fs.read_text(dest_desktop)?
+        let icon_before = std.sys.Fs.read_text(dest_icon)?
+        let entry = initial
+        up_set_manager(
+            paths.apps_config_path,
+            dest_app,
+            up_static_manager("https://updates.example.test/Cancel.AppImage"),
+        )?
+
+        let new_bytes = up_appimage_bytes(2u8, 32u64)
+        let new_len = new_bytes.len()
+        let head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Cancel.AppImage" },
+            200u16,
+            up_length_headers(new_len),
+            [],
+        )
+        let get = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Cancel.AppImage" },
+            200u16,
+            up_length_headers(new_len),
+            move new_bytes,
+        )
+        let stub = http.ClientStubConfig.empty().with_chunk_size(4u64).with_route(head).with_route(get)
+
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { http.Client.Stub(stub) } {
+                let extraction_root = std.path.join(root, "extract-cancel")
+                let tools = up_tools(root, ExtractTools {}, extraction_root, up_launch_tools_missing(root))
+                let mid = CancelFlag.new()
+                defer CancelFlag.release(move mid)
+                let mid_flag = CancelFlag.share(mid)
+                defer CancelFlag.release(move mid_flag)
+                let progress_calls = 0u64
+                let cancelled = try {
+                    let _ = update_app_with_cancel(
+                        move entry,
+                        settings,
+                        UpdateOptions {},
+                        paths,
+                        tools,
+                        { done, _ =>
+                            progress_calls += 1u64
+                            if done >= 4u64 { CancelFlag.cancel(mid_flag) }
+                        },
+                        mid,
+                    )?
+                    UpdateError { failure: .NotInstalled, message: "expected cancellation" }
+                } catch {
+                    err => err
+                }
+                assert cancelled.failure == .Cancelled
+                assert progress_calls > 1u64
+                assert up_marker(dest_app) == 1u8
+                assert std.sys.Fs.read_text(dest_desktop)? == desktop_before
+                assert std.sys.Fs.read_text(dest_icon)? == icon_before
+                assert up_dir_empty(up_downloads_dir(root))
+                assert up_dir_empty(extraction_root)
+                assert http.ClientStubCtrl.request_count() == 2u64
+            }
+        }
+    }
+}
+
+test "update pipeline install failure rolls back to old app" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-pipeline-install-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let env = up_env(root)
+        let paths = up_paths(root)
+        let settings = up_settings(paths)
+        let install_tools = up_install_tools(root)
+        let old_source = std.path.join(root, "Embedded-1.AppImage")
+        let embedded_old = up_elf_with_section("zsync|https://updates.example.test/Embedded.AppImage.zsync")
+        let old_sha1 = up_sha1_hex(embedded_old.view_of())
+        std.sys.Fs.write(old_source, embedded_old)?
+        let prepared = up_prepared(root, "install-fail-initial", old_source, "svg", "old-icon")?
+        let setup_flag = CancelFlag.new()
+        defer CancelFlag.release(move setup_flag)
+        let installed = install_app_with_cancel(move prepared, settings, InstallOptions {}, paths, install_tools, setup_flag)?
+        let dest_app = installed.file_path.clone()
+        let dest_desktop = (installed.desktop_file_path ?? "").clone()
+        let dest_icon = (installed.icon_path ?? "").clone()
+        let desktop_before = std.sys.Fs.read_text(dest_desktop)?
+        let icon_before = std.sys.Fs.read_text(dest_icon)?
+        let old_bytes = std.sys.Fs.read(dest_app)?
+        assert old_bytes.len() > 64u64
+        assert up_sha1_hex(old_bytes.view_of()) == old_sha1
+
+        let fixture = std.path.join(root, "fixture-install-fail")
+        up_write_fixture(fixture, "Demo", "Install failure", "2.0.0", "/opt/demo --new", "svg", "install-fail-icon")?
+        let extract_tools = up_good_extract_tools(root, "install-fail", fixture)?
+        let extraction_root = std.path.join(root, "extract-install-fail")
+        let new_payload = up_appimage_bytes(2u8, 32u64)
+        let new_sha1 = up_sha1_hex(new_payload.view_of())
+        let new_len = new_payload.len()
+        let zsync_body = "zsync: 0.6.2\nURL: Embedded.AppImage\nSHA-1: ${new_sha1}\n\n"
+        let zsync_route = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Embedded.AppImage.zsync" },
+            200u16,
+            zsync_body,
+        )
+        let payload_route = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Embedded.AppImage" },
+            200u16,
+            up_length_headers(new_len),
+            move new_payload,
+        )
+        let stub = http.ClientStubConfig.empty().with_route(zsync_route).with_route(payload_route)
+
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { http.Client.Stub(stub) } {
+                let blocker = std.path.join(root, "blocked-config")
+                std.sys.write_text(blocker, "not a directory")?
+                let broken_paths = InstallPaths {
+                    appimages_dir: paths.appimages_dir.clone()
+                    applications_dir: paths.applications_dir.clone()
+                    apps_config_path: std.path.join(blocker, "apps.json")
+                }
+                let tools = up_tools(root, extract_tools, extraction_root, up_launch_tools_missing(root))
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let failed = up_update_error(installed, settings, UpdateOptions {}, broken_paths, tools, flag)
+                assert failed.failure == .Install
+                assert std.sys.Fs.read(dest_app)? == old_bytes
+                assert std.sys.Fs.read_text(dest_desktop)? == desktop_before
+                assert std.sys.Fs.read_text(dest_icon)? == icon_before
+                assert std.sys.Fs.read_text(blocker)? == "not a directory"
+                assert up_dir_empty(up_downloads_dir(root))
+                assert up_dir_empty(extraction_root)
+                let listed = list_installed(paths.applications_dir, paths.appimages_dir, true)
+                assert listed.len() == 1u64
+                assert listed[0].name == "Demo"
+                assert listed[0].version == .Some("1.0.0")
+            }
+        }
+    }
+}
