@@ -34,12 +34,6 @@ pub struct InstallOptions {
     pub source: InstallSource = .Fresh { update_logic: .Replace }
 }
 
-pub fn install_app(move entry: AppEntry, settings: Settings, move options: InstallOptions) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { InstallError } {
-    let flag = CancelFlag.new()
-    defer CancelFlag.release(move flag)
-    install_app_cancel(move entry, settings, move options, flag)?
-}
-
 pub fn install_app_cancel(move entry: AppEntry, settings: Settings, move options: InstallOptions, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { InstallError } {
     let paths = InstallPaths {
         appimages_dir: expand_tilde(settings.appimages_default_folder)

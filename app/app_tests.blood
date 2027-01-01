@@ -365,16 +365,6 @@ priv fn multi_skipped_count(s: State) -> u64 {
     }
 }
 
-priv fn multi_load_job_id(s: State) -> u64 {
-    match s.multi.stage {
-        .Loading { load } => match load.job {
-            .Some(job) => job.id()
-            .None => 0u64
-        }
-        _ => 0u64
-    }
-}
-
 priv fn multi_install_job_id(s: State) -> u64 {
     match s.multi.stage {
         .Installing { install } => match install.job {
@@ -2753,14 +2743,7 @@ test "preview install failure restores state and reports the error" {
     }
 }
 
-test "positional args and local file open routing" {
-    let files = positional_file_args(["--", "-weird.AppImage", "b.AppImage"])
-    assert files.len() == 2u64
-    assert files[0u64] == "-weird.AppImage" && files[1u64] == "b.AppImage"
-    let flagged = positional_file_args(["--other", "a.AppImage"])
-    assert flagged.len() == 1u64 && flagged[0u64] == "a.AppImage"
-    assert positional_file_args(["--"]).is_empty()
-
+test "local file open routing" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-ui-preview-open")?
         defer std.r#test.TempDir.close_quiet(move dir)

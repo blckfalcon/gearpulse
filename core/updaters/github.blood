@@ -369,15 +369,6 @@ pub fn check_github_update(
     GithubCheck.Unavailable(no_matching_asset_unavailable(source))
 }
 
-pub fn check_github_update_host(
-    app_path: str,
-    source: GithubSource,
-    options: HttpOptions,
-    cancel: CancelFlag,
-) -> GithubCheck needs { http.Client, std.sys.Fs, std.sys.Env } fails { GithubError } {
-    check_github_update(app_path, source, options, host_arch(), cancel)?
-}
-
 pub fn download_github_update(
     update: GithubUpdate,
     options: HttpOptions,

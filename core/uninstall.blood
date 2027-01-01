@@ -30,12 +30,6 @@ pub struct UninstallOptions {
     pub force_delete: bool = false
 }
 
-pub fn uninstall_app(move entry: AppEntry, move options: UninstallOptions) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UninstallError } {
-    let flag = CancelFlag.new()
-    defer CancelFlag.release(move flag)
-    uninstall_app_cancel(move entry, move options, flag)?
-}
-
 pub fn uninstall_app_cancel(move entry: AppEntry, move options: UninstallOptions, flag: CancelFlag) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UninstallError } {
     let paths = UninstallPaths {
         applications_dir: applications_dir()

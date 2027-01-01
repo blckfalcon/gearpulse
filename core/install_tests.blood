@@ -595,7 +595,9 @@ test "install_app resolves default folder and XDG paths from the environment" {
                 appimages_default_folder: "~/Apps"
                 move_appimage_on_integration: false
             }
-            let result = install_app(move entry, settings, InstallOptions {})?
+            let flag = CancelFlag.new()
+            defer CancelFlag.release(move flag)
+            let result = install_app_cancel(move entry, settings, InstallOptions {}, flag)?
             let expected_app = std.path.join(root, "Apps/home_app.AppImage")
             let expected_desktop = std.path.join(std.path.join(data_home, "applications"), "home_app.desktop")
             assert result.file_path == expected_app

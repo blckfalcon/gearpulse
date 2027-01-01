@@ -12,10 +12,6 @@ pub struct HttpOptions {
     pub max_response_bytes: u64 = HTTP_MAX_RESPONSE_BYTES
 }
 
-pub fn HttpOptions.default() -> HttpOptions {
-    HttpOptions {}
-}
-
 @derive(Copy, Eq, Show)
 pub enum HttpErrorKind {
     Offline

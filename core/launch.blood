@@ -59,10 +59,6 @@ priv struct LaunchPlan {
     argv: Vec<str>
 }
 
-pub fn is_app_running(entry: AppEntry) -> Option<bool> needs { std.sys.Process } {
-    is_app_running_with(entry, LaunchTools {})
-}
-
 pub fn is_app_running_with(entry: AppEntry, tools: LaunchTools) -> Option<bool> needs { std.sys.Process } {
     if entry.file_path.is_empty() { return .Some(false) }
     let cmd = std.sys.command(tools.ps)

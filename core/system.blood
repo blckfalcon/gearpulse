@@ -196,10 +196,6 @@ priv fn send_dbus_notification(title: str, body: str) -> () needs { std.sys.Env,
     }
 }
 
-pub fn send_notification(title: str, body: str) -> () needs { std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } fails { SystemError } {
-    send_notification_with("notify-send", title, body)?
-}
-
 pub fn send_notification_with(tool: str, title: str, body: str) -> () needs { std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } fails { SystemError } {
     if title.trim().is_empty() {
         fail SystemError { message: "Notification title cannot be empty" }
