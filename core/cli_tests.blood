@@ -1426,6 +1426,25 @@ test "list installed command renders golden JSON and aligned human table" {
 "#.replace("__ALPHA__", alpha_path).replace("__BETA__", beta_path)
                 assert std.sys.Stdio.Capture.stdout_text()? == expected_null
                 assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                set_app_config(apps_config_path(), alpha_path, AppConfig {
+                    update_manager: .Some(UpdateManagerConfig {
+                        manager: GITHUB_MANAGER
+                        options: Map.new()
+                    })
+                })?
+                match parse_cli(["--list-installed", "--json"]) {
+                    .Command(.ListInstalled(args)) => {
+                        assert run_list_installed_command_with_tools(args, LaunchTools { ps: ps_false.clone() }) == 0u8
+                    }
+                    _ => assert false
+                }
+                let expected_configured = r#"{"schema_version":1,"installed":[{"name":"Alpha","path":"__ALPHA__","desktop_id":"alpha.desktop","current_version":"1.2.3","available_version":null,"download_size":null,"manager":"GithubUpdater","embedded_source":false,"running":false},{"name":"Beta","path":"__BETA__","desktop_id":"beta.desktop","current_version":null,"available_version":null,"download_size":null,"manager":null,"embedded_source":false,"running":false}]}
+"#.replace("__ALPHA__", alpha_path).replace("__BETA__", beta_path)
+                assert std.sys.Stdio.Capture.stdout_text()? == expected_configured
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
             }
         }
     }

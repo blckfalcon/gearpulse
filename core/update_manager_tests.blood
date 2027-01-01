@@ -1,0 +1,331 @@
+namespace gearpulse.core
+
+priv fn updm_options(items: [str]) -> Map<str, str> {
+    let map: Map<str, str> = Map.new()
+    for item in items {
+        let eq = try { item.find("=")? } catch { std.NotFound { .. } => continue }
+        map.insert(item[0u64..eq].clone(), item[eq + 1u64..item.len()].clone())
+    }
+    map
+}
+
+priv fn updm_check_failure(manager: str, options: Map<str, str>, expected: UpdateConfigFailure, expected_field: str) {
+    let failed = try {
+        let _ = validate_update_config(manager, options)?
+        false
+    } catch {
+        UpdateConfigError { failure, field, message } => {
+            assert failure == expected
+            assert field == expected_field
+            assert !message.is_empty()
+            true
+        }
+    }
+    assert failed
+}
+
+priv fn updm_elf_with_section(info: str, include_info: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_byte(0x7fu8)
+    b.push_byte(0x45u8)
+    b.push_byte(0x4cu8)
+    b.push_byte(0x46u8)
+    b.push_byte(binfmt.ELF_CLASS64)
+    b.push_byte(binfmt.ELF_DATA_2LSB)
+    b.push_byte(binfmt.ELF_VERSION_CURRENT)
+    b.push_byte(0u8)
+    while b.len() < 64u64 {
+        b.push_byte(0u8)
+    }
+    let names_off = b.len()
+    b.push_byte(0u8)
+    let info_name = 0u64
+    if include_info {
+        info_name = b.len() - names_off
+        b.push_str(".upd_info")
+        b.push_byte(0u8)
+    }
+    let shstr_name = b.len() - names_off
+    b.push_str(".shstrtab")
+    b.push_byte(0u8)
+    let names_len = b.len() - names_off
+    let info_off = b.len()
+    if include_info {
+        b.push_str(info)
+        while b.len() - info_off < 64u64 {
+            b.push_byte(0u8)
+        }
+    }
+    let info_size = b.len() - info_off
+    let table_off = b.len()
+    let section_count = if include_info { 3u64 } else { 2u64 }
+    let t = 0u64
+    while t < section_count * 64u64 {
+        b.push_byte(0u8)
+        t += 1u64
+    }
+    let shstr_index = section_count - 1u64
+    b.put_u64_le(40u64, table_off)
+    b.put_u16_le(58u64, 64u16)
+    b.put_u16_le(60u64, section_count.to_u16())
+    b.put_u16_le(62u64, shstr_index.to_u16())
+    let shstr_hdr = table_off + shstr_index * 64u64
+    b.put_u32_le(shstr_hdr, shstr_name.to_u32())
+    b.put_u32_le(shstr_hdr + 4u64, 3u32)
+    b.put_u64_le(shstr_hdr + 24u64, names_off)
+    b.put_u64_le(shstr_hdr + 32u64, names_len)
+    b.put_u64_le(shstr_hdr + 48u64, 1u64)
+    if include_info {
+        let info_hdr = table_off + 64u64
+        b.put_u32_le(info_hdr, info_name.to_u32())
+        b.put_u32_le(info_hdr + 4u64, 1u32)
+        b.put_u64_le(info_hdr + 24u64, info_off)
+        b.put_u64_le(info_hdr + 32u64, info_size)
+        b.put_u64_le(info_hdr + 48u64, 1u64)
+    }
+    b.into_vec()
+}
+
+test "update manager registry matches reference names labels order and forms" {
+    let specs = update_manager_specs()
+    assert specs.len() == 6u64
+    assert specs[0u64].name == STATIC_MANAGER
+    assert specs[0u64].label == "Static URL"
+    assert specs[0u64].handles_embedded == .Some("zsync|")
+    assert specs[0u64].fields.len() == 1u64
+    assert specs[0u64].fields[0u64].key == "url"
+    assert specs[0u64].fields[0u64].label == "Update URL"
+    assert specs[0u64].fields[0u64].icon == "gl-earth"
+    assert specs[0u64].fields[0u64].kind == .Text
+    assert specs[0u64].fields[0u64].required
+
+    assert specs[1u64].name == GITHUB_MANAGER
+    assert specs[1u64].label == "Github"
+    assert specs[1u64].handles_embedded == .Some("gh-releases-zsync|")
+    assert specs[1u64].fields.len() == 3u64
+    assert specs[1u64].fields[0u64].key == "repo"
+    assert specs[1u64].fields[0u64].label == "Username/Repo"
+    assert specs[1u64].fields[0u64].icon == "gl-git"
+    assert specs[1u64].fields[1u64].key == "repo_filename"
+    assert specs[1u64].fields[1u64].label == "Release file name"
+    assert specs[1u64].fields[1u64].icon == "gl-paper"
+    assert specs[1u64].fields[2u64].key == "allow_prereleases"
+    assert specs[1u64].fields[2u64].label == "Allow pre-releases"
+    assert specs[1u64].fields[2u64].kind == .Bool
+    assert !specs[1u64].fields[2u64].required
+
+    assert specs[2u64].name == GITLAB_MANAGER
+    assert specs[2u64].label == "Gitlab"
+    assert specs[2u64].handles_embedded is .None
+    assert specs[2u64].fields.len() == 2u64
+    assert specs[2u64].fields[0u64].key == "repo_url"
+    assert specs[2u64].fields[0u64].label == "Repo URL"
+    assert specs[2u64].fields[0u64].icon == "gl-git"
+    assert specs[2u64].fields[1u64].key == "repo_filename"
+    assert specs[2u64].fields[1u64].label == "Release file name"
+
+    assert specs[3u64].name == CODEBERG_MANAGER
+    assert specs[3u64].label == "Codeberg"
+    assert specs[3u64].fields.len() == 3u64
+    assert specs[3u64].fields[0u64].key == "repo"
+    assert specs[3u64].fields[0u64].label == "Username/Repo"
+    assert specs[3u64].fields[2u64].kind == .Bool
+
+    assert specs[4u64].name == FTP_MANAGER
+    assert specs[4u64].label == "FTP"
+    assert specs[4u64].fields.len() == 2u64
+    assert specs[4u64].fields[0u64].key == "url"
+    assert specs[4u64].fields[0u64].label == "Server URL"
+    assert specs[4u64].fields[0u64].icon == "gl-earth-symbolic"
+    assert specs[4u64].fields[1u64].key == "filename"
+    assert specs[4u64].fields[1u64].label == "File name pattern"
+
+    assert specs[5u64].name == FORGEJO_MANAGER
+    assert specs[5u64].label == "Forgejo"
+    assert specs[5u64].fields.len() == 3u64
+    assert specs[5u64].fields[0u64].key == "repo_url"
+    assert specs[5u64].fields[0u64].label == "Repo URL"
+    assert specs[5u64].fields[2u64].kind == .Bool
+
+    assert find_update_manager(GITHUB_MANAGER) is .Some
+    assert find_update_manager("github") is .None
+    assert find_update_manager("Github") is .None
+    assert find_update_manager("NopeUpdater") is .None
+    assert update_manager_catalog().len() == 6u64
+    assert update_manager_catalog()[0u64].label == "Static URL"
+}
+
+test "update manager validation normalizes and enforces schema per manager" {
+    let static_cfg = validate_update_config(STATIC_MANAGER, updm_options(["url= https://example.com/App.AppImage.zsync "]))?
+    assert static_cfg.manager == STATIC_MANAGER
+    assert static_cfg.options.get_str("url")? == "https://example.com/App.AppImage.zsync"
+
+    let github_cfg = validate_update_config(GITHUB_MANAGER, updm_options([
+        "repo= owner/repo "
+        "repo_filename=App-*.AppImage"
+        "allow_prereleases=YES"
+    ]))?
+    assert github_cfg.options.get_str("repo")? == "owner/repo"
+    assert github_cfg.options.get_str("repo_filename")? == "App-*.AppImage"
+    assert github_cfg.options.get_str("allow_prereleases")? == "true"
+
+    let github_default = validate_update_config(GITHUB_MANAGER, updm_options([
+        "repo=owner/repo"
+        "repo_filename=App.AppImage"
+    ]))?
+    assert github_default.options.get_str("allow_prereleases")? == "false"
+
+    let gitlab_cfg = validate_update_config(GITLAB_MANAGER, updm_options([
+        "repo_url=https://gitlab.com/owner/repo/-/releases"
+        "repo_filename=App.AppImage"
+    ]))?
+    assert gitlab_cfg.options.get_str("repo_url")? == "https://gitlab.com/owner/repo/-/releases"
+
+    let codeberg_cfg = validate_update_config(CODEBERG_MANAGER, updm_options([
+        "repo=owner/repo"
+        "repo_filename=App.AppImage"
+        "allow_prereleases=0"
+    ]))?
+    assert codeberg_cfg.options.get_str("allow_prereleases")? == "false"
+
+    let forgejo_cfg = validate_update_config(FORGEJO_MANAGER, updm_options([
+        "repo_url=https://git.example.org/owner/repo"
+        "repo_filename=App.AppImage"
+        "allow_prereleases=on"
+    ]))?
+    assert forgejo_cfg.options.get_str("allow_prereleases")? == "true"
+
+    let ftp_cfg = validate_update_config(FTP_MANAGER, updm_options([
+        "url=ftp://ftp.example.org/pub"
+        "filename=*.AppImage"
+    ]))?
+    assert ftp_cfg.options.get_str("url")? == "ftp://ftp.example.org/pub"
+
+    updm_check_failure("NoSuchUpdater", Map.new(), .UnknownManager, "")
+    updm_check_failure(STATIC_MANAGER, Map.new(), .MissingField, "url")
+    updm_check_failure(STATIC_MANAGER, updm_options(["url=ftp://example.com/a"]), .InvalidValue, "url")
+    updm_check_failure(STATIC_MANAGER, updm_options(["url=http://:8080/a"]), .InvalidValue, "url")
+    updm_check_failure(STATIC_MANAGER, updm_options(["url=https://example.com/a", "bogus=1"]), .UnknownField, "bogus")
+    updm_check_failure(GITHUB_MANAGER, updm_options(["repo=owner", "repo_filename=a"]), .InvalidValue, "repo")
+    updm_check_failure(GITHUB_MANAGER, updm_options(["repo=owner/repo/extra", "repo_filename=a"]), .InvalidValue, "repo")
+    updm_check_failure(GITHUB_MANAGER, updm_options(["repo=owner/repo"]), .MissingField, "repo_filename")
+    updm_check_failure(GITHUB_MANAGER, updm_options(["repo=owner/repo", "repo_filename=a", "allow_prereleases=maybe"]), .InvalidBoolean, "allow_prereleases")
+    updm_check_failure(GITLAB_MANAGER, updm_options(["repo_url=http://gitlab.com/a/b", "repo_filename=a"]), .InvalidValue, "repo_url")
+    updm_check_failure(GITLAB_MANAGER, updm_options(["repo_url=https://gitlab.com/a", "repo_filename=a"]), .InvalidValue, "repo_url")
+    updm_check_failure(CODEBERG_MANAGER, updm_options(["repo=owner", "repo_filename=a"]), .InvalidValue, "repo")
+    updm_check_failure(FTP_MANAGER, updm_options(["url=https://example.com/a", "filename=a"]), .InvalidValue, "url")
+    updm_check_failure(FORGEJO_MANAGER, updm_options(["repo_url=https://example.org/owner", "repo_filename=a"]), .InvalidValue, "repo_url")
+}
+
+test "embedded source detection reads ELF .upd_info sections" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-upd-info")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let gh_info = "gh-releases-zsync|neovim|neovim|latest|nvim-linux-x86_64.appimage.zsync"
+        let gh_path = dir.join("gh.AppImage")?
+        std.sys.Fs.write(gh_path, updm_elf_with_section(gh_info, true))?
+        assert detect_embedded_source(gh_path) == .Some(EmbeddedSource {
+            manager: GITHUB_MANAGER
+            embedded: gh_info.clone()
+        })
+
+        let static_info = "zsync|https://gitlab.com/api/v4/projects/24386000/packages/generic/librewolf/latest/LibreWolf.x86_64.AppImage.zsync"
+        let static_path = dir.join("static.AppImage")?
+        std.sys.Fs.write(static_path, updm_elf_with_section(static_info, true))?
+        assert detect_embedded_source(static_path) == .Some(EmbeddedSource {
+            manager: STATIC_MANAGER
+            embedded: static_info
+        })
+
+        let missing_path = dir.join("missing.AppImage")?
+        std.sys.Fs.write(missing_path, updm_elf_with_section("", false))?
+        assert detect_embedded_source(missing_path) is .None
+
+        let empty_path = dir.join("empty.AppImage")?
+        std.sys.Fs.write(empty_path, updm_elf_with_section("", true))?
+        assert detect_embedded_source(empty_path) is .None
+
+        let malformed: [str; 8] = [
+            "gh-releases-zsync|owner|repo|latest"
+            "gh-releases-zsync|owner|repo|latest|App.AppImage"
+            "gh-releases-zsync||||"
+            "gh-releases-zsync|owner|repo|latest|App.zsync|extra"
+            "zsync|ftp://example.com/App.zsync"
+            "zsync|"
+            "zsync|https://example.com/App Wrong.zsync"
+            "unknown|source"
+        ]
+        let i = 0u64
+        while i < malformed.len() {
+            let path = dir.join("malformed-${i}.AppImage")?
+            std.sys.Fs.write(path, updm_elf_with_section(malformed[i], true))?
+            assert detect_embedded_source(path) is .None
+            i += 1u64
+        }
+
+        let plain_path = dir.join("plain.bin")?
+        std.sys.write_text(plain_path, "not an ELF")?
+        assert detect_embedded_source(plain_path) is .None
+
+        let full = updm_elf_with_section(gh_info, true)
+        let cut = dir.join("cut.AppImage")?
+        std.sys.Fs.write(cut, full[0u64..80u64].to_vec())?
+        assert detect_embedded_source(cut) is .None
+        assert detect_embedded_source(dir.join("absent.AppImage")?) is .None
+    }
+}
+
+test "embedded manager lookup validates prefixes and shapes" {
+    assert manager_for_embedded("gh-releases-zsync|owner|repo|latest|App.AppImage.zsync") == .Some(EmbeddedSource {
+        manager: GITHUB_MANAGER
+        embedded: "gh-releases-zsync|owner|repo|latest|App.AppImage.zsync"
+    })
+    assert manager_for_embedded("zsync|https://example.com/App.AppImage.zsync") == .Some(EmbeddedSource {
+        manager: STATIC_MANAGER
+        embedded: "zsync|https://example.com/App.AppImage.zsync"
+    })
+    assert manager_for_embedded("zsync|http://example.com/App.AppImage") is .Some
+    assert manager_for_embedded(" gh-releases-zsync|owner|repo|latest|App.AppImage.zsync ") is .Some
+    assert manager_for_embedded("gh-releases-zsync|owner|repo|latest") is .None
+    assert manager_for_embedded("zsync|not-a-url") is .None
+    assert manager_for_embedded("GithubUpdater") is .None
+}
+
+test "installed update source prefers saved manager and falls back to embedded" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-update-source")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config_path = dir.join("config/apps.json")?
+        let embedded_path = dir.join("embedded.AppImage")?
+        let plain_path = dir.join("plain.AppImage")?
+        let static_info = "zsync|https://example.com/App.AppImage.zsync"
+        std.sys.Fs.write(embedded_path, updm_elf_with_section(static_info, true))?
+        std.sys.Fs.write(plain_path, updm_elf_with_section("", false))?
+
+        let embedded = resolve_app_update_source(embedded_path, config_path)
+        assert embedded.manager == .Some(STATIC_MANAGER)
+        assert embedded.embedded_source
+
+        let none = resolve_app_update_source(plain_path, config_path)
+        assert none.manager is .None
+        assert !none.embedded_source
+
+        let opts: Map<str, str> = Map.new()
+        set_app_config(config_path, embedded_path, AppConfig {
+            update_manager: .Some(UpdateManagerConfig {
+                manager: GITHUB_MANAGER
+                options: opts
+            })
+        })?
+        let configured = resolve_app_update_source(embedded_path, config_path)
+        assert configured.manager == .Some(GITHUB_MANAGER)
+        assert !configured.embedded_source
+
+        set_app_config(config_path, embedded_path, AppConfig {
+            update_manager: .Some(UpdateManagerConfig { manager: "github", options: Map.new() })
+        })?
+        let invalid_config = resolve_app_update_source(embedded_path, config_path)
+        assert invalid_config.manager == .Some(STATIC_MANAGER)
+        assert invalid_config.embedded_source
+    }
+}

@@ -1,0 +1,639 @@
+namespace gearpulse.core
+
+pub const STATIC_MANAGER: str = "StaticFileUpdater"
+pub const GITHUB_MANAGER: str = "GithubUpdater"
+pub const GITLAB_MANAGER: str = "GitlabUpdater"
+pub const CODEBERG_MANAGER: str = "CodebergUpdater"
+pub const FTP_MANAGER: str = "FTPUpdater"
+pub const FORGEJO_MANAGER: str = "ForgejoUpdater"
+
+pub const STATIC_EMBEDDED_PREFIX: str = "zsync|"
+pub const GITHUB_EMBEDDED_PREFIX: str = "gh-releases-zsync|"
+
+@derive(Copy, Eq, Show)
+pub enum UpdateManagerFieldKind {
+    Text
+    Bool
+}
+
+@derive(Eq, Show)
+pub struct UpdateManagerField {
+    pub key: str
+    pub label: str
+    pub icon: str
+    pub kind: UpdateManagerFieldKind
+    pub required: bool
+}
+
+@derive(Eq, Show)
+pub struct UpdateManagerSpec {
+    pub name: str
+    pub label: str
+    pub handles_embedded: Option<str> = .None
+    pub fields: Vec<UpdateManagerField> = []
+}
+
+@derive(Eq, Show)
+pub struct EmbeddedSource {
+    pub manager: str
+    pub embedded: str
+}
+
+@derive(Eq, Show)
+pub struct UpdateSourceInfo {
+    pub manager: Option<str> = .None
+    pub embedded_source: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdateConfigFailure {
+    UnknownManager
+    UnknownField
+    MissingField
+    InvalidBoolean
+    InvalidValue
+}
+
+@derive(Eq, Show)
+pub struct UpdateConfigError {
+    pub failure: UpdateConfigFailure
+    pub field: str
+    pub message: str
+}
+
+pub fn update_manager_specs() -> Vec<UpdateManagerSpec> {
+    [
+        UpdateManagerSpec {
+            name: STATIC_MANAGER
+            label: "Static URL"
+            handles_embedded: .Some(STATIC_EMBEDDED_PREFIX)
+            fields: [
+                UpdateManagerField {
+                    key: "url"
+                    label: "Update URL"
+                    icon: "gl-earth"
+                    kind: .Text
+                    required: true
+                }
+            ].to_vec()
+        }
+        UpdateManagerSpec {
+            name: GITHUB_MANAGER
+            label: "Github"
+            handles_embedded: .Some(GITHUB_EMBEDDED_PREFIX)
+            fields: [
+                UpdateManagerField {
+                    key: "repo"
+                    label: "Username/Repo"
+                    icon: "gl-git"
+                    kind: .Text
+                    required: true
+                }
+                UpdateManagerField {
+                    key: "repo_filename"
+                    label: "Release file name"
+                    icon: "gl-paper"
+                    kind: .Text
+                    required: true
+                }
+                UpdateManagerField {
+                    key: "allow_prereleases"
+                    label: "Allow pre-releases"
+                    icon: ""
+                    kind: .Bool
+                    required: false
+                }
+            ].to_vec()
+        }
+        UpdateManagerSpec {
+            name: GITLAB_MANAGER
+            label: "Gitlab"
+            fields: [
+                UpdateManagerField {
+                    key: "repo_url"
+                    label: "Repo URL"
+                    icon: "gl-git"
+                    kind: .Text
+                    required: true
+                }
+                UpdateManagerField {
+                    key: "repo_filename"
+                    label: "Release file name"
+                    icon: "gl-paper"
+                    kind: .Text
+                    required: true
+                }
+            ].to_vec()
+        }
+        UpdateManagerSpec {
+            name: CODEBERG_MANAGER
+            label: "Codeberg"
+            fields: [
+                UpdateManagerField {
+                    key: "repo"
+                    label: "Username/Repo"
+                    icon: "gl-git"
+                    kind: .Text
+                    required: true
+                }
+                UpdateManagerField {
+                    key: "repo_filename"
+                    label: "Release file name"
+                    icon: "gl-paper"
+                    kind: .Text
+                    required: true
+                }
+                UpdateManagerField {
+                    key: "allow_prereleases"
+                    label: "Allow pre-releases"
+                    icon: ""
+                    kind: .Bool
+                    required: false
+                }
+            ].to_vec()
+        }
+        UpdateManagerSpec {
+            name: FTP_MANAGER
+            label: "FTP"
+            fields: [
+                UpdateManagerField {
+                    key: "url"
+                    label: "Server URL"
+                    icon: "gl-earth-symbolic"
+                    kind: .Text
+                    required: true
+                }
+                UpdateManagerField {
+                    key: "filename"
+                    label: "File name pattern"
+                    icon: "gl-paper"
+                    kind: .Text
+                    required: true
+                }
+            ].to_vec()
+        }
+        UpdateManagerSpec {
+            name: FORGEJO_MANAGER
+            label: "Forgejo"
+            fields: [
+                UpdateManagerField {
+                    key: "repo_url"
+                    label: "Repo URL"
+                    icon: "gl-git"
+                    kind: .Text
+                    required: true
+                }
+                UpdateManagerField {
+                    key: "repo_filename"
+                    label: "Release file name"
+                    icon: "gl-paper"
+                    kind: .Text
+                    required: true
+                }
+                UpdateManagerField {
+                    key: "allow_prereleases"
+                    label: "Allow pre-releases"
+                    icon: ""
+                    kind: .Bool
+                    required: false
+                }
+            ].to_vec()
+        }
+    ].to_vec()
+}
+
+pub fn find_update_manager(name: str) -> Option<UpdateManagerSpec> {
+    for spec in update_manager_specs() {
+        if spec.name == name {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}
+
+priv fn schema_field(spec: UpdateManagerSpec, key: str) -> Option<UpdateManagerField> {
+    for field in spec.fields {
+        if field.key == key {
+            return .Some(field.clone())
+        }
+    }
+    .None
+}
+
+pub fn manager_for_embedded(raw: str) -> Option<EmbeddedSource> {
+    let candidate = raw.trim()
+    if candidate.starts_with(GITHUB_EMBEDDED_PREFIX) {
+        if is_valid_github_embedded(candidate) {
+            return .Some(EmbeddedSource {
+                manager: GITHUB_MANAGER.clone()
+                embedded: candidate.clone()
+            })
+        }
+        return .None
+    }
+    if candidate.starts_with(STATIC_EMBEDDED_PREFIX) {
+        if is_valid_static_embedded(candidate) {
+            return .Some(EmbeddedSource {
+                manager: STATIC_MANAGER.clone()
+                embedded: candidate.clone()
+            })
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn is_valid_github_embedded(raw: str) -> bool {
+    if has_whitespace_or_control(raw) { return false }
+    let parts = raw.split("|")
+    if parts.len() != 5u64 { return false }
+    if parts[0] != "gh-releases-zsync" { return false }
+    let i = 1u64
+    while i < 5u64 {
+        if parts[i].is_empty() { return false }
+        i += 1u64
+    }
+    parts[4].ends_with(".zsync")
+}
+
+priv fn is_valid_static_embedded(raw: str) -> bool {
+    if !raw.starts_with(STATIC_EMBEDDED_PREFIX) { return false }
+    is_http_url(raw[STATIC_EMBEDDED_PREFIX.len()..raw.len()])
+}
+
+priv fn is_http_url(raw: str) -> bool {
+    if has_whitespace_or_control(raw) { return false }
+    let rest = if raw.starts_with("https://") {
+        raw[8u64..raw.len()]
+    } else if raw.starts_with("http://") {
+        raw[7u64..raw.len()]
+    } else {
+        return false
+    }
+    if rest.is_empty() { return false }
+    let host_end = 0u64
+    let i = 0u64
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            host_end = i
+            break
+        }
+        i += 1u64
+    }
+    if host_end == 0u64 {
+        host_end = rest.len()
+    }
+    host_end > 0u64 && rest.byte(0u64) != 58u8
+}
+
+priv fn is_user_repo_pair(raw: str) -> bool {
+    if has_whitespace_or_control(raw) { return false }
+    let parts = raw.split("/")
+    if parts.len() != 2u64 { return false }
+    !parts[0].is_empty() && !parts[1].is_empty()
+}
+
+priv fn is_https_repo_url(raw: str) -> bool {
+    if has_whitespace_or_control(raw) { return false }
+    if !raw.starts_with("https://") { return false }
+    let rest = raw[8u64..raw.len()]
+    if rest.is_empty() { return false }
+    let slash = 0u64
+    let i = 0u64
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            if b == 47u8 { slash = i }
+            break
+        }
+        i += 1u64
+    }
+    if slash == 0u64 { return false }
+    if rest.byte(0u64) == 58u8 { return false }
+    let path = rest[slash..rest.len()]
+    let query = path.len()
+    let j = 0u64
+    while j < path.len() {
+        let b = path.byte(j)
+        if b == 63u8 || b == 35u8 {
+            query = j
+            break
+        }
+        j += 1u64
+    }
+    let trimmed_path = path[0u64..query].clone()
+    let parts = trimmed_path.split("/")
+    parts.len() >= 3u64 && !parts[1].is_empty() && !parts[2].is_empty()
+}
+
+priv fn is_ftp_url(raw: str) -> bool {
+    if has_whitespace_or_control(raw) { return false }
+    if !raw.starts_with("ftp://") { return false }
+    let rest = raw[6u64..raw.len()]
+    if rest.is_empty() { return false }
+    let host_end = 0u64
+    let i = 0u64
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 {
+            host_end = i
+            break
+        }
+        i += 1u64
+    }
+    if host_end == 0u64 { host_end = rest.len() }
+    host_end > 0u64 && rest.byte(0u64) != 58u8
+}
+
+priv fn has_whitespace_or_control(value: str) -> bool {
+    let i = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b <= 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_control(value: str) -> bool {
+    let i = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn parse_bool_option(raw: str, field_key: str) -> bool fails { UpdateConfigError } {
+    let value = raw.trim()
+    if std.text.eq_ignore_ascii_case(value, "true")
+        || value == "1"
+        || std.text.eq_ignore_ascii_case(value, "yes")
+        || std.text.eq_ignore_ascii_case(value, "on") {
+        return true
+    }
+    if std.text.eq_ignore_ascii_case(value, "false")
+        || value == "0"
+        || std.text.eq_ignore_ascii_case(value, "no")
+        || std.text.eq_ignore_ascii_case(value, "off") {
+        return false
+    }
+    fail UpdateConfigError {
+        failure: .InvalidBoolean
+        field: field_key.clone()
+        message: "Invalid boolean for ${field_key}: ${raw}"
+    }
+}
+
+priv fn validate_field_value(manager: str, key: str, value: str) -> () fails { UpdateConfigError } {
+    if has_control(value) {
+        fail UpdateConfigError {
+            failure: .InvalidValue
+            field: key.clone()
+            message: "Invalid control character in ${key} for ${manager}"
+        }
+    }
+    if manager == STATIC_MANAGER && key == "url" {
+        if !is_http_url(value) {
+            fail UpdateConfigError {
+                failure: .InvalidValue
+                field: key.clone()
+                message: "Enter a valid HTTP url"
+            }
+        }
+        return
+    }
+    if manager == GITHUB_MANAGER {
+        if key == "repo" && !is_user_repo_pair(value) {
+            fail UpdateConfigError {
+                failure: .InvalidValue
+                field: key.clone()
+                message: "Invalid data, please enter <username>/<repo>"
+            }
+        }
+        return
+    }
+    if manager == GITLAB_MANAGER {
+        if key == "repo_url" && !is_https_repo_url(value) {
+            fail UpdateConfigError {
+                failure: .InvalidValue
+                field: key.clone()
+                message: "Invalid GitlabUpdater url"
+            }
+        }
+        return
+    }
+    if manager == CODEBERG_MANAGER {
+        if key == "repo" && !is_user_repo_pair(value) {
+            fail UpdateConfigError {
+                failure: .InvalidValue
+                field: key.clone()
+                message: "Invalid data, please enter <username>/<repo>"
+            }
+        }
+        return
+    }
+    if manager == FTP_MANAGER {
+        if key == "url" && !is_ftp_url(value) {
+            fail UpdateConfigError {
+                failure: .InvalidValue
+                field: key.clone()
+                message: "Invalid FTPUpdater url"
+            }
+        }
+        return
+    }
+    if manager == FORGEJO_MANAGER {
+        if key == "repo_url" && !is_https_repo_url(value) {
+            fail UpdateConfigError {
+                failure: .InvalidValue
+                field: key.clone()
+                message: "Invalid ForgejoUpdater url"
+            }
+        }
+    }
+}
+
+pub fn validate_update_config(manager_name: str, options: Map<str, str>) -> UpdateManagerConfig fails { UpdateConfigError } {
+    let spec = match find_update_manager(manager_name) {
+        .Some(found) => found
+        .None => fail UpdateConfigError {
+            failure: .UnknownManager
+            field: ""
+            message: "Unknown update manager: ${manager_name}"
+        }
+    }
+    for key in options.keys_view() {
+        if schema_field(spec, key) is .None {
+            fail UpdateConfigError {
+                failure: .UnknownField
+                field: key.clone()
+                message: "Unknown option for ${spec.name}: ${key}"
+            }
+        }
+    }
+    let normalized: Map<str, str> = Map.new()
+    for field in spec.fields {
+        let provided = options.lookup_str(field.key)
+        match field.kind {
+            .Bool => {
+                let value = match provided {
+                    .Some(raw) => parse_bool_option(raw, field.key)?
+                    .None => false
+                }
+                normalized.insert(field.key.clone(), if value { "true" } else { "false" })
+            }
+            .Text => {
+                let value = match provided {
+                    .Some(raw) => raw.trim()
+                    .None => ""
+                }
+                if value.is_empty() {
+                    if field.required {
+                        fail UpdateConfigError {
+                            failure: .MissingField
+                            field: field.key.clone()
+                            message: "Missing required option for ${spec.name}: ${field.key}"
+                        }
+                    }
+                    normalized.insert(field.key.clone(), "")
+                } else {
+                    validate_field_value(spec.name, field.key, value)?
+                    normalized.insert(field.key.clone(), value)
+                }
+            }
+        }
+    }
+    UpdateManagerConfig {
+        manager: spec.name.clone()
+        options: normalized
+    }
+}
+
+const UPD_INFO_SECTION_NAME: str = ".upd_info"
+const ELF_SHT_NOBITS: u32 = 8u32
+const MAX_ELF_SECTION_COUNT: u64 = 65_536u64
+const MAX_ELF_SECTION_TABLE_BYTES: u64 = 4_194_304u64
+const MAX_ELF_SECTION_NAME_BYTES: u64 = 4_194_304u64
+const MAX_UPD_INFO_BYTES: u64 = 1_048_576u64
+
+pub fn parse_upd_info_section(bytes: [u8]) -> Option<EmbeddedSource> {
+    let run_start = 0u64
+    let i = 0u64
+    while i <= bytes.len() {
+        let separator = if i == bytes.len() {
+            true
+        } else {
+            let b = bytes[i]
+            b < 0x20u8 || b > 0x7eu8
+        }
+        if separator {
+            if i > run_start {
+                let candidate = std.text.from_utf8_lossy(bytes[run_start..i]).trim()
+                if !candidate.is_empty() {
+                    if manager_for_embedded(candidate) is .Some(source) {
+                        return .Some(source)
+                    }
+                }
+            }
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn detect_embedded_source(path: str) -> Option<EmbeddedSource> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File || st.len < 64u64 { return .None }
+    let header = std.sys.Fs.read_exact_at(fd, 0u64, 64u64) catch { std.sys.IoError { .. } => return .None }
+    let hv = header.view_of()
+    if (binfmt.u32_le(hv, 0u64) ?? 0u32) != binfmt.ELF_MAGIC { return .None }
+    if hv[4u64] != binfmt.ELF_CLASS64
+        || hv[5u64] != binfmt.ELF_DATA_2LSB
+        || hv[6u64] != binfmt.ELF_VERSION_CURRENT {
+        return .None
+    }
+    let e_shoff = binfmt.u64_le(hv, 40u64) ?? return .None
+    let e_shentsize = (binfmt.u16_le(hv, 58u64) ?? 0u16).to_u64()
+    let e_shnum = binfmt.u16_le(hv, 60u64) ?? return .None
+    let e_shstrndx = binfmt.u16_le(hv, 62u64) ?? return .None
+    if e_shoff == 0u64 || e_shentsize < 64u64 { return .None }
+    let first_end = binfmt.checked_add(e_shoff, 64u64) ?? return .None
+    if first_end > st.len { return .None }
+    let first = std.sys.Fs.read_exact_at(fd, e_shoff, 64u64) catch { std.sys.IoError { .. } => return .None }
+    let s0 = binfmt.read_shdr(first.view_of(), 0u64) ?? return .None
+    let count = if e_shnum == 0u16 { s0.sh_size } else { e_shnum.to_u64() }
+    if count == 0u64 || count > MAX_ELF_SECTION_COUNT { return .None }
+    if e_shentsize > MAX_ELF_SECTION_TABLE_BYTES / count { return .None }
+    let table_len = count * e_shentsize
+    let table_end = binfmt.checked_add(e_shoff, table_len) ?? return .None
+    if table_end > st.len { return .None }
+    let table = std.sys.Fs.read_exact_at(fd, e_shoff, table_len) catch { std.sys.IoError { .. } => return .None }
+    let shdrs: Vec<binfmt.Shdr> = Vec.with_capacity<binfmt.Shdr>(count)
+    for i in 0..count {
+        let sh = binfmt.read_shdr(table.view_of(), i * e_shentsize) ?? return .None
+        shdrs.push(sh)
+    }
+    let shstr_index = if e_shstrndx == binfmt.SHN_XINDEX {
+        shdrs[0].sh_link.to_u64()
+    } else {
+        e_shstrndx.to_u64()
+    }
+    if shstr_index == 0u64 || shstr_index >= count { return .None }
+    let shstr_shdr = shdrs[shstr_index]
+    if shstr_shdr.sh_type == ELF_SHT_NOBITS
+        || shstr_shdr.sh_size == 0u64
+        || shstr_shdr.sh_size > MAX_ELF_SECTION_NAME_BYTES {
+        return .None
+    }
+    let shstr_end = binfmt.checked_add(shstr_shdr.sh_offset, shstr_shdr.sh_size) ?? return .None
+    if shstr_end > st.len { return .None }
+    let shstr = std.sys.Fs.read_exact_at(fd, shstr_shdr.sh_offset, shstr_shdr.sh_size) catch { std.sys.IoError { .. } => return .None }
+    let shstr_bytes = shstr.view_of()
+    for i in 0..count {
+        let sh = shdrs[i]
+        let name_off = sh.sh_name.to_u64()
+        if name_off >= shstr_bytes.len() { continue }
+        if binfmt.cstr(shstr_bytes, name_off, shstr_bytes.len() - name_off) is .Some(name) {
+            if name == UPD_INFO_SECTION_NAME {
+                return read_upd_info_section(fd, st.len, sh)
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_upd_info_section(fd: std.os.Fd, file_len: u64, sh: binfmt.Shdr) -> Option<EmbeddedSource> needs { std.sys.Fs } {
+    if sh.sh_type == ELF_SHT_NOBITS || sh.sh_size == 0u64 || sh.sh_size > MAX_UPD_INFO_BYTES {
+        return .None
+    }
+    let end = binfmt.checked_add(sh.sh_offset, sh.sh_size) ?? return .None
+    if end > file_len { return .None }
+    let bytes = std.sys.Fs.read_exact_at(fd, sh.sh_offset, sh.sh_size) catch { std.sys.IoError { .. } => return .None }
+    parse_upd_info_section(bytes.view_of())
+}
+
+pub fn resolve_app_update_source(app_path: str, config_path: str) -> UpdateSourceInfo needs { std.sys.Fs } {
+    let config = get_app_config(config_path, app_path)
+    if config.update_manager is .Some(saved) && !saved.manager.is_empty() {
+        if find_update_manager(saved.manager) is .Some(spec) {
+            return UpdateSourceInfo {
+                manager: .Some(spec.name)
+                embedded_source: false
+            }
+        }
+    }
+    if detect_embedded_source(app_path) is .Some(source) {
+        return UpdateSourceInfo {
+            manager: .Some(source.manager)
+            embedded_source: true
+        }
+    }
+    UpdateSourceInfo {}
+}

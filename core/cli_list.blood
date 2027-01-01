@@ -40,14 +40,14 @@ pub struct ManagersListDocument {
 }
 
 pub fn update_manager_catalog() -> Vec<UpdateManagerInfo> {
-    [
-        UpdateManagerInfo { name: "StaticFileUpdater", label: "Static URL" }
-        UpdateManagerInfo { name: "GithubUpdater", label: "Github" }
-        UpdateManagerInfo { name: "GitlabUpdater", label: "Gitlab" }
-        UpdateManagerInfo { name: "CodebergUpdater", label: "Codeberg" }
-        UpdateManagerInfo { name: "FTPUpdater", label: "FTP" }
-        UpdateManagerInfo { name: "ForgejoUpdater", label: "Forgejo" }
-    ].to_vec()
+    let catalog: Vec<UpdateManagerInfo> = []
+    for spec in update_manager_specs() {
+        catalog.push(UpdateManagerInfo {
+            name: spec.name.clone()
+            label: spec.label.clone()
+        })
+    }
+    catalog
 }
 
 priv fn desktop_id_of(path: Option<str>) -> Option<str> {
@@ -210,10 +210,15 @@ pub fn run_list_installed_command(args: ListInstalledArgs) -> u8 needs { std.sys
 
 pub fn run_list_installed_command_with_tools(args: ListInstalledArgs, tools: LaunchTools) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let settings = load_settings(settings_path())
+    let config_path = apps_config_path()
     let rows: Vec<ListedApp> = []
     for entry in list_installed_for_settings(settings) {
         let running = is_app_running_with(entry, tools)
-        rows.push(listed_app_from_entry(entry.clone(), running))
+        let source = resolve_app_update_source(entry.file_path, config_path)
+        let listed = listed_app_from_entry(entry.clone(), running)
+        listed.manager = source.manager
+        listed.embedded_source = source.embedded_source
+        rows.push(listed)
     }
     cli_stdout(render_installed_output(args.json, rows))
     0u8
