@@ -5,7 +5,7 @@ Gear Pulse is a native [Blood](https://github.com/anomalyco/blood), AppImage man
 
 ## Requirements
 
-- Blood toolchain (`blood` 0.0.28+)
+- Blood toolchain (`blood` 0.0.30+)
 - Linux desktop build prerequisites for `pkg/ui` (Clang, Vulkan/wgpu-native, Wayland/X11
   and font libraries — same as other Blood `ui` apps)
 
