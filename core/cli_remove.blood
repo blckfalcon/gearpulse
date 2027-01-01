@@ -1,0 +1,100 @@
+namespace gearpulse.core
+
+const PROMPT_REMOVE: str = "\nDo you really want to delete this AppImage? (y/N) "
+const PROMPT_REMOVE_FORCE: str = "\nDo you really want to delete this AppImage? This action is irreversible (y/N) "
+const PROMPT_REMOVE_ALL: str = "\nDo you really want to delete all AppImages? (y/N) "
+
+pub fn run_remove_command(args: RemoveArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    run_remove_command_with_tools(args, UninstallTools {})
+}
+
+pub fn run_remove_command_with_tools(args: RemoveArgs, tools: UninstallTools) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let settings = load_settings(settings_path())
+    let installed = list_installed_for_settings(settings)
+    let target = normalize_cli_path(args.file)
+    let entry: Option<AppEntry> = .None
+    for app in installed {
+        if normalize_cli_path(app.file_path) == target {
+            entry = .Some(app.clone())
+            break
+        }
+    }
+    let found = match entry {
+        .Some(app) => app
+        .None => {
+            cli_error("AppImage is not integrated: ${args.file}")
+            return 1u8
+        }
+    }
+    if !args.yes && !cli_require_tty("remove") {
+        return 1u8
+    }
+    if !args.yes {
+        let prompt = if args.delete { PROMPT_REMOVE_FORCE } else { PROMPT_REMOVE }
+        if !cli_ask_yes_no(prompt) {
+            return 0u8
+        }
+    }
+    let app_path = found.file_path.clone()
+    let paths = UninstallPaths {
+        applications_dir: applications_dir()
+        apps_config_path: apps_config_path()
+    }
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    let _removed = try {
+        uninstall_app_with_cancel(move found, UninstallOptions { force_delete: args.delete }, paths, tools, flag)?
+    } catch {
+        UninstallError { message, .. } => {
+            cli_error(message)
+            return 1u8
+        }
+    }
+    cli_stdout("${app_path} was removed successfully\n")
+    0u8
+}
+
+pub fn run_remove_all_command(args: RemoveAllArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    run_remove_all_command_with_tools(args, UninstallTools {})
+}
+
+pub fn run_remove_all_command_with_tools(args: RemoveAllArgs, tools: UninstallTools) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !args.yes && !cli_require_tty("remove all AppImages") {
+        return 1u8
+    }
+    if !args.yes && !cli_ask_yes_no(PROMPT_REMOVE_ALL) {
+        return 0u8
+    }
+    let settings = load_settings(settings_path())
+    let installed = list_installed_for_settings(settings)
+    let paths = UninstallPaths {
+        applications_dir: applications_dir()
+        apps_config_path: apps_config_path()
+    }
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    let failed = false
+    for app in installed {
+        let item = app.clone()
+        let app_path = item.file_path.clone()
+        cli_stdout("Removing ${app_path}\n")
+        let _removed = try {
+            uninstall_app_with_cancel(move item, UninstallOptions {}, paths, tools, flag)?
+        } catch {
+            UninstallError { message, .. } => {
+                cli_error(message)
+                failed = true
+                continue
+            }
+        }
+    }
+    if failed { 1u8 } else { 0u8 }
+}
+
+priv fn normalize_cli_path(raw: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let expanded = expand_tilde(raw.trim())
+    let resolved = std.sys.Fs.resolve(expanded) catch {
+        std.sys.IoError { .. } => std.path.normalize(expanded)
+    }
+    std.path.normalize(resolved)
+}

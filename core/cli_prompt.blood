@@ -1,0 +1,66 @@
+namespace gearpulse.core
+
+const CLI_PROMPT_MAX_LINE: u64 = 1024u64
+
+pub fn cli_stdout(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out_or_broken_pipe(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn cli_error(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gearpulse: ${message}")
+}
+
+pub fn cli_require_tty(action: str) -> bool needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(0) { return true }
+    cli_error("stdin is not a terminal; pass --yes to ${action} without prompts")
+    false
+}
+
+pub fn cli_read_line() -> Option<str> needs { std.sys.Stdio } {
+    let text = std.text.Builder.with_capacity(32u64)
+    let count = 0u64
+    while count < CLI_PROMPT_MAX_LINE {
+        let chunk = std.bytes.Bytes.with_capacity(4u64)
+        let read = std.sys.Stdio.read_in_max(mut chunk, 1u64) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if read == 0u64 {
+            if count == 0u64 { return .None }
+            break
+        }
+        let byte = chunk.view_of()[0]
+        if byte == 10u8 {
+            break
+        }
+        if byte == 13u8 {
+            continue
+        }
+        text.push_scalar(byte.to_u32())
+        count += 1u64
+    }
+    .Some(text.finish())
+}
+
+pub fn cli_ask_yes_no(prompt: str) -> bool needs { std.sys.Stdio } {
+    while true {
+        cli_stdout(prompt)
+        match cli_read_line() {
+            .None => return false
+            .Some(text) => {
+                let answer = text.trim()
+                if answer == "y" || answer == "Y" {
+                    return true
+                }
+                if answer == "n" || answer == "N" || answer.is_empty() {
+                    return false
+                }
+            }
+        }
+    }
+    false
+}

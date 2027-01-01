@@ -248,6 +248,8 @@ pub fn run_cli(args: [str]) -> CliResult needs { std.sys.Stdio, std.sys.Fs, std.
         .Command(command) => {
             match command {
                 .Integrate(integrate_args) => .Exit(run_integrate_command(integrate_args)),
+                .Remove(remove_args) => .Exit(run_remove_command(remove_args)),
+                .RemoveAll(remove_all_args) => .Exit(run_remove_all_command(remove_all_args)),
                 other => {
                     let flag = command_flag(other)
                     std.sys.Stdio.eprintln("gearpulse: $flag is not implemented yet")

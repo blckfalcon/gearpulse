@@ -2,12 +2,6 @@ namespace gearpulse.core
 
 const PROMPT_CONFIRM: str = "\nDo you really want to integrate this AppImage? (y/N) "
 const PROMPT_CONFLICT: str = "\nAnother version of this app is already integrated.\nHow do you want to proceed? ((K)eep both/(R)eplace): "
-const PROMPT_MAX_LINE: u64 = 1024u64
-
-priv enum PromptLine {
-    Line { text: str }
-    Eof
-}
 
 @derive(Copy)
 priv enum ConflictChoice {
@@ -21,19 +15,6 @@ priv struct InfoRow {
     value: str
 }
 
-priv fn integrate_stdout(text: str) needs { std.sys.Stdio } {
-    let _ = try {
-        std.sys.Stdio.write_out_or_broken_pipe(text)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
-priv fn integrate_error(message: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("gearpulse: ${message}")
-}
-
 pub fn run_integrate_command(args: IntegrateArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     run_integrate_command_with_tools(args, ExtractTools {}, InstallTools {})
 }
@@ -45,20 +26,19 @@ pub fn run_integrate_command_with_tools(args: IntegrateArgs, extract_tools: Extr
         preview_local_file(args.file, default_folder)?
     } catch {
         std.sys.IoError { kind, .. } => {
-            integrate_error("Cannot read ${args.file}: ${std.sys.IoKind.message(kind)}")
+            cli_error("Cannot read ${args.file}: ${std.sys.IoKind.message(kind)}")
             return 1u8
         }
         UnsupportedFile { .. } => {
-            integrate_error("Not a supported AppImage: ${args.file}")
+            cli_error("Not a supported AppImage: ${args.file}")
             return 1u8
         }
     }
     if preview.duplicate_path is .Some(_) {
-        integrate_stdout("This AppImage is already integrated\n")
+        cli_stdout("This AppImage is already integrated\n")
         return 0u8
     }
-    if !args.yes && !std.sys.Stdio.is_tty(0) {
-        integrate_error("stdin is not a terminal; pass --yes to integrate without prompts")
+    if !args.yes && !cli_require_tty("integrate") {
         return 1u8
     }
 
@@ -69,7 +49,7 @@ pub fn run_integrate_command_with_tools(args: IntegrateArgs, extract_tools: Extr
         extract_metadata_with_cancel(entry.file_path, default_extraction_root(), settings.block_unsafe_extractor, extract_tools, flag)?
     } catch {
         ExtractError { failure, message } => {
-            integrate_error(message)
+            cli_error(message)
             return 1u8
         }
     }
@@ -86,8 +66,8 @@ pub fn run_integrate_command_with_tools(args: IntegrateArgs, extract_tools: Extr
     }
 
     if !args.yes {
-        integrate_stdout(format_integration_info(entry))
-        if !ask_confirm() {
+        cli_stdout(format_integration_info(entry))
+        if !cli_ask_yes_no(PROMPT_CONFIRM) {
             return 0u8
         }
     }
@@ -122,11 +102,11 @@ pub fn run_integrate_command_with_tools(args: IntegrateArgs, extract_tools: Extr
         install_app_with_cancel(entry, settings, options, paths, install_tools, flag)?
     } catch {
         InstallError { message, .. } => {
-            integrate_error(message)
+            cli_error(message)
             return 1u8
         }
     }
-    integrate_stdout("${installed.file_path} was integrated successfully\n")
+    cli_stdout("${installed.file_path} was integrated successfully\n")
     0u8
 }
 
@@ -174,56 +154,12 @@ priv fn format_integration_info(entry: AppEntry) -> str needs { std.sys.Fs, std.
     out.finish()
 }
 
-priv fn read_prompt_line() -> PromptLine needs { std.sys.Stdio } {
-    let text = std.text.Builder.with_capacity(32u64)
-    let count = 0u64
-    while count < PROMPT_MAX_LINE {
-        let chunk = std.bytes.Bytes.with_capacity(4u64)
-        let read = std.sys.Stdio.read_in_max(mut chunk, 1u64) catch {
-            std.sys.IoError { .. } => return .Eof
-        }
-        if read == 0u64 {
-            if count == 0u64 { return .Eof }
-            break
-        }
-        let byte = chunk.view_of()[0]
-        if byte == 10u8 {
-            break
-        }
-        if byte == 13u8 {
-            continue
-        }
-        text.push_scalar(byte.to_u32())
-        count += 1u64
-    }
-    .Line { text: text.finish() }
-}
-
-priv fn ask_confirm() -> bool needs { std.sys.Stdio } {
-    while true {
-        integrate_stdout(PROMPT_CONFIRM)
-        match read_prompt_line() {
-            .Eof => return false
-            .Line { text } => {
-                let answer = text.trim()
-                if answer == "y" || answer == "Y" {
-                    return true
-                }
-                if answer == "n" || answer == "N" || answer.is_empty() {
-                    return false
-                }
-            }
-        }
-    }
-    false
-}
-
 priv fn ask_conflict() -> ConflictChoice needs { std.sys.Stdio } {
     while true {
-        integrate_stdout(PROMPT_CONFLICT)
-        match read_prompt_line() {
-            .Eof => return .Abort
-            .Line { text } => {
+        cli_stdout(PROMPT_CONFLICT)
+        match cli_read_line() {
+            .None => return .Abort
+            .Some(text) => {
                 let answer = text.trim()
                 if answer == "k" || answer == "K" {
                     return .Keep

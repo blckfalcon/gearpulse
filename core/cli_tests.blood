@@ -892,3 +892,377 @@ test "cli run integrate validates files without touching the GUI" {
         }
     }
 }
+
+priv fn ci_write_gio_stub(tools_dir: str, log_path: str, trash_dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let template = r#"#!/bin/sh
+echo 'gio' >> '__LOG__'
+for a in "$@"; do
+  echo "$a" >> '__LOG__'
+done
+if [ "$1" = "trash" ] && [ "$2" = "--" ] && [ -n "$3" ]; then
+  mkdir -p '__TRASH__'
+  mv "$3" '__TRASH__'/"$(basename "$3")"
+fi
+exit 0
+"#
+    let script = template.replace("__LOG__", log_path).replace("__TRASH__", trash_dir)
+    ci_write_exec(std.path.join(tools_dir, "gio"), script)?
+}
+
+priv fn ci_remove(root: str, argv: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let tools_dir = std.path.join(root, "tools")
+    let tools = UninstallTools {
+        gio: std.path.join(tools_dir, "gio")
+        update_desktop_database: std.path.join(tools_dir, "update-desktop-database")
+    }
+    match parse_cli(argv) {
+        .Command(.Remove(args)) => run_remove_command_with_tools(args, tools)
+        .Command(.RemoveAll(args)) => run_remove_all_command_with_tools(args, tools)
+        _ => 255u8
+    }
+}
+
+priv fn ci_make_installed(root: str, name: str, marker: u8) -> AppEntry needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let app_dir = std.path.join(root, "AppImages")
+    let icons_dir = std.path.join(app_dir, ".icons")
+    let apps_dir = std.path.join(root, "data/applications")
+    std.sys.Fs.make_dir_all(icons_dir)?
+    std.sys.Fs.make_dir_all(apps_dir)?
+    let slug = std.text.lower(name)
+    let app_path = std.path.join(app_dir, "${slug}.AppImage")
+    ci_write_appimage(app_path, marker)?
+    let icon_path = std.path.join(icons_dir, "${slug}.svg")
+    std.sys.write_text(icon_path, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")?
+    let desktop_path = std.path.join(apps_dir, "${slug}.desktop")
+    let desktop = "[Desktop Entry]\nType=Application\nName=${name}\nComment=Test app\nExec=${app_path}\nTryExec=${app_path}\nIcon=${icon_path}\n"
+    std.sys.write_text(desktop_path, desktop)?
+    let config_path = std.path.join(root, "config/gearpulse/apps.json")
+    set_app_config(config_path, app_path, AppConfig { exec_arguments: "--flag" })?
+    AppEntry {
+        name: name.clone()
+        file_path: app_path
+        desktop_file_path: .Some(desktop_path)
+        icon_path: .Some(icon_path)
+        status: .Installed
+        trusted: true
+    }
+}
+
+test "cli remove trashes integrated app after confirmation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let tools_dir = std.path.join(root, "tools")
+        let gio_log = std.path.join(root, "gio.log")
+        let trash_dir = std.path.join(root, "trash")
+        ci_write_gio_stub(tools_dir, gio_log, trash_dir)?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        let desktop_path = (entry.desktop_file_path ?? "").clone()
+        let icon_path = (entry.icon_path ?? "").clone()
+        let config_path = std.path.join(root, "config/gearpulse/apps.json")
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(true)
+                std.sys.Stdio.Capture.feed_text("y\n")
+                assert ci_remove(root, ["--remove", app_path.clone()]) == 0u8
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("Do you really want to delete this AppImage? (y/N)")
+                assert out.contains("${app_path} was removed successfully")
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert !std.sys.Fs.exists(app_path)?
+                assert std.sys.Fs.exists(std.path.join(trash_dir, "demo.AppImage"))?
+                assert !std.sys.Fs.exists(desktop_path)?
+                assert !std.sys.Fs.exists(icon_path)?
+                assert load_app_configs(config_path).len() == 0u64
+                let lines = std.sys.Fs.read_text(gio_log)?.lines()
+                assert lines.len() == 4u64
+                assert lines[0] == "gio"
+                assert lines[1] == "trash"
+                assert lines[2] == "--"
+                assert lines[3] == app_path
+            }
+        }
+    }
+}
+
+test "cli remove --delete force deletes without gio" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-delete")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let tools_dir = std.path.join(root, "tools")
+        let gio_log = std.path.join(root, "gio.log")
+        ci_write_gio_stub(tools_dir, gio_log, std.path.join(root, "trash"))?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        let desktop_path = (entry.desktop_file_path ?? "").clone()
+        let icon_path = (entry.icon_path ?? "").clone()
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                assert ci_remove(root, ["--remove", app_path.clone(), "--delete", "--yes"]) == 0u8
+                assert std.sys.Stdio.Capture.stdout_text()? == "${app_path} was removed successfully\n"
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert !std.sys.Fs.exists(app_path)?
+                assert !std.sys.Fs.exists(desktop_path)?
+                assert !std.sys.Fs.exists(icon_path)?
+                assert !std.sys.Fs.exists(gio_log)?
+            }
+        }
+    }
+}
+
+test "cli remove declined prompt leaves disk untouched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-decline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let tools_dir = std.path.join(root, "tools")
+        let gio_log = std.path.join(root, "gio.log")
+        ci_write_gio_stub(tools_dir, gio_log, std.path.join(root, "trash"))?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        let desktop_path = (entry.desktop_file_path ?? "").clone()
+        let icon_path = (entry.icon_path ?? "").clone()
+        let config_path = std.path.join(root, "config/gearpulse/apps.json")
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(true)
+                std.sys.Stdio.Capture.feed_text("n\n")
+                assert ci_remove(root, ["--remove", app_path.clone()]) == 0u8
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("Do you really want to delete this AppImage? (y/N)")
+                assert !out.contains("removed successfully")
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert std.sys.Fs.exists(app_path)?
+                assert std.sys.Fs.exists(desktop_path)?
+                assert std.sys.Fs.exists(icon_path)?
+                assert load_app_configs(config_path).len() == 1u64
+                assert !std.sys.Fs.exists(gio_log)?
+            }
+        }
+    }
+}
+
+test "cli remove force prompt warns that deletion is irreversible" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-force-prompt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(true)
+                std.sys.Stdio.Capture.feed_text("n\n")
+                assert ci_remove(root, ["--remove", app_path.clone(), "--delete"]) == 0u8
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("This action is irreversible")
+                assert std.sys.Fs.exists(app_path)?
+            }
+        }
+    }
+}
+
+test "cli remove requires a tty when prompting" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-tty")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                assert ci_remove(root, ["--remove", app_path.clone()]) == 1u8
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                let error = std.sys.Stdio.Capture.stderr_text()?
+                assert error.contains("stdin is not a terminal")
+                assert error.contains("--yes")
+                assert std.sys.Fs.exists(app_path)?
+            }
+        }
+    }
+}
+
+test "cli remove rejects paths that are not integrated" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-missing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let missing = std.path.join(root, "Missing.AppImage")
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                match run_cli(["--remove", missing.clone(), "--yes"]) {
+                    .Exit(code) => assert code == 1u8
+                    _ => assert false
+                }
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                let error = std.sys.Stdio.Capture.stderr_text()?
+                assert error.contains("not integrated")
+                assert error.contains(missing)
+            }
+        }
+    }
+}
+
+test "cli remove matches tilde and unnormalized paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-normalize")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let tools_dir = std.path.join(root, "tools")
+        ci_write_gio_stub(tools_dir, std.path.join(root, "gio.log"), std.path.join(root, "trash"))?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                assert ci_remove(root, ["--remove", "~/AppImages/./demo.AppImage", "--yes"]) == 0u8
+                assert std.sys.Stdio.Capture.stdout_text()? == "${app_path} was removed successfully\n"
+                assert !std.sys.Fs.exists(app_path)?
+            }
+        }
+    }
+}
+
+test "cli remove-all trashes every integrated app after confirmation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-all")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let tools_dir = std.path.join(root, "tools")
+        let gio_log = std.path.join(root, "gio.log")
+        let trash_dir = std.path.join(root, "trash")
+        ci_write_gio_stub(tools_dir, gio_log, trash_dir)?
+        let alpha = ci_make_installed(root, "Alpha", 1u8)?
+        let beta = ci_make_installed(root, "Beta", 2u8)?
+        let alpha_path = alpha.file_path.clone()
+        let beta_path = beta.file_path.clone()
+        let alpha_desktop = (alpha.desktop_file_path ?? "").clone()
+        let beta_desktop = (beta.desktop_file_path ?? "").clone()
+        let config_path = std.path.join(root, "config/gearpulse/apps.json")
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(true)
+                std.sys.Stdio.Capture.feed_text("y\n")
+                assert ci_remove(root, ["--remove-all"]) == 0u8
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("Do you really want to delete all AppImages? (y/N)")
+                assert out.contains("Removing ${alpha_path}")
+                assert out.contains("Removing ${beta_path}")
+                assert out.find("Removing ${alpha_path}")? < out.find("Removing ${beta_path}")?
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert !std.sys.Fs.exists(alpha_path)?
+                assert !std.sys.Fs.exists(beta_path)?
+                assert std.sys.Fs.exists(std.path.join(trash_dir, "alpha.AppImage"))?
+                assert std.sys.Fs.exists(std.path.join(trash_dir, "beta.AppImage"))?
+                assert !std.sys.Fs.exists(alpha_desktop)?
+                assert !std.sys.Fs.exists(beta_desktop)?
+                assert load_app_configs(config_path).len() == 0u64
+                assert std.sys.Fs.read_text(gio_log)?.lines().len() == 8u64
+            }
+        }
+    }
+}
+
+test "cli remove-all --yes skips prompt and declined prompt leaves apps intact" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-all-prompt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let tools_dir = std.path.join(root, "tools")
+        let gio_log = std.path.join(root, "gio.log")
+        ci_write_gio_stub(tools_dir, gio_log, std.path.join(root, "trash"))?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        let desktop_path = (entry.desktop_file_path ?? "").clone()
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(true)
+                std.sys.Stdio.Capture.feed_text("n\n")
+                assert ci_remove(root, ["--remove-all"]) == 0u8
+                let declined = std.sys.Stdio.Capture.stdout_text()?
+                assert declined.contains("Do you really want to delete all AppImages? (y/N)")
+                assert std.sys.Fs.exists(app_path)?
+                assert std.sys.Fs.exists(desktop_path)?
+                assert !std.sys.Fs.exists(gio_log)?
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                std.sys.Stdio.Capture.set_tty(false)
+                assert ci_remove(root, ["--remove-all", "--yes"]) == 0u8
+                assert std.sys.Stdio.Capture.stdout_text()? == "Removing ${app_path}\n"
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert !std.sys.Fs.exists(app_path)?
+                assert !std.sys.Fs.exists(desktop_path)?
+            }
+        }
+    }
+}
+
+test "cli remove-all requires a tty and handles empty list" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-all-tty")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                assert ci_remove(root, ["--remove-all"]) == 1u8
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                let error = std.sys.Stdio.Capture.stderr_text()?
+                assert error.contains("stdin is not a terminal")
+                assert error.contains("--yes")
+                assert std.sys.Fs.exists(app_path)?
+            }
+        }
+
+        let empty_dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-all-empty")?
+        defer std.r#test.TempDir.close_quiet(move empty_dir)
+        let empty_root = empty_dir.path()
+        let empty_prepared = ci_prepare(empty_root)?
+        provide { std.sys.Env = std.sys.Env.Fixed(empty_prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                match run_cli(["--remove-all", "--yes"]) {
+                    .Exit(code) => assert code == 0u8
+                    _ => assert false
+                }
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+            }
+        }
+    }
+}
+
+test "cli update remains stubbed until update pipeline is implemented" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.set_tty(false)
+            match run_cli(["--update", "--all", "--yes"]) {
+                .Exit(code) => assert code == 1u8
+                _ => assert false
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let error = std.sys.Stdio.Capture.stderr_text()?
+            assert error.contains("--update")
+            assert error.contains("not implemented yet")
+        }
+    }
+}
