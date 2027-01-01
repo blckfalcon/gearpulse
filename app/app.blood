@@ -514,7 +514,7 @@ pub fn matches_query(entry: gearpulse.core.AppEntry, query: str) -> bool {
 }
 
 pub fn has_update(s: State, entry: gearpulse.core.AppEntry) -> bool {
-    s.updates.contains(entry.file_path)
+    entry.status == .Installed && s.updates.contains(entry.file_path)
 }
 
 pub fn update_available_count(s: State) -> u64 {

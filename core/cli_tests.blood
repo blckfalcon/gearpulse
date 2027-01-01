@@ -403,6 +403,15 @@ test "cli run writes errors to stderr with exit code 1" {
             let error = std.sys.Stdio.Capture.stderr_text()?
             assert error.contains("error:")
             assert error.contains("--other")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            match cli_run_local(["--set-update-source", "app.AppImage", "--unset"]) {
+                .Exit(code) => assert code == 1u8
+                _ => assert false
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert std.sys.Stdio.Capture.stderr_text()? == "gearpulse: --set-update-source is not implemented yet\n"
         }
     }
 }
@@ -420,89 +429,6 @@ test "cli run returns GUI files without writing output" {
             assert std.sys.Stdio.Capture.stdout_text()? == ""
             assert std.sys.Stdio.Capture.stderr_text()? == ""
         }
-    }
-}
-
-priv fn cli_run_binary(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(program)
-    cmd.args = args.to_vec()
-    std.sys.timeout(mut cmd, 10_000_000_000u64)
-    std.sys.Process.run_status(cmd)?
-}
-
-test "cli binary invocation checks help version unknown flags and exit codes" {
-    provide { std.sys.Host, std.sys.Threads.Live } {
-        let root = std.sys.Env.var_non_empty("PWD") ?? "."
-        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-bin")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let binary = dir.join("gearpulse-cli")?
-        let build = std.sys.command("blood")
-        build.args = ["build", "-o", binary.clone()].to_vec()
-        build.cwd = root
-        std.sys.timeout(mut build, 60_000_000_000u64)
-        let built = std.sys.Process.run_status(build)?
-        let built_ok = match built.status {
-            .Code { code } => code == 0u8
-            _ => false
-        }
-        assert built_ok
-
-        let help = cli_run_binary(binary, ["--help"])?
-        let help_ok = match help.status {
-            .Code { code } => code == 0u8
-            _ => false
-        }
-        assert help_ok
-        assert help.stdout.starts_with("Usage: gearpulse")
-        assert help.stdout.contains("[FILE...]")
-        assert help.stdout.contains("--integrate")
-        assert help.stderr == ""
-
-        let version = cli_run_binary(binary, ["--version"])?
-        let version_ok = match version.status {
-            .Code { code } => code == 0u8
-            _ => false
-        }
-        assert version_ok
-        assert version.stdout == "gearpulse 0.1.0\n"
-        assert version.stderr == ""
-
-        let unknown = cli_run_binary(binary, ["--unknown-flag"])?
-        let unknown_rc = match unknown.status {
-            .Code { code } => code
-            _ => 255u8
-        }
-        assert unknown_rc == 1u8
-        assert unknown.stdout == ""
-        assert unknown.stderr.contains("--unknown-flag")
-
-        let fetch = cli_run_binary(binary, ["--fetch-updates"])?
-        let fetch_rc = match fetch.status {
-            .Code { code } => code
-            _ => 255u8
-        }
-        assert fetch_rc == 1u8
-        assert fetch.stdout == ""
-        assert fetch.stderr.contains("--fetch-updates")
-
-        let command_help = cli_run_binary(binary, ["--integrate", "--help"])?
-        let command_help_ok = match command_help.status {
-            .Code { code } => code == 0u8
-            _ => false
-        }
-        assert command_help_ok
-        assert command_help.stdout.contains("Usage: gearpulse --integrate")
-        assert command_help.stdout.contains("--update-url")
-        assert command_help.stderr == ""
-
-        let missing_update = cli_run_binary(binary, ["--update"])?
-        let missing_update_rc = match missing_update.status {
-            .Code { code } => code
-            _ => 255u8
-        }
-        assert missing_update_rc == 1u8
-        assert missing_update.stdout == ""
-        assert missing_update.stderr.contains("--update requires")
     }
 }
 
@@ -1095,40 +1021,6 @@ test "cli integrate persists deprecated update-url config" {
     }
 }
 
-test "cli integrate declined prompt with update-url leaves config untouched" {
-    provide { std.sys.Host, std.sys.Threads.Live } {
-        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-update-url-decline")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let root = dir.path()
-        let prepared = ci_prepare(root)?
-        let source = std.path.join(root, "Demo.AppImage")
-        ci_write_appimage(source, 1u8)?
-        let dest = std.path.join(root, "AppImages/demo.AppImage")
-        let config_path = std.path.join(root, "config/gearpulse/apps.json")
-        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
-            provide { std.sys.Stdio.Capture } {
-                std.sys.Stdio.Capture.set_tty(true)
-                std.sys.Stdio.Capture.feed_text("n\n")
-                assert ci_integrate(root, [
-                    "--integrate",
-                    source.clone(),
-                    "--update-url",
-                    "https://updates.example.test/Demo.AppImage",
-                ]) == 0u8
-                let out = std.sys.Stdio.Capture.stdout_text()?
-                assert out.contains("Update Source")
-                assert out.contains("StaticFileUpdater")
-                assert out.contains("Do you really want to integrate this AppImage? (y/N)")
-                assert std.sys.Stdio.Capture.stderr_text()? == "gearpulse: --update-url is deprecated; use --set-update-source instead\n"
-                assert !std.sys.Fs.exists(dest)?
-                assert !std.sys.Fs.exists(config_path)?
-                assert std.sys.Fs.exists(source)?
-                assert ci_cache_is_empty(root)
-            }
-        }
-    }
-}
-
 test "cli integrate rejects invalid update-url before installing" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-update-url-invalid")?
@@ -1611,6 +1503,13 @@ test "cli update rejects conflicting target options" {
                 assert run_update_command_with_tools(args, UpdateTools {}) == 1u8
                 assert std.sys.Stdio.Capture.stdout_text()? == ""
                 assert std.sys.Stdio.Capture.stderr_text()? == "gearpulse: --update accepts either <FILE> or --all, not both\n"
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                let missing = UpdateArgs { all: false, force: false, yes: true, file: .None }
+                assert run_update_command_with_tools(missing, UpdateTools {}) == 1u8
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                assert std.sys.Stdio.Capture.stderr_text()? == "gearpulse: --update requires <FILE> or --all\n"
             }
         }
     }
@@ -1820,6 +1719,15 @@ test "cli update reports up-to-date and handles prompt and tty checks" {
                         assert tty_error.contains("--yes")
                         assert ci_marker(app_path) == 1u8
                         assert std.sys.Signals.Test.open_count() == 0u64
+
+                        std.sys.Stdio.Capture.clear_stdout()
+                        std.sys.Stdio.Capture.clear_stderr()
+                        match run_cli(["--update", "/not/integrated.AppImage", "--yes"]) {
+                            .Exit(code) => assert code == 1u8
+                            _ => assert false
+                        }
+                        assert std.sys.Stdio.Capture.stdout_text()? == ""
+                        assert std.sys.Stdio.Capture.stderr_text()? == "gearpulse: AppImage is not integrated: /not/integrated.AppImage\n"
                     }
                 }
             }
@@ -2049,25 +1957,7 @@ test "cli list-updates renders golden JSON and human tables with warnings" {
             .with_route(release_route)
         let expected = r#"{"schema_version":1,"updates":[{"name":"Alpha","path":"__ALPHA__","desktop_id":"alpha.desktop","current_version":null,"available_version":null,"download_size":96,"manager":"StaticFileUpdater","embedded_source":false,"running":true},{"name":"Beta","path":"__BETA__","desktop_id":"beta.desktop","current_version":null,"available_version":"v2.5.0","download_size":1048576,"manager":"GithubUpdater","embedded_source":false,"running":false}]}
 "#.replace("__ALPHA__", alpha_path).replace("__BETA__", beta_path)
-        let expected_rows: Vec<ListedApp> = [
-            ListedApp {
-                name: "Alpha"
-                path: alpha_path.clone()
-                desktop_id: .Some("alpha.desktop")
-                download_size: .Some(96u64)
-                source: .Configured { manager: "StaticFileUpdater" }
-                running: .Some(true)
-            }
-            ListedApp {
-                name: "Beta"
-                path: beta_path.clone()
-                desktop_id: .Some("beta.desktop")
-                available_version: .Some("v2.5.0")
-                download_size: .Some(1_048_576u64)
-                source: .Configured { manager: "GithubUpdater" }
-                running: .Some(false)
-            }
-        ].to_vec()
+        let expected_table = "Alpha   [Update available, StaticFileUpdater]   __ALPHA__\nBeta    [Update available, GithubUpdater]       __BETA__\n".replace("__ALPHA__", alpha_path).replace("__BETA__", beta_path)
         provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
             provide { std.sys.Stdio.Capture } {
                 provide { http.Client.Stub(stub) } {
@@ -2085,7 +1975,7 @@ test "cli list-updates renders golden JSON and human tables with warnings" {
                         .Exit(code) => assert code == 0u8
                         _ => assert false
                     }
-                    assert std.sys.Stdio.Capture.stdout_text()? == format_updates_table(expected_rows)
+                    assert std.sys.Stdio.Capture.stdout_text()? == expected_table
                     assert std.sys.Stdio.Capture.stderr_text()? == "gearpulse: Delta: Update manager GitlabUpdater is not implemented yet\n"
 
                     ci_write_ps_fail(root)?

@@ -541,6 +541,7 @@ test "static download rejects truncated bodies and sha1 mismatches" {
                 let truncated_source = StaticSource { url: "https://example.test/truncated.AppImage", embedded: false }
                 let truncated_error = st_download_error(truncated_source, flag)
                 assert truncated_error.kind is .BodyRead
+                assert truncated_error.message.contains("Incomplete download")
                 assert st_no_downloads(downloads_dir)
 
                 let bad_source = StaticSource {

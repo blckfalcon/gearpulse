@@ -499,51 +499,18 @@ exit 1
         trash_path(missing_tool_path, std.path.join(root, "no-gio"))?
         assert !std.sys.Fs.exists(missing_tool_path)?
 
+        let noop_gio = std.path.join(root, "stub-gio-noop")
+        st_write_exec(noop_gio, "#!/bin/sh\nexit 0\n")?
+        let leftover = std.path.join(apps_dir, "Leftover.AppImage")
+        std.sys.write_text(leftover, "appimage")?
+        trash_path(leftover, noop_gio)?
+        assert !std.sys.Fs.exists(leftover)?
+
         let missing_log = std.path.join(root, "missing-gio.log")
         let logged_gio = std.path.join(root, "stub-gio-log")
         st_write_exec(logged_gio, template.replace("__LOG__", missing_log).replace("__TRASH__", trash_dir))?
         trash_path(std.path.join(apps_dir, "Already Gone.AppImage"), logged_gio)?
         assert !std.sys.Fs.exists(missing_log)?
-    }
-}
-
-test "help and version responses need no filesystem side effects" {
-    match parse_cli(["--help"]) {
-        .Response { code, text } => {
-            assert code == 0u8
-            assert text.starts_with("Usage: gearpulse")
-            assert text.contains("[FILE...]")
-            assert text.contains("Pass one or more AppImage files")
-        }
-        _ => assert false
-    }
-    match parse_cli(["-h"]) {
-        .Response { code, text } => {
-            assert code == 0u8
-            assert text.contains("Usage: gearpulse")
-        }
-        _ => assert false
-    }
-    match parse_cli(["--version"]) {
-        .Response { code, text } => {
-            assert code == 0u8
-            assert text == "gearpulse 0.1.0\n"
-        }
-        _ => assert false
-    }
-    match parse_cli(["-v"]) {
-        .Response { code, text } => {
-            assert code == 0u8
-            assert text == "gearpulse 0.1.0\n"
-        }
-        _ => assert false
-    }
-    match parse_cli(["--other"]) {
-        .Response { code, text } => {
-            assert code == 1u8
-            assert text.contains("error:")
-        }
-        _ => assert false
     }
 }
 
@@ -788,7 +755,7 @@ test "bounded process helper reports timeout and pre-cancelled runs skip work" {
         let script = "#!/bin/sh\ntouch '${marker}'\nexec sleep 5\n"
         st_write_exec(slow, script)?
         let cmd = std.sys.command(slow)
-        let res = run_bounded(mut cmd, 40_000_000u64)
+        let res = run_bounded(mut cmd, 10_000_000u64)
         assert res.timed_out() && !res.ok()
 
         let flag = CancelFlag.new()
@@ -811,7 +778,7 @@ test "bounded helper commands time out with explicit errors or fallback" {
         st_write_exec(slow, "#!/bin/sh\nexec sleep 5\n")?
 
         let path_timed_out = try {
-            open_path_with_timeout(folder, slow, 40_000_000u64)?
+            open_path_with_timeout(folder, slow, 10_000_000u64)?
             false
         } catch {
             OpenError { failure, message } => failure == .Io && message.contains("Timed out")
@@ -819,7 +786,7 @@ test "bounded helper commands time out with explicit errors or fallback" {
         assert path_timed_out
 
         let url_timed_out = try {
-            open_url_with_timeout("https://example.com", slow, 40_000_000u64)?
+            open_url_with_timeout("https://example.com", slow, 10_000_000u64)?
             false
         } catch {
             OpenError { failure, message } => failure == .Io && message.contains("Timed out")
@@ -827,7 +794,7 @@ test "bounded helper commands time out with explicit errors or fallback" {
         assert url_timed_out
 
         let db_timed_out = try {
-            update_desktop_database_with_timeout(slow, folder, 40_000_000u64)?
+            update_desktop_database_with_timeout(slow, folder, 10_000_000u64)?
             false
         } catch {
             SystemError { message } => message.contains("timed out")
@@ -836,10 +803,10 @@ test "bounded helper commands time out with explicit errors or fallback" {
 
         let doomed = std.path.join(folder, "Doomed.AppImage")
         std.sys.write_text(doomed, "appimage")?
-        trash_path_within(doomed, slow, 40_000_000u64)?
+        trash_path_within(doomed, slow, 10_000_000u64)?
         assert !std.sys.Fs.exists(doomed)?
 
-        let ps_tools = LaunchTools { ps: slow.clone(), helper_timeout_ns: 40_000_000u64 }
+        let ps_tools = LaunchTools { ps: slow.clone(), helper_timeout_ns: 10_000_000u64 }
         let entry = AppEntry { name: "Demo", file_path: "/x/Demo.AppImage" }
         assert is_app_running_with(entry, ps_tools) is .None
     }

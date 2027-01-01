@@ -357,7 +357,7 @@ test "github release modes latest-pre latest-all tag skip drafts and fetch prere
         let stable_release = gh_release_json("v2.0", false, false, stable_assets)
         let rc_release = gh_release_json("v1.9-rc", false, true, rc_assets)
         let tag_release = gh_release_json("continuous/nightly", false, false, tag_assets)
-        let list_body = "[${draft_release},${stable_release},${rc_release}]"
+        let list_body = "[${draft_release},${rc_release},${stable_release}]"
         let zsync_body = "zsync: 0.6.2\nURL: App-x86_64.AppImage\nSHA-1: ${expected_sha1}\n\n"
 
         let config = http.ClientStubConfig.empty()
@@ -413,12 +413,12 @@ test "github release modes latest-pre latest-all tag skip drafts and fetch prere
             http.ClientStubCtrl.clear_requests()
             let all_source = gh_embedded_source("gh-releases-zsync|owner|repo|latest-all|App-*x86_64.AppImage.zsync")
             let all_update = gh_update(check_github_update(app_path, all_source, HttpOptions {}, .X86_64, flag)?)
-            assert all_update.release_tag == "v2.0"
-            assert all_update.download_url == stable_binary
+            assert all_update.release_tag == "v1.9-rc"
+            assert all_update.download_url == rc_binary
             assert http.ClientStubCtrl.request_count() == 2u64
             let all_requests = http.ClientStubCtrl.requests()
             assert all_requests[0].url == "https://api.github.com/repos/owner/repo/releases"
-            assert all_requests[1].url == stable_zsync
+            assert all_requests[1].url == rc_zsync
 
             http.ClientStubCtrl.clear_requests()
             let tag_source = gh_embedded_source("gh-releases-zsync|owner|repo|continuous/nightly|App-*x86_64.AppImage.zsync")

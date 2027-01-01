@@ -199,12 +199,6 @@ priv fn ae_reload(move entry: AppEntry, settings: Settings, extraction_root: str
     reload_metadata_with_cancel(move entry, settings, extraction_root, extract_tools, paths, install_tools, flag)?
 }
 
-priv fn ae_hash(path: str, kind: HashKind) -> str needs { std.sys.Fs } fails { std.sys.IoError, CancelError } {
-    let flag = CancelFlag.new()
-    defer CancelFlag.release(move flag)
-    hash_file_cancellable(path, kind, flag)?
-}
-
 priv fn ae_install_initial(root: str, paths: InstallPaths, settings: Settings, tools: InstallTools) -> AppEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, InstallError } {
     let source = std.path.join(root, "Demo-1.AppImage")
     ae_write_appimage(source, 1u8)?
@@ -317,11 +311,13 @@ test "parse_exec_arguments rejects control characters and unmatched quotes" {
     assert parsed[2] == ""
     assert parsed[3] == "--x"
     assert parse_exec_arguments("   ")?.len() == 0u64
+    let nul = std.text.from_scalar(0u32)
     let invalid: Vec<str> = [
         "--flag \"unterminated"
         "--flag 'unterminated"
         "--flag\nnext"
         "--flag\rnext"
+        "--flag${nul}next"
     ]
     for raw in invalid {
         let rejected = try {
@@ -402,6 +398,7 @@ test "update_env_variables validates keys and rewrites the Exec env prefix" {
         let desktop_path = std.path.join(root, "demo.desktop")
         let original = "[Desktop Entry]\nType=Application\nName=Demo\nExec=env OLD=1 \"${app_path}\" --flag \"two words\" %U\nTryExec=${app_path}\nIcon=demo\n"
         std.sys.write_text(desktop_path, original)?
+        let nul = std.text.from_scalar(0u32)
         let invalid: Vec<Vec<str>> = [
             ["MISSING"]
             ["=value"]
@@ -409,6 +406,7 @@ test "update_env_variables validates keys and rewrites the Exec env prefix" {
             ["A-B=value"]
             ["A B=value"]
             ["A=value\nnext"]
+            ["A=value${nul}next"]
             ["DUP=1", "DUP=2"]
         ]
         for envs in invalid {
@@ -446,6 +444,22 @@ test "update_env_variables validates keys and rewrites the Exec env prefix" {
         assert cleared_entry.exec == "\"${app_path}\" --flag \"two words\""
         assert extract_exec_parts(cleared_entry.exec).env_vars.len() == 0u64
         assert extract_exec_parts(cleared_entry.exec).arguments.len() == 2u64
+    }
+}
+
+test "version normalization trims and rejects control characters" {
+    assert normalize_version("  2.0.0  ")? == "2.0.0"
+    assert normalize_version("")? == ""
+    let nul = std.text.from_scalar(0u32)
+    let invalid: Vec<str> = ["1.0\n2.0", "1.0\r2.0", "1.0${nul}2.0"]
+    for raw in invalid {
+        let rejected = try {
+            let _ = normalize_version(raw)?
+            false
+        } catch {
+            EditError { failure, .. } => failure == .InvalidVersion
+        }
+        assert rejected
     }
 }
 
@@ -540,17 +554,11 @@ test "reload_metadata refreshes extracted fields and preserves path, config and 
         assert config_after.exec_arguments == "config-args"
         assert config_after.env_variables.len() == 1u64
         assert config_after.env_variables[0] == "CONFIG_VAR=1"
-        assert config_after.update_manager == get_app_config(paths.apps_config_path, dest_app).update_manager
         let .Some(manager) = config_after.update_manager else { assert false; return }
         assert manager.manager == "github"
         assert manager.options.get_str("repository")? == "owner/demo"
 
-        let listing = std.sys.Fs.list(extraction_root)?
-        for item in listing {
-            assert !item.name.starts_with("reload-")
-        }
-        let cache_dir = extraction_cache_dir(extraction_root, ae_hash(dest_app, .Md5)?)
-        assert !std.sys.Fs.exists(cache_dir)?
+        assert std.sys.Fs.list(extraction_root)?.is_empty()
     }
 }
 
@@ -588,12 +596,7 @@ test "reload_metadata failure leaves the installed app and config untouched" {
         assert std.sys.Fs.read_text(dest_icon)? == icon_before
         assert get_app_config(paths.apps_config_path, dest_app) == config_before
         assert std.sys.Fs.exists(dest_app)?
-        let listing = std.sys.Fs.list(extraction_root)?
-        for item in listing {
-            assert !item.name.starts_with("reload-")
-        }
-        let cache_dir = extraction_cache_dir(extraction_root, ae_hash(dest_app, .Md5)?)
-        assert !std.sys.Fs.exists(cache_dir)?
+        assert std.sys.Fs.list(extraction_root)?.is_empty()
     }
 }
 

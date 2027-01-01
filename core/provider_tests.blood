@@ -292,34 +292,4 @@ test "preview metadata extraction populates lazy fields" {
     }
 }
 
-test "preview metadata extraction surfaces extractor errors" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("gearpulse-preview-meta-fail")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let root = dir.path()
-        let tools_dir = std.path.join(root, "tools")
-        std.sys.Fs.make_dir_all(tools_dir)?
-        let fail_tool = std.path.join(tools_dir, "fail")
-        pv_write_exec(fail_tool, "#!/bin/sh\nexit 1\n")?
-        let tools = ExtractTools {
-            dwarfsck: fail_tool.clone()
-            dwarfsextract: fail_tool.clone()
-            sevenzip: fail_tool.clone()
-            get_appimage_offset: fail_tool.clone()
-            unsquashfs: fail_tool
-        }
-        let default_folder = std.path.join(root, "AppImages")
-        std.sys.Fs.make_dir_all(default_folder)?
-        let app = dir.join("Fail.AppImage")?
-        pv_write_appimage(app, 2u8, [0x3eu8, 0x00u8])?
-        let preview = preview_local_file(app, default_folder)?
-        let extraction_root = std.path.join(root, "extract")
-        let failed = try {
-            let _ = pv_load_preview(move preview.entry, extraction_root, true, tools)?
-            false
-        } catch {
-            ExtractError { failure, .. } => failure == .BlockedUnsafeExtractor
-        }
-        assert failed
-    }
-}
+

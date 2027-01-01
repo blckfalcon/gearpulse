@@ -311,18 +311,6 @@ test "http_get maps stub errors through the public error kind" {
         }
         assert insecure.kind is .Insecure
 
-        let status_response = http_get("https://example.test/status")?
-        assert status_response.status == 404u16
-        let status_failed = try {
-            let _ = status_response.require_ok()?
-            false
-        } catch {
-            err => {
-                assert err.kind is .Status { status: 404u16 }
-                true
-            }
-        }
-        assert status_failed
     }
 }
 

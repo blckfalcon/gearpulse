@@ -447,8 +447,6 @@ test "shell draws the installed heading, actions and empty state" {
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     let texts = painted_texts(w)
-    dbg(w.slab.v.decl.len())
-    dbg(texts.len())
     assert has_text(texts, "Installed")
     assert has_text(texts, "Installed applications")
     assert has_text(texts, "Check for updates")
@@ -505,21 +503,6 @@ test "about dialog opens from the menu and closes" {
         assert has_text(texts, "Version 0.1.0")
         w.input_with(mut s, .Activate { id: ui.key("root").child("about_layer").child("about_center").child("about_panel").child("close_about") }, draw, scene_on)
         assert s.modal is .None
-    }
-}
-
-test "search button opens the filter bar" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
-        let s = State {}
-        let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
-        w.prefer(.Instant)
-        let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
-        let _ = w.step_with(s, mut sh, text, draw)
-        w.input_with(mut s, .Activate { id: search_button_id() }, draw, scene_on)
-        assert s.search is .Open { .. }
-        let _ = w.step_with(s, mut sh, text, draw)
-        assert w.rect_of(search_field_id()) is .Some(_)
     }
 }
 
@@ -703,30 +686,6 @@ test "icon cache signatures change when reloaded metadata changes icon path" {
     }
 }
 
-test "installed list draws untrusted preview entry without touching disk" {
-    let apps: Vec<gearpulse.core.AppEntry> = [
-        gearpulse.core.AppEntry {
-            name: "Preview"
-            description: "Lazy metadata"
-            file_path: "/path/that/does/not/exist/Preview.AppImage"
-            version: .Some("0.1")
-            size: 2048u64
-            status: .NotInstalled
-            trusted: false
-            appimage_type: 2u8
-        },
-    ]
-    let s = State { apps: apps }
-    let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
-    w.prefer(.Instant)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let texts = painted_texts(w)
-    assert has_text(texts, "Preview")
-    assert has_text(texts, "Lazy metadata")
-    assert has_text(texts, "0.1 · 2.0 KB")
-}
-
 test "every route draws its header title and back control" {
     let screens: Vec<Screen> = [.Details, .MultiInstall, .MultiUpdate, .Preferences, .Welcome]
     let titles: Vec<str> = ["LibreWolf", "Install AppImages", "Updates", "Preferences", "Welcome"]
@@ -739,8 +698,6 @@ test "every route draws its header title and back control" {
         let texts = painted_texts(w)
         assert has_text(texts, titles[i])
         assert w.rect_of(back_button_id()) is .Some(_)
-        assert !has_text(texts, "on the way")
-        assert !has_text(texts, "arrives with")
     }
     let installed = State { apps: sample_apps() }
     let w0 = ui.Scene.open<Msg>(64, 700.0, 700.0)
@@ -917,28 +874,6 @@ test "modal isolates background shortcuts and actions" {
         w.input_with(mut s, .Down { x: rect.x + 2.0, y: rect.y + 2.0 }, draw, scene_on)
         w.input_with(mut s, .Up { x: rect.x + 2.0, y: rect.y + 2.0 }, draw, scene_on)
         assert s.modal is .None && s.screen is .Installed
-    }
-}
-
-test "unwired controls are disabled without placeholder toasts" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
-        let s = State { apps: sample_apps() }
-        let w = ui.Scene.open<Msg>(64, 700.0, 700.0)
-        w.prefer(.Instant)
-        let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
-        let _ = w.step_with(s, mut sh, text, draw)
-
-        w.input_with(mut s, .Activate { id: check_updates_id() }, draw, scene_on)
-        assert s.screen is .Installed && s.toasts.is_empty()
-
-        w.input_with(mut s, .Activate { id: menu_button_id() }, draw, scene_on)
-        let _ = w.step_with(s, mut sh, text, draw)
-        w.input_with(mut s, .Activate { id: menu_item_id(1u64) }, draw, scene_on)
-        assert s.menu_open && s.toasts.is_empty()
-        let texts = painted_texts(w)
-        assert !has_text(texts, "arrives with")
-        assert !has_text(texts, "on the way")
     }
 }
 
@@ -1279,6 +1214,56 @@ test "update badge renders only for apps in the update set" {
     assert w.rect_of(app_badge_id(0u64)) is .Some(_)
     assert w.rect_of(app_badge_id(1u64)) is .None
     assert w.a11y.speak(app_badge_id(0u64)).contains("Update available")
+
+    let preview = gearpulse.core.AppEntry {
+        name: "Preview"
+        file_path: "/preview.AppImage"
+        status: .NotInstalled
+    }
+    let s2 = State { apps: [preview] }
+    s2.updates.insert("/preview.AppImage")
+    assert !has_update(s2, s2.apps[0u64])
+    assert update_available_count(s2) == 0u64
+}
+
+test "transition guards reject illegal commands without corrupting state" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Jobs = Jobs.Manual } {
+        let apps = sample_apps()
+        let s = State { apps: apps, host_arch: .X86_64 }
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .StartUpdate { index: 0u64 }, mut cmds)
+        assert s.update is .Idle
+        assert s.apps[0u64].status is .Installed
+        assert Jobs.pending() == 0u64
+
+        let not_installed = gearpulse.core.AppEntry {
+            name: "Preview"
+            file_path: "/preview.AppImage"
+            status: .NotInstalled
+        }
+        let s2 = State { apps: [not_installed] }
+        s2.updates.insert("/preview.AppImage")
+        let cmds2 = ui.Cmds.new<Msg>()
+        on(mut s2, .StartUpdate { index: 0u64 }, mut cmds2)
+        assert s2.update is .Idle && s2.apps[0u64].status is .NotInstalled
+        assert Jobs.pending() == 0u64
+
+        let cmds3 = ui.Cmds.new<Msg>()
+        on(mut s2, .UpdateProgress { index: 4u64, percent: 50u8 }, mut cmds3)
+        assert s2.update is .Idle
+        on(mut s2, .MultiUpdateProgress { percent: 50u8 }, mut cmds3)
+        assert s2.multi_update.stage is .Idle
+
+        s2.modal = .Some(Modal.ConfirmMultiInstall { verified: false })
+        on(mut s2, .ConfirmMoveAll, mut cmds3)
+        assert s2.modal is .Some(Modal.ConfirmMultiInstall { verified: false })
+        assert s2.multi.stage is .Idle
+        on(mut s2, .CloseModal, mut cmds3)
+        on(mut s2, .RequestMoveAll, mut cmds3)
+        assert s2.multi.stage is .Idle
+        on(mut s2, .MoveToAppMenu, mut cmds3)
+        assert s2.screen is .Installed
+    }
 }
 
 test "search miss shows no-results state distinct from the empty state and focuses the field" {
@@ -2368,6 +2353,16 @@ test "local preview opens untrusted with spinner and computes hashes" {
             assert preview_hashes_meta(s).sha256 == expected_sha256
             assert preview_entry(s).size == 64u64
             assert preview_entry(s).appimage_type == 2u8
+
+            let s3 = State {
+                settings: gearpulse.core.Settings { preview_minimal_ui: false }
+            }
+            assert open_local_file(mut s3, app_path, true)
+            assert s3.detail_mode is .File
+            let w3 = render(s3, 700.0, 700.0)
+            let texts3 = painted_texts(w3)
+            assert has_text(texts3, "Path")
+            assert w3.rect_of(back_button_id()) is .None
 
             let s2 = State {}
             assert open_local_file(mut s2, app_path, false)

@@ -260,30 +260,24 @@ test "uninstall rejects non-installed entries without touching disk" {
     }
 }
 
-test "external folder app is trashed and cleaned up" {
+test "uninstall removes a desktop Icon inside .icons when entry icon path is missing" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("gearpulse-uninstall-external")?
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-uninstall-desktop-icon")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
         let paths = ut_paths(root)
-        let external_dir = std.path.join(root, "External")
-        let entry = ut_make_entry(paths, external_dir, "ExtApp", true)?
-        assert entry.external_folder
+        let app_dir = std.path.join(root, "AppImages")
+        let entry = ut_make_entry(paths, app_dir, "Demo", false)?
         let app_path = entry.file_path.clone()
-        let desktop_path = (entry.desktop_file_path ?? "").clone()
         let icon_path = (entry.icon_path ?? "").clone()
-        let tools_dir = std.path.join(root, "tools")
-        std.sys.Fs.make_dir_all(tools_dir)?
-        let trash_dir = std.path.join(root, "trash")
-        let gio = std.path.join(tools_dir, "gio")
-        ut_write_gio_stub(gio, std.path.join(root, "gio.log"), trash_dir)?
-        let tools = UninstallTools { gio, update_desktop_database: std.path.join(root, "missing-tool") }
+        entry.icon_path = .None
+        let tools = UninstallTools {
+            gio: std.path.join(root, "missing-gio")
+            update_desktop_database: std.path.join(root, "missing-tool")
+        }
         let result = ut_uninstall(move entry, UninstallOptions {}, paths, tools)?
-
         assert result.status == .NotInstalled
         assert !std.sys.Fs.exists(app_path)?
-        assert std.sys.Fs.exists(std.path.join(trash_dir, "ExtApp.AppImage"))?
-        assert !std.sys.Fs.exists(desktop_path)?
         assert !std.sys.Fs.exists(icon_path)?
         assert load_app_configs(paths.apps_config_path).len() == 0u64
     }

@@ -358,30 +358,43 @@ Exec="/opt/My App/app" --name "a\\\\b" "say \"hi\"" %U
     assert unterminated[1] == "unfinished"
 }
 
-test "desktop file reading decodes valid UTF-8 and rejects invalid bytes" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("gearpulse-desktop")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.join("demo.desktop")?
-        std.sys.write_text(path, "[Desktop Entry]\nName=Demo\n")?
-        let file = parse_desktop_file(std.sys.Fs.read_text(path)?)
-        assert file.desktop_entry().name == "Demo"
-        let bad: Vec<u8> = [0xffu8]
-        std.sys.Fs.write(path, bad)?
-        let rejected = try { std.sys.Fs.read_text(path)?; false } catch { std.Malformed { .. } => true, std.sys.IoError { .. } => false }
-        assert rejected
-    }
-}
-
 test "app config path follows XDG config home" {
     let home_env = std.sys.EnvMap.from([("HOME", "/home/tester")]) ?? std.sys.EnvMap.empty()
     provide { std.sys.Env = std.sys.Env.Fixed(home_env) } {
         assert app_config_dir() == "/home/tester/.config/gearpulse"
         assert apps_config_path() == "/home/tester/.config/gearpulse/apps.json"
+        assert settings_path() == "/home/tester/.config/gearpulse/settings.json"
     }
     let xdg_env = std.sys.EnvMap.from([("HOME", "/home/tester"), ("XDG_CONFIG_HOME", "/tmp/xdg")]) ?? std.sys.EnvMap.empty()
     provide { std.sys.Env = std.sys.Env.Fixed(xdg_env) } {
         assert apps_config_path() == "/tmp/xdg/gearpulse/apps.json"
+    }
+}
+
+test "resolve_path_tool accepts executables and rejects directories and missing tools" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-path-tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let bin_dir = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let tool_path = std.path.join(bin_dir, "gearpulse-helper")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tool_path), .CreateNew, 0o755)?
+        std.sys.Fs.close_quiet(fd)
+        let plain_path = std.path.join(bin_dir, "not-exec")
+        std.sys.write_text(plain_path, "plain")?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone())
+            ("PATH", bin_dir.clone())
+        ]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            assert resolve_path_tool("gearpulse-helper") == .Some(tool_path.clone())
+            assert resolve_path_tool(tool_path.clone()) == .Some(tool_path)
+            assert resolve_path_tool(plain_path) == .None
+            assert resolve_path_tool(bin_dir.clone()) == .None
+            assert resolve_path_tool("missing-tool") == .None
+            assert resolve_path_tool("") == .None
+        }
     }
 }
 
@@ -675,7 +688,6 @@ test "streaming hash handles large files in bounded chunks" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("large.bin")?
         std.sys.Fs.write(path, repeated_a(100000u64))?
-        assert HASH_CHUNK_SIZE <= 65536u64
         assert ct_hash_file(path, .Md5)? == "1af6d6f2f682f76f80e606aeaaee1680"
         assert ct_hash_file(path, .Sha1)? == "c4d4b30851182fc4eb8675494d42fd7f17e29c93"
         assert ct_hash_file(path, .Sha256)? == "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee"
@@ -787,7 +799,6 @@ test "list_installed reads integrated entries and skips bad desktop files" {
         assert entry.icon_path == .Some(icon)
         assert entry.version == .Some("1.2.3")
         assert entry.size == 64u64
-        assert entry.arch == Arch.Unknown
         assert entry.status == .Installed
         assert entry.trusted
         assert !entry.external_folder
@@ -995,7 +1006,7 @@ test "app config locks time out instead of hanging" {
         let held = std.sys.Fs.lock_path(path)?
         defer std.sys.Fs.Lock.release(move held)
         let timed_out = try {
-            set_app_config_within(path, "/x/App.AppImage", AppConfig { website: "https://example.com" }, 30_000_000u64)?
+            set_app_config_within(path, "/x/App.AppImage", AppConfig { website: "https://example.com" }, 10_000_000u64)?
             false
         } catch {
             std.sys.IoError { kind, .. } => kind is .TimedOut

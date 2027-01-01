@@ -624,3 +624,32 @@ test "icon lookup rejects path traversal and works without any metadata" {
         assert std.sys.Fs.list(empty_meta.cache_dir)?.len() == 0u64
     }
 }
+
+test "extract metadata rejects cancellation and missing appimages" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-extract-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let missing = std.path.join(root, "missing.AppImage")
+        let extraction_root = std.path.join(root, "extract")
+        let flag = CancelFlag.new()
+        CancelFlag.cancel(flag)
+        defer CancelFlag.release(move flag)
+        let cancelled = try {
+            let _ = extract_metadata_with_cancel(missing.clone(), extraction_root.clone(), true, ExtractTools {}, flag)?
+            false
+        } catch {
+            ExtractError { failure, .. } => failure == .Cancelled
+        }
+        assert cancelled
+        let flag2 = CancelFlag.new()
+        defer CancelFlag.release(move flag2)
+        let failed = try {
+            let _ = extract_metadata_with_cancel(missing, extraction_root, true, ExtractTools {}, flag2)?
+            false
+        } catch {
+            ExtractError { failure, .. } => failure == .Io
+        }
+        assert failed
+    }
+}
