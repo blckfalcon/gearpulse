@@ -1,0 +1,575 @@
+namespace gearpulse.core
+
+priv fn http_test_env(dir: std.r#test.TempDir) -> std.sys.EnvMap {
+    let root = dir.path()
+    let cache = std.path.join(root, "cache")
+    std.sys.EnvMap.from([
+        ("HOME", root),
+        ("XDG_CACHE_HOME", cache),
+    ]) ?? std.sys.EnvMap.empty()
+}
+
+priv fn http_test_downloads_dir(dir: std.r#test.TempDir) -> str {
+    let cache = std.path.join(dir.path(), "cache")
+    std.path.join(std.path.join(cache, "gearpulse"), "tmp/downloads")
+}
+
+priv fn http_test_get_error(url: str, options: HttpOptions = HttpOptions {}) -> Option<HttpError> needs { http.Client } {
+    try {
+        let response = http_get(url, options)?
+        let _ = response
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+}
+
+test "http_get returns body metadata and records the request" {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("Content-Length", "5")?
+    headers.set("ETag", "\"release-1\"")?
+    let body: Vec<u8> = std.bytes.of_str("hello")
+    let route = http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/version" },
+        200u16,
+        move headers,
+        move body,
+    )
+    let config = http.ClientStubConfig.empty().with_route(route)
+    let options = HttpOptions {
+        connect_ms: 1_234u64
+        headers_ms: 2_345u64
+        total_ms: 3_456u64
+        idle_ms: 4_567u64
+        max_response_bytes: 1_024u64
+    }
+    provide { http.Client.Stub(config) } {
+        let response = http_get("https://example.test/version", options)?
+        assert response.status == 200u16
+        assert response.body == std.bytes.of_str("hello")
+        assert response.content_length == Option.Some(5u64)
+        assert response.etag == Option.Some("\"release-1\"")
+        assert response.is_ok()
+        assert response.body_text()? == "hello"
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].method == http.Method.Get
+        assert requests[0].url == "https://example.test/version"
+        assert requests[0].timeout.connect_ms == 1_234u64
+        assert requests[0].timeout.headers_ms == 2_345u64
+        assert requests[0].timeout.total_ms == 3_456u64
+        assert requests[0].timeout.idle_ms == 4_567u64
+        assert requests[0].max_response_bytes == 1_024u64
+    }
+}
+
+test "http_head reads headers without a body and require_ok maps status" {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("Content-Length", "4096")?
+    headers.set("ETag", "W/\"weak\"")?
+    let head = http.StubRoute.ok(
+        http.Method.Head,
+        http.StubMatch.Exact { path: "/app.AppImage" },
+        200u16,
+        move headers,
+        [],
+    )
+    let missing = http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/missing" },
+        404u16,
+        "not found",
+    )
+    let config = http.ClientStubConfig.empty().with_route(head).with_route(missing)
+    provide { http.Client.Stub(config) } {
+        let response = http_head("https://example.test/app.AppImage")?
+        assert response.status == 200u16
+        assert response.body.len() == 0u64
+        assert response.content_length == Option.Some(4096u64)
+        assert response.etag == Option.Some("W/\"weak\"")
+
+        let not_found = http_get("https://example.test/missing")?
+        assert not_found.status == 404u16
+        assert !not_found.is_ok()
+        let failed = try {
+            let ok = not_found.require_ok()?
+            let _ = ok
+            false
+        } catch {
+            err => {
+                assert err.kind is .Status { status: 404u16 }
+                true
+            }
+        }
+        assert failed
+    }
+}
+
+test "http_get follows redirects when the redirect layer is provided" {
+    let moved_headers: http.ClientHeaders = http.ClientHeaders.new()
+    moved_headers.set("Location", "/final")?
+    let moved = http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/moved" },
+        302u16,
+        move moved_headers,
+        std.bytes.of_str("redirecting"),
+    )
+    let final = http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/final" },
+        200u16,
+        "final body",
+    )
+    let config = http.ClientStubConfig.empty().with_route(moved).with_route(final)
+    provide { http.Client.Stub(config), http.Client.Redirects(http.RedirectConfig {}) } {
+        let response = http_get("https://example.test/moved")?
+        assert response.status == 200u16
+        assert response.body_text()? == "final body"
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].url == "https://example.test/moved"
+        assert requests[1].url == "https://example.test/final"
+    }
+}
+
+test "redirect downgrade and loop errors map to HttpError" {
+    let downgrade_headers: http.ClientHeaders = http.ClientHeaders.new()
+    downgrade_headers.set("Location", "http://example.test/final")?
+    let downgrade = http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/secure" },
+        302u16,
+        move downgrade_headers,
+        [],
+    )
+    let loop_headers: http.ClientHeaders = http.ClientHeaders.new()
+    loop_headers.set("Location", "/loop")?
+    let loop_route = http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/loop" },
+        302u16,
+        move loop_headers,
+        [],
+    )
+    let config = http.ClientStubConfig.empty().with_route(downgrade).with_route(loop_route)
+    provide { http.Client.Stub(config), http.Client.Redirects(http.RedirectConfig { max_redirects: 2u32 }) } {
+        let downgrade_error = http_test_get_error("https://example.test/secure") ?? fail HttpError {
+            kind: .Malformed
+            message: "expected downgrade error"
+        }
+        assert downgrade_error.kind is .Redirect
+
+        let loop_error = http_test_get_error("https://example.test/loop") ?? fail HttpError {
+            kind: .Malformed
+            message: "expected loop error"
+        }
+        assert loop_error.kind is .TooManyRedirects
+    }
+}
+
+test "client errors map to transport offline and status kinds" {
+    let req_err = http.ClientError.Request {
+        method: http.Method.Get
+        url: "https://example.test/x"
+        kind: http.RequestError.Connect { detail: "example.test: Network is unreachable" }
+    }
+    let offline = map_client_error(move req_err)
+    assert offline.kind is .Offline
+    assert offline.is_offline()
+
+    let dns_err = http.ClientError.Request {
+        method: http.Method.Get
+        url: "https://example.test/x"
+        kind: http.RequestError.Dns { host: "example.test", detail: "no address found" }
+    }
+    let dns = map_client_error(move dns_err)
+    assert dns.kind is .Dns
+    assert dns.is_offline()
+
+    let tls_err = http.ClientError.Request {
+        method: http.Method.Get
+        url: "https://example.test/x"
+        kind: http.RequestError.Tls { kind: .UnknownCa, detail: "bad chain" }
+    }
+    assert map_client_error(move tls_err).kind is .Tls
+
+    let timeout_err = http.ClientError.Request {
+        method: http.Method.Get
+        url: "https://example.test/x"
+        kind: http.RequestError.Timeout { phase: .Total }
+    }
+    assert map_client_error(move timeout_err).kind is .Timeout
+
+    let cancelled_err = http.ClientError.Request {
+        method: http.Method.Get
+        url: "https://example.test/x"
+        kind: http.RequestError.Cancelled
+    }
+    assert map_client_error(move cancelled_err).kind is .Cancelled
+
+    let insecure_err = http.ClientError.Request {
+        method: http.Method.Get
+        url: "http://example.test/x"
+        kind: http.RequestError.Insecure
+    }
+    assert map_client_error(move insecure_err).kind is .Insecure
+
+    let private_err = http.ClientError.Request {
+        method: http.Method.Get
+        url: "https://127.0.0.1/x"
+        kind: http.RequestError.PrivateAddress { host: "127.0.0.1", addr: "127.0.0.1" }
+    }
+    assert map_client_error(move private_err).kind is .PrivateAddress
+
+    let invalid_err = http.ClientError.Request {
+        method: http.Method.Get
+        url: "not a url"
+        kind: http.RequestError.InvalidUrl { detail: "bad url" }
+    }
+    assert map_client_error(move invalid_err).kind is .InvalidUrl
+
+    let transport_err = http.ClientError.Request {
+        method: http.Method.Get
+        url: "https://example.test/x"
+        kind: http.RequestError.Transport { detail: "connection reset" }
+    }
+    assert map_client_error(move transport_err).kind is .Transport
+
+    let body_read_err = http.ClientError.Request {
+        method: http.Method.Get
+        url: "https://example.test/x"
+        kind: http.RequestError.BodyRead { detail: "short body" }
+    }
+    assert map_client_error(move body_read_err).kind is .BodyRead
+
+    let too_large_err = http.ClientError.Response {
+        method: http.Method.Get
+        url: "https://example.test/x"
+        status: 200u16
+        headers: http.ClientHeaders.new()
+        body: []
+        kind: http.ResponseError.BodyTooLarge { seen: 100u64, max: 10u64 }
+    }
+    assert map_client_error(move too_large_err).kind is .TooLarge
+
+    let malformed_err = http.ClientError.Response {
+        method: http.Method.Get
+        url: "https://example.test/x"
+        status: 200u16
+        headers: http.ClientHeaders.new()
+        body: []
+        kind: http.ResponseError.Malformed { detail: "bad framing" }
+    }
+    assert map_client_error(move malformed_err).kind is .Malformed
+
+    let status_err = http.ClientError.Response {
+        method: http.Method.Get
+        url: "https://example.test/x"
+        status: 503u16
+        headers: http.ClientHeaders.new()
+        body: []
+        kind: http.ResponseError.Status
+    }
+    assert map_client_error(move status_err).kind is .Status { status: 503u16 }
+}
+
+test "http_get maps stub errors through the public error kind" {
+    let offline_route = http.StubRoute.err(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/offline" },
+        http.RequestError.Connect { detail: "example.test: Network is unreachable" },
+    )
+    let insecure_route = http.StubRoute.err(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/insecure" },
+        http.RequestError.Insecure,
+    )
+    let status_route = http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/status" },
+        404u16,
+        "missing",
+    )
+    let config = http.ClientStubConfig.empty()
+        .with_route(offline_route)
+        .with_route(insecure_route)
+        .with_route(status_route)
+    provide { http.Client.Stub(config) } {
+        let offline = http_test_get_error("https://example.test/offline") ?? fail HttpError {
+            kind: .Malformed
+            message: "expected offline error"
+        }
+        assert offline.kind is .Offline
+        assert offline.is_offline()
+        assert offline.message.contains("Network is unreachable")
+
+        let insecure = http_test_get_error("http://example.test/insecure") ?? fail HttpError {
+            kind: .Malformed
+            message: "expected insecure error"
+        }
+        assert insecure.kind is .Insecure
+
+        let status_response = http_get("https://example.test/status")?
+        assert status_response.status == 404u16
+        let status_failed = try {
+            let _ = status_response.require_ok()?
+            false
+        } catch {
+            err => {
+                assert err.kind is .Status { status: 404u16 }
+                true
+            }
+        }
+        assert status_failed
+    }
+}
+
+test "http_get enforces the response size cap" {
+    let big = http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/big" },
+        200u16,
+        "0123456789",
+    )
+    let config = http.ClientStubConfig.empty().with_route(big)
+    provide { http.Client.Stub(config) } {
+        let error = http_test_get_error(
+            "https://example.test/big",
+            HttpOptions { max_response_bytes: 4u64 },
+        ) ?? fail HttpError {
+            kind: .Malformed
+            message: "expected body too large error"
+        }
+        assert error.kind is .TooLarge
+    }
+}
+
+test "download_to_temp streams chunks to a temp file and reports progress" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-download")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let env = http_test_env(dir)
+        let payload: Vec<u8> = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        let expected: Vec<u8> = payload.clone()
+        let total = payload.len()
+        let headers: http.ClientHeaders = http.ClientHeaders.new()
+        headers.set("Content-Length", std.text.show(total)) ?? ()
+        headers.set("ETag", "\"app-v1\"")?
+        let route = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/app.AppImage" },
+            200u16,
+            move headers,
+            move payload,
+        )
+        let config = http.ClientStubConfig.empty().with_route(route).with_chunk_size(7u64)
+        let cache_env = env
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(cache_env) } {
+            provide { http.Client.Stub(config) } {
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let calls = 0u64
+                let last_done = 0u64
+                let last_total: Option<u64> = Option.None
+                let max_step = 0u64
+                let previous = 0u64
+                let downloaded = download_to_temp(
+                    "https://example.test/app.AppImage",
+                    HttpOptions {},
+                    { done, total_bytes =>
+                        calls += 1u64
+                        if done > previous { max_step = std.num.max<u64>(max_step, done - previous) }
+                        previous = done
+                        last_done = done
+                        last_total = total_bytes
+                    },
+                    flag,
+                )?
+                assert downloaded.size == total
+                assert downloaded.status == 200u16
+                assert downloaded.content_length == Option.Some(total)
+                assert downloaded.etag == Option.Some("\"app-v1\"")
+                assert downloaded.path.starts_with(http_test_downloads_dir(dir))
+                assert std.sys.Fs.exists(downloaded.path)?
+                assert std.sys.Fs.read(downloaded.path)? == expected
+                assert calls == 1u64 + (total + 6u64) / 7u64
+                assert last_done == total
+                assert last_total == Option.Some(total)
+                assert max_step <= 7u64
+            }
+        }
+    }
+}
+
+test "download_to_temp streams a large response in bounded chunks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-download-large")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let env = http_test_env(dir)
+        let text = std.text.repeat("0123456789abcdef", 16_384u64)
+        let payload: Vec<u8> = std.bytes.of_str(text)
+        let expected: Vec<u8> = payload.clone()
+        let total = payload.len()
+        let route = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/large.AppImage" },
+            200u16,
+            http.ClientHeaders.new(),
+            move payload,
+        )
+        let config = http.ClientStubConfig.empty().with_route(route)
+        let cache_env = env
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(cache_env) } {
+            provide { http.Client.Stub(config) } {
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let calls = 0u64
+                let previous = 0u64
+                let max_step = 0u64
+                let downloaded = download_to_temp(
+                    "https://example.test/large.AppImage",
+                    HttpOptions {},
+                    { done, _ =>
+                        calls += 1u64
+                        if done > previous { max_step = std.num.max<u64>(max_step, done - previous) }
+                        previous = done
+                    },
+                    flag,
+                )?
+                assert total == 262_144u64
+                assert downloaded.size == total
+                assert downloaded.path.starts_with(http_test_downloads_dir(dir))
+                assert std.sys.Fs.read(downloaded.path)? == expected
+                assert calls == 1u64 + (total + DOWNLOAD_CHUNK_BYTES - 1u64) / DOWNLOAD_CHUNK_BYTES
+                assert max_step <= DOWNLOAD_CHUNK_BYTES
+            }
+        }
+    }
+}
+
+test "download_to_temp rejects non-2xx and read failures without leaving a partial file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-download-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let downloads_dir = http_test_downloads_dir(dir)
+        let env = http_test_env(dir)
+        let missing = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/missing" },
+            404u16,
+            "not found",
+        )
+        let broken_reply = http.StubReply.BodyErr {
+            status: 200u16
+            prefix: std.bytes.of_str("partial-bytes")
+            kind: http.RequestError.Transport { detail: "connection reset" }
+        }
+        let broken = http.StubRoute.any(http.StubMatch.Exact { path: "/broken" }, broken_reply)
+        let config = http.ClientStubConfig.empty().with_route(missing).with_route(broken).with_chunk_size(4u64)
+        let cache_env = env
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(cache_env) } {
+            provide { http.Client.Stub(config) } {
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let status_failed = try {
+                    let _ = download_to_temp("https://example.test/missing", HttpOptions {}, { _, _ => () }, flag)?
+                    false
+                } catch {
+                    err => {
+                        assert err.kind is .Status { status: 404u16 }
+                        true
+                    }
+                }
+                assert status_failed
+                let missing_dir = std.sys.Fs.exists(downloads_dir)?
+                assert !missing_dir || std.sys.Fs.list(downloads_dir)?.len() == 0u64
+
+                let read_failed = try {
+                    let _ = download_to_temp("https://example.test/broken", HttpOptions {}, { _, _ => () }, flag)?
+                    false
+                } catch {
+                    err => {
+                        assert err.kind is .BodyRead || err.kind is .Transport
+                        true
+                    }
+                }
+                assert read_failed
+                let dir_exists = std.sys.Fs.exists(downloads_dir)?
+                assert !dir_exists || std.sys.Fs.list(downloads_dir)?.len() == 0u64
+            }
+        }
+    }
+}
+
+test "download_to_temp cancels before open and between chunks and cleans up" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-download-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let downloads_dir = http_test_downloads_dir(dir)
+        let env = http_test_env(dir)
+        let payload: Vec<u8> = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        let headers: http.ClientHeaders = http.ClientHeaders.new()
+        headers.set("Content-Length", std.text.show(payload.len())) ?? ()
+        let route = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/app.AppImage" },
+            200u16,
+            move headers,
+            move payload,
+        )
+        let config = http.ClientStubConfig.empty().with_route(route).with_chunk_size(4u64)
+        let cache_env = env
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(cache_env) } {
+            provide { http.Client.Stub(config) } {
+                let pre_cancel = CancelFlag.new()
+                CancelFlag.cancel(pre_cancel)
+                defer CancelFlag.release(move pre_cancel)
+                let pre_failed = try {
+                    let _ = download_to_temp("https://example.test/app.AppImage", HttpOptions {}, { _, _ => () }, pre_cancel)?
+                    false
+                } catch {
+                    err => {
+                        assert err.kind is .Cancelled
+                        assert err.message == "Download cancelled"
+                        true
+                    }
+                }
+                assert pre_failed
+                assert http.ClientStubCtrl.request_count() == 0u64
+                let dir_exists = std.sys.Fs.exists(downloads_dir)?
+                assert !dir_exists || std.sys.Fs.list(downloads_dir)?.len() == 0u64
+
+                http.ClientStubCtrl.clear_requests()
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let flag_from_progress = CancelFlag.share(flag)
+                defer CancelFlag.release(move flag_from_progress)
+                let progress_calls = 0u64
+                let mid_failed = try {
+                    let _ = download_to_temp(
+                        "https://example.test/app.AppImage",
+                        HttpOptions {},
+                        { done, _ =>
+                            progress_calls += 1u64
+                            if done >= 8u64 { CancelFlag.cancel(flag_from_progress) }
+                        },
+                        flag,
+                    )?
+                    false
+                } catch {
+                    err => {
+                        assert err.kind is .Cancelled
+                        true
+                    }
+                }
+                assert mid_failed
+                assert progress_calls == 3u64
+                assert http.ClientStubCtrl.request_count() == 1u64
+                let partial_dir_exists = std.sys.Fs.exists(downloads_dir)?
+                assert !partial_dir_exists || std.sys.Fs.list(downloads_dir)?.len() == 0u64
+            }
+        }
+    }
+}

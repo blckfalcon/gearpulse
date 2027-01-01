@@ -1,0 +1,316 @@
+namespace gearpulse.core
+
+pub const HTTP_MAX_RESPONSE_BYTES: u64 = 8_388_608u64
+pub const DOWNLOAD_CHUNK_BYTES: u64 = 65_536u64
+
+@derive(Eq, Copy, Show)
+pub struct HttpOptions {
+    pub connect_ms: u64 = 10_000u64
+    pub headers_ms: u64 = 30_000u64
+    pub total_ms: u64 = 60_000u64
+    pub idle_ms: u64 = 30_000u64
+    pub max_response_bytes: u64 = HTTP_MAX_RESPONSE_BYTES
+}
+
+pub fn HttpOptions.default() -> HttpOptions {
+    HttpOptions {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum HttpErrorKind {
+    Offline
+    Dns
+    Connect
+    Tls
+    Timeout
+    Cancelled
+    Insecure
+    PrivateAddress
+    InvalidUrl
+    InvalidRequest
+    Redirect
+    TooManyRedirects
+    Status { status: u16 }
+    TooLarge
+    Malformed
+    Transport
+    BodyRead
+    Io
+}
+
+@derive(Eq, Show)
+pub struct HttpError {
+    pub kind: HttpErrorKind
+    pub message: str
+}
+
+pub fn HttpError.is_offline(err: HttpError) -> bool {
+    match err.kind {
+        .Offline | .Dns => true
+        _ => false
+    }
+}
+
+@derive(Eq)
+pub struct HttpResponse {
+    pub status: u16
+    pub body: Vec<u8>
+    pub content_length: Option<u64>
+    pub etag: Option<str>
+    pub headers: http.ClientHeaders
+}
+
+pub fn HttpResponse.is_ok(r: HttpResponse) -> bool {
+    r.status >= 200u16 && r.status < 300u16
+}
+
+pub fn HttpResponse.require_ok(move r: HttpResponse) -> HttpResponse fails { HttpError } {
+    if r.is_ok() { return r }
+    fail http_status_error(r.status)
+}
+
+pub fn HttpResponse.body_text(r: HttpResponse) -> str fails { HttpError } {
+    std.text.from_utf8_slice(r.body.view_of()) catch {
+        std.Malformed { at } => fail HttpError {
+            kind: .Malformed
+            message: "Response body is not valid UTF-8 at byte ${at}"
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct DownloadedFile {
+    pub path: str
+    pub size: u64
+    pub status: u16
+    pub content_length: Option<u64> = Option<u64>.None
+    pub etag: Option<str> = Option<str>.None
+}
+
+pub fn live_client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig {
+        allow_http: true
+        allow_private_ips: true
+    }
+}
+
+pub fn map_client_error(move err: http.ClientError) -> HttpError {
+    let message = err.describe()
+    let kind = match move err {
+        http.ClientError.Request { kind, .. } => map_request_error(kind)
+        http.ClientError.Response { status, kind, .. } => map_response_error(kind, status)
+    }
+    HttpError { kind, message }
+}
+
+priv fn map_request_error(kind: http.RequestError) -> HttpErrorKind {
+    match kind {
+        http.RequestError.InvalidUrl { .. } => .InvalidUrl
+        http.RequestError.InvalidHeader { .. } => .InvalidRequest
+        http.RequestError.Insecure => .Insecure
+        http.RequestError.PrivateAddress { .. } => .PrivateAddress
+        http.RequestError.Downgrade { .. } | http.RequestError.BadRedirect { .. } => .Redirect
+        http.RequestError.TooManyRedirects { .. } => .TooManyRedirects
+        http.RequestError.Connect { detail } =>
+            if offline_connect_detail(detail) { .Offline } else { .Connect },
+        http.RequestError.Dns { .. } => .Dns
+        http.RequestError.Tls { .. } => .Tls
+        http.RequestError.Timeout { .. } => .Timeout
+        http.RequestError.Cancelled => .Cancelled
+        http.RequestError.Transport { .. } => .Transport
+        http.RequestError.BodyRead { .. } => .BodyRead
+    }
+}
+
+priv fn map_response_error(kind: http.ResponseError, status: u16) -> HttpErrorKind {
+    match kind {
+        http.ResponseError.Status => .Status { status }
+        http.ResponseError.BodyTooLarge { .. } => .TooLarge
+        http.ResponseError.Decode { .. } | http.ResponseError.Malformed { .. } => .Malformed
+    }
+}
+
+priv fn offline_connect_detail(detail: str) -> bool {
+    detail.contains("Network is unreachable")
+        || detail.contains("No route to host")
+        || detail.contains("Host is down")
+        || detail.contains("Host is unreachable")
+        || detail.contains("Network is down")
+        || detail.contains("no reachable address")
+}
+
+pub fn response_content_length(headers: http.ClientHeaders) -> Option<u64> {
+    let raw = headers.get("Content-Length") ?? return .None
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    try {
+        Option.Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+        std.Overflow { .. } => Option.None
+    }
+}
+
+pub fn response_etag(headers: http.ClientHeaders) -> Option<str> {
+    let raw = headers.get("ETag") ?? return .None
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    Option.Some(trimmed.clone())
+}
+
+priv fn build_request(method: http.Method, url: str, options: HttpOptions) -> http.ClientRequest {
+    let timeout = http.ClientTimeout {
+        connect_ms: options.connect_ms
+        headers_ms: options.headers_ms
+        total_ms: options.total_ms
+        idle_ms: options.idle_ms
+    }
+    http.ClientRequest.new(method, url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(options.max_response_bytes)
+}
+
+pub fn http_get(
+    url: str,
+    options: HttpOptions = HttpOptions {},
+) -> HttpResponse needs { http.Client } fails { HttpError } {
+    let request = build_request(http.Method.Get, url, options)
+    let response = http.Client.execute(request) catch {
+        err => fail map_client_error(move err)
+    }
+    response_from_client(move response)
+}
+
+pub fn http_head(
+    url: str,
+    options: HttpOptions = HttpOptions {},
+) -> HttpResponse needs { http.Client } fails { HttpError } {
+    let request = build_request(http.Method.Head, url, options)
+    let response = http.Client.execute(request) catch {
+        err => fail map_client_error(move err)
+    }
+    response_from_client(move response)
+}
+
+priv fn response_from_client(move response: http.ClientResponse) -> HttpResponse {
+    let http.ClientResponse { status, headers, body, .. } = move response
+    let content_length = response_content_length(headers)
+    let etag = response_etag(headers)
+    HttpResponse {
+        status
+        body
+        content_length
+        etag
+        headers
+    }
+}
+
+pub fn download_to_temp(
+    url: str,
+    options: HttpOptions,
+    on_progress: (u64, Option<u64>) -> (),
+    cancel: CancelFlag,
+) -> DownloadedFile needs { http.Client, std.sys.Fs, std.sys.Env } fails { HttpError } {
+    check_download_cancel(cancel)?
+    let request = build_request(http.Method.Get, url, options)
+    let opened = http.Client.open(request) catch {
+        err => fail map_client_error(move err)
+    }
+    finish_download(move opened, on_progress, cancel)?
+}
+
+priv fn check_download_cancel(cancel: CancelFlag) -> () fails { HttpError } {
+    if cancel.is_cancelled() { fail cancelled_error() }
+}
+
+priv fn cancelled_error() -> HttpError {
+    HttpError { kind: .Cancelled, message: "Download cancelled" }
+}
+
+priv fn http_status_error(status: u16) -> HttpError {
+    let reason = http.reason(status)
+    if reason.is_empty() {
+        return HttpError { kind: .Status { status }, message: "HTTP ${status}" }
+    }
+    HttpError { kind: .Status { status }, message: "HTTP ${status} ${reason}" }
+}
+
+priv fn io_error(path: str, kind: std.sys.IoKind) -> HttpError {
+    HttpError { kind: .Io, message: "${path}: ${std.sys.IoKind.message(kind)}" }
+}
+
+priv fn remove_partial_file(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn download_temp_path() -> str needs { std.sys.Fs, std.sys.Env } fails { HttpError } {
+    let dir = std.path.join(run_temp_dir(), "downloads")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+    }
+    let seed = std.sys.Fs.temp_seed(std.path.join(dir, "download"))
+    let name = std.text.Builder.with_capacity(48u64)
+    name.push_str("download-")
+    name.push_i64(seed.0.to_i64())
+    name.push_scalar(45u32)
+    name.push_u64(seed.1)
+    name.push_str(".part")
+    std.path.join(dir, name.finish())
+}
+
+priv fn finish_download(
+    move opened: http.OpenedResponse,
+    on_progress: (u64, Option<u64>) -> (),
+    cancel: CancelFlag,
+) -> DownloadedFile needs { http.Client, std.sys.Fs, std.sys.Env } fails { HttpError } {
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    check_download_cancel(cancel)?
+    if status < 200u16 || status >= 300u16 {
+        fail http_status_error(status)
+    }
+    let content_length = response_content_length(headers)
+    let etag = response_etag(headers)
+    let path = download_temp_path()?
+    let fd = std.sys.Fs.open(path, .CreateNew) catch {
+        std.sys.IoError { path: bad, kind } => fail io_error(bad, kind)
+    }
+    errdefer remove_partial_file(path)
+    defer std.sys.Fs.close_quiet(move fd)
+    let written = stream_download_body(mut body, fd, content_length, on_progress, cancel)?
+    DownloadedFile {
+        path
+        size: written
+        status
+        content_length
+        etag
+    }
+}
+
+priv fn stream_download_body(
+    mut body: http.BodyHandle,
+    fd: std.os.Fd,
+    content_length: Option<u64>,
+    on_progress: (u64, Option<u64>) -> (),
+    cancel: CancelFlag,
+) -> u64 needs { http.Client, std.sys.Fs } fails { HttpError } {
+    on_progress(0u64, content_length)
+    let written = 0u64
+    while true {
+        check_download_cancel(cancel)?
+        let chunk = http.Client.read_body(mut body, DOWNLOAD_CHUNK_BYTES) catch {
+            err => fail map_client_error(move err)
+        }
+        let size = chunk.data.len()
+        if size > 0u64 {
+            std.sys.Fs.write_all(fd, chunk.data.view_of()) catch {
+                std.sys.IoError { path, kind } => fail io_error(path, kind)
+            }
+            written += size
+            on_progress(written, content_length)
+            check_download_cancel(cancel)?
+        }
+        if chunk.done { break }
+    }
+    written
+}
