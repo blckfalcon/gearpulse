@@ -1,0 +1,842 @@
+namespace gearpulse.core
+
+priv fn gh_test_env(dir: std.r#test.TempDir) -> std.sys.EnvMap {
+    let root = dir.path()
+    let cache = std.path.join(root, "cache")
+    std.sys.EnvMap.from([
+        ("HOME", root),
+        ("XDG_CACHE_HOME", cache),
+    ]) ?? std.sys.EnvMap.empty()
+}
+
+priv fn gh_downloads_dir(dir: std.r#test.TempDir) -> str {
+    let cache = std.path.join(dir.path(), "cache")
+    std.path.join(std.path.join(cache, "gearpulse"), "tmp/downloads")
+}
+
+priv fn gh_no_downloads(downloads_dir: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(downloads_dir) catch { std.sys.IoError { .. } => return true }
+    if !exists { return true }
+    let entries = std.sys.Fs.list(downloads_dir) catch { std.sys.IoError { .. } => return false }
+    entries.len() == 0u64
+}
+
+priv fn gh_sha1_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha1(bytes)
+    let vals: Vec<u8> = []
+    for b in digest {
+        vals.push(b)
+    }
+    std.text.to_hex(vals)
+}
+
+priv fn gh_sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let vals: Vec<u8> = []
+    for b in digest {
+        vals.push(b)
+    }
+    std.text.to_hex(vals)
+}
+
+priv fn gh_length_headers(length: u64) -> http.ClientHeaders {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("Content-Length", std.text.show(length)) ?? ()
+    headers
+}
+
+priv fn gh_rate_headers(remaining: str, reset: str) -> http.ClientHeaders {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("X-RateLimit-Remaining", remaining) ?? ()
+    headers.set("X-RateLimit-Reset", reset) ?? ()
+    headers
+}
+
+priv fn gh_asset_json(name: str, url: str, size: u64, digest: Option<str>) -> str {
+    let out = std.text.Builder.with_capacity(256u64)
+    out.push_str("{\"name\":\"")
+    out.push_str(name)
+    out.push_str("\",\"size\":")
+    out.push_u64(size)
+    out.push_str(",\"browser_download_url\":\"")
+    out.push_str(url)
+    out.push_str("\"")
+    if digest is .Some(hex) {
+        out.push_str(",\"digest\":\"sha256:")
+        out.push_str(hex)
+        out.push_str("\"")
+    }
+    out.push_str("}")
+    out.finish()
+}
+
+priv fn gh_release_json(tag: str, draft: bool, prerelease: bool, assets_json: str) -> str {
+    let out = std.text.Builder.with_capacity(256u64)
+    out.push_str("{\"tag_name\":\"")
+    out.push_str(tag)
+    out.push_str("\",\"draft\":")
+    out.push_str(if draft { "true" } else { "false" })
+    out.push_str(",\"prerelease\":")
+    out.push_str(if prerelease { "true" } else { "false" })
+    out.push_str(",\"assets\":[")
+    out.push_str(assets_json)
+    out.push_str("]}")
+    out.finish()
+}
+
+priv fn gh_embedded_source(raw: str) -> GithubSource {
+    github_source_from_embedded(raw) ?? GithubSource { repo: "", repo_filename: "" }
+}
+
+priv fn gh_source(repo: str, filename: str, allow: bool) -> GithubSource fails { UpdateConfigError } {
+    let options: Map<str, str> = Map.new()
+    options.insert("repo", repo.clone())
+    options.insert("repo_filename", filename.clone())
+    options.insert("allow_prereleases", if allow { "true" } else { "false" })
+    let config = UpdateManagerConfig {
+        manager: GITHUB_MANAGER
+        options: options
+    }
+    github_source_from_config(config)?
+}
+
+priv fn gh_update(result: GithubCheck) -> GithubUpdate {
+    match result {
+        GithubCheck.Update(update) => update.clone()
+        _ => GithubUpdate { download_url: "" }
+    }
+}
+
+priv fn gh_unavailable(result: GithubCheck) -> GithubUnavailable {
+    match result {
+        GithubCheck.Unavailable(reason) => reason.clone()
+        _ => GithubUnavailable {
+            reason: .NoRelease
+            message: "expected unavailable"
+        }
+    }
+}
+
+priv fn gh_check_error(app_path: str, source: GithubSource, arch: Arch, cancel: CancelFlag) -> GithubError needs { http.Client, std.sys.Fs } {
+    let result: Option<GithubError> = try {
+        let _ = check_github_update(app_path, source, HttpOptions {}, arch, cancel)?
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+    result ?? GithubError { failure: .MalformedApi, message: "expected check failure" }
+}
+
+priv fn gh_download_error(update: GithubUpdate, cancel: CancelFlag) -> GithubError needs { http.Client, std.sys.Fs, std.sys.Env } {
+    let result: Option<GithubError> = try {
+        let _ = download_github_update(update.clone(), HttpOptions {}, { _, _ => () }, cancel)?
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+    result ?? GithubError { failure: .MalformedApi, message: "expected download failure" }
+}
+
+test "github glob matching handles wildcards classes and literals" {
+    assert github_glob_match("App-*.AppImage", "App-1.2-x86_64.AppImage")
+    assert github_glob_match("App-*.AppImage.zsync", "App-1.2-x86_64.AppImage.zsync")
+    assert !github_glob_match("App-*.AppImage", "Other.AppImage")
+    assert github_glob_match("App-?.AppImage", "App-1.AppImage")
+    assert !github_glob_match("App-?.AppImage", "App-12.AppImage")
+    assert github_glob_match("App-[0-9].AppImage", "App-7.AppImage")
+    assert !github_glob_match("App-[0-9].AppImage", "App-x.AppImage")
+    assert github_glob_match("App-[!a-z].AppImage", "App-7.AppImage")
+    assert !github_glob_match("App-[!a-z].AppImage", "App-x.AppImage")
+    assert github_glob_match("App-[.AppImage", "App-[.AppImage")
+    assert github_glob_match("*", "")
+    assert github_glob_match("a*b*c", "axxbyyc")
+    assert !github_glob_match("a*b*c", "axxbyy")
+    assert github_glob_match("App.AppImage", "App.AppImage")
+    assert !github_glob_match("App.AppImage", "App.AppImage.zsync")
+}
+
+test "github source parsing forms and configuration validation" {
+    let latest = gh_embedded_source("gh-releases-zsync|owner|repo|latest|App-*x86_64.AppImage.zsync")
+    assert latest.repo == "owner/repo"
+    assert latest.repo_filename == "App-*x86_64.AppImage.zsync"
+    assert latest.release == "latest"
+    assert latest.mode == .Latest
+    assert latest.embedded
+    assert !latest.allow_prereleases
+
+    let pre = gh_embedded_source("gh-releases-zsync|owner|repo|latest-pre|App-*.zsync")
+    assert pre.mode == .LatestPre
+    assert pre.allow_prereleases
+    let all = gh_embedded_source("gh-releases-zsync|owner|repo|latest-all|App-*.zsync")
+    assert all.mode == .LatestAll
+    assert all.allow_prereleases
+    let tagged = gh_embedded_source("gh-releases-zsync|owner|repo|continuous/nightly|App-*.zsync")
+    assert tagged.mode == .Tag
+    assert tagged.release == "continuous/nightly"
+    assert !tagged.allow_prereleases
+
+    assert github_source_from_embedded("zsync|https://example.test/App.zsync") is .None
+    assert github_source_from_embedded("gh-releases-zsync|owner|repo|latest") is .None
+    assert github_source_from_embedded("gh-releases-zsync|owner|repo|latest|App.AppImage") is .None
+    assert github_source_from_embedded("gh-releases-zsync|owner|repo|latest|App-*.zsync|extra") is .None
+    assert github_source_from_embedded("gh-releases-zsync|owner|bad repo|latest|App-*.zsync") is .None
+    assert github_source_from_embedded("GithubUpdater") is .None
+
+    let options: Map<str, str> = Map.new()
+    options.insert("repo", " owner/repo ")
+    options.insert("repo_filename", " App-*.AppImage ")
+    options.insert("allow_prereleases", "YES")
+    let config = UpdateManagerConfig {
+        manager: GITHUB_MANAGER
+        options: options
+    }
+    let source = github_source_from_config(config)?
+    assert source.repo == "owner/repo"
+    assert source.repo_filename == "App-*.AppImage"
+    assert source.mode == .LatestAll
+    assert !source.embedded
+    assert source.allow_prereleases
+
+    let embedded_form = load_github_form(
+        .Some("gh-releases-zsync|embedded|thing|latest-pre|App-*.zsync"),
+        .Some(config.clone()),
+    )
+    assert embedded_form.repo == "embedded/thing"
+    assert embedded_form.repo_filename == "App-*.zsync"
+    assert embedded_form.allow_prereleases
+    assert embedded_form.embedded
+
+    let config_form = load_github_form(.None, .Some(config))
+    assert config_form.repo == "owner/repo"
+    assert config_form.repo_filename == "App-*.AppImage"
+    assert config_form.allow_prereleases
+    assert !config_form.embedded
+
+    let empty_form = load_github_form(.None, .None)
+    assert empty_form.repo.is_empty()
+    assert empty_form.repo_filename.is_empty()
+    assert !empty_form.allow_prereleases
+    assert !empty_form.embedded
+
+    let saved_true = github_config_from_form(" o/r ", " App-*.AppImage ", true)?
+    assert saved_true.manager == GITHUB_MANAGER
+    assert saved_true.options.get_str("repo")? == "o/r"
+    assert saved_true.options.get_str("repo_filename")? == "App-*.AppImage"
+    assert saved_true.options.get_str("allow_prereleases")? == "true"
+    let saved_false = github_config_from_form("o/r", "App.AppImage", false)?
+    assert saved_false.options.get_str("allow_prereleases")? == "false"
+
+    let bad_repo = try {
+        let _ = github_config_from_form("bad", "App.AppImage", false)?
+        false
+    } catch {
+        UpdateConfigError { failure, field, .. } => {
+            assert failure == .InvalidValue
+            assert field == "repo"
+            true
+        }
+    }
+    assert bad_repo
+    let missing_pattern = try {
+        let _ = github_config_from_form("owner/repo", "", false)?
+        false
+    } catch {
+        UpdateConfigError { failure, field, .. } => {
+            assert failure == .MissingField
+            assert field == "repo_filename"
+            true
+        }
+    }
+    assert missing_pattern
+
+    let wrong_manager = try {
+        let _ = github_source_from_config(UpdateManagerConfig {
+            manager: STATIC_MANAGER
+            options: Map.new()
+        })?
+        false
+    } catch {
+        UpdateConfigError { failure, field, .. } => {
+            assert failure == .UnknownManager
+            assert field.is_empty()
+            true
+        }
+    }
+    assert wrong_manager
+}
+
+test "github embedded latest checks zsync sha1 and returns an update plan" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-github-embed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app_path = dir.join("App-x86_64.AppImage")?
+        std.sys.Fs.write(app_path, std.bytes.of_str("old"))?
+        let old_sha1 = gh_sha1_hex(std.bytes.of_str("old"))
+        let new_sha1 = gh_sha1_hex(std.bytes.of_str("new"))
+        let zsync_url = "https://github.com/owner/repo/releases/download/v2.0/App-x86_64.AppImage.zsync"
+        let binary_url = "https://github.com/owner/repo/releases/download/v2.0/App-x86_64.AppImage"
+        let assets = "${gh_asset_json("App-x86_64.AppImage.zsync", zsync_url, 42u64, .None)},${gh_asset_json("App-x86_64.AppImage", binary_url, 3u64, .None)}"
+        let release = gh_release_json("v2.0", false, false, assets)
+        let api_route = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/repos/owner/repo/releases/latest" },
+            200u16,
+            release,
+        )
+        let source = gh_embedded_source("gh-releases-zsync|owner|repo|latest|App-*x86_64.AppImage.zsync")
+
+        let match_route = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/owner/repo/releases/download/v2.0/App-x86_64.AppImage.zsync" },
+            200u16,
+            "zsync: 0.6.2\nURL: App-x86_64.AppImage\nSHA-1: ${old_sha1}\n\n",
+        )
+        let match_config = http.ClientStubConfig.empty()
+            .with_route(api_route.clone())
+            .with_route(match_route)
+        provide { http.Client.Stub(match_config) } {
+            let flag = CancelFlag.new()
+            defer CancelFlag.release(move flag)
+            let current = check_github_update(app_path, source, HttpOptions {}, .X86_64, flag)?
+            match current {
+                GithubCheck.UpToDate => ()
+                _ => assert false
+            }
+            assert http.ClientStubCtrl.request_count() == 2u64
+            let requests = http.ClientStubCtrl.requests()
+            assert requests[0].url == "https://api.github.com/repos/owner/repo/releases/latest"
+            assert requests[1].url == zsync_url
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+
+        let mismatch_route = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/owner/repo/releases/download/v2.0/App-x86_64.AppImage.zsync" },
+            200u16,
+            "zsync: 0.6.2\nURL: App-x86_64.AppImage\nSHA-1: ${new_sha1}\n\n",
+        )
+        let mismatch_config = http.ClientStubConfig.empty()
+            .with_route(api_route)
+            .with_route(mismatch_route)
+        provide { http.Client.Stub(mismatch_config) } {
+            let flag = CancelFlag.new()
+            defer CancelFlag.release(move flag)
+            let update = gh_update(check_github_update(app_path, source, HttpOptions {}, .X86_64, flag)?)
+            assert update.download_url == binary_url
+            assert update.asset_name == "App-x86_64.AppImage"
+            assert update.release_tag == "v2.0"
+            assert update.sha1 == .Some(new_sha1.clone())
+            assert update.sha256 is .None
+            assert update.size == .Some(3u64)
+            assert http.ClientStubCtrl.request_count() == 2u64
+            let requests = http.ClientStubCtrl.requests()
+            assert requests[1].url == zsync_url
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "github release modes latest-pre latest-all tag skip drafts and fetch prerelease list" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-github-modes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app_path = dir.join("App-x86_64.AppImage")?
+        std.sys.Fs.write(app_path, std.bytes.of_str("old"))?
+        let expected_sha1 = gh_sha1_hex(std.bytes.of_str("new"))
+
+        let draft_zsync = "https://github.com/owner/repo/releases/download/v2.1-draft/App-x86_64.AppImage.zsync"
+        let draft_binary = "https://github.com/owner/repo/releases/download/v2.1-draft/App-x86_64.AppImage"
+        let stable_zsync = "https://github.com/owner/repo/releases/download/v2.0/App-x86_64.AppImage.zsync"
+        let stable_binary = "https://github.com/owner/repo/releases/download/v2.0/App-x86_64.AppImage"
+        let rc_zsync = "https://github.com/owner/repo/releases/download/v1.9-rc/App-x86_64.AppImage.zsync"
+        let rc_binary = "https://github.com/owner/repo/releases/download/v1.9-rc/App-x86_64.AppImage"
+        let tag_zsync = "https://github.com/owner/repo/releases/download/continuous-nightly/App-x86_64.AppImage.zsync"
+        let tag_binary = "https://github.com/owner/repo/releases/download/continuous-nightly/App-x86_64.AppImage"
+
+        let draft_assets = "${gh_asset_json("App-x86_64.AppImage.zsync", draft_zsync, 7u64, .None)},${gh_asset_json("App-x86_64.AppImage", draft_binary, 7u64, .None)}"
+        let stable_assets = "${gh_asset_json("App-x86_64.AppImage.zsync", stable_zsync, 7u64, .None)},${gh_asset_json("App-x86_64.AppImage", stable_binary, 7u64, .None)}"
+        let rc_assets = "${gh_asset_json("App-x86_64.AppImage.zsync", rc_zsync, 7u64, .None)},${gh_asset_json("App-x86_64.AppImage", rc_binary, 7u64, .None)}"
+        let tag_assets = "${gh_asset_json("App-x86_64.AppImage.zsync", tag_zsync, 7u64, .None)},${gh_asset_json("App-x86_64.AppImage", tag_binary, 7u64, .None)}"
+        let draft_release = gh_release_json("v2.1-draft", true, true, draft_assets)
+        let stable_release = gh_release_json("v2.0", false, false, stable_assets)
+        let rc_release = gh_release_json("v1.9-rc", false, true, rc_assets)
+        let tag_release = gh_release_json("continuous/nightly", false, false, tag_assets)
+        let list_body = "[${draft_release},${stable_release},${rc_release}]"
+        let zsync_body = "zsync: 0.6.2\nURL: App-x86_64.AppImage\nSHA-1: ${expected_sha1}\n\n"
+
+        let config = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner/repo/releases" },
+                200u16,
+                list_body,
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Prefix { prefix: "/repos/owner/repo/releases/tags/" },
+                200u16,
+                tag_release,
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/owner/repo/releases/download/v2.1-draft/App-x86_64.AppImage.zsync" },
+                200u16,
+                zsync_body,
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/owner/repo/releases/download/v2.0/App-x86_64.AppImage.zsync" },
+                200u16,
+                zsync_body,
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/owner/repo/releases/download/v1.9-rc/App-x86_64.AppImage.zsync" },
+                200u16,
+                zsync_body,
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/owner/repo/releases/download/continuous-nightly/App-x86_64.AppImage.zsync" },
+                200u16,
+                zsync_body,
+            ))
+
+        provide { http.Client.Stub(config) } {
+            let flag = CancelFlag.new()
+            defer CancelFlag.release(move flag)
+            let pre_source = gh_embedded_source("gh-releases-zsync|owner|repo|latest-pre|App-*x86_64.AppImage.zsync")
+            let pre_update = gh_update(check_github_update(app_path, pre_source, HttpOptions {}, .X86_64, flag)?)
+            assert pre_update.release_tag == "v1.9-rc"
+            assert pre_update.download_url == rc_binary
+            assert http.ClientStubCtrl.request_count() == 2u64
+            let pre_requests = http.ClientStubCtrl.requests()
+            assert pre_requests[0].url == "https://api.github.com/repos/owner/repo/releases"
+            assert pre_requests[1].url == rc_zsync
+
+            http.ClientStubCtrl.clear_requests()
+            let all_source = gh_embedded_source("gh-releases-zsync|owner|repo|latest-all|App-*x86_64.AppImage.zsync")
+            let all_update = gh_update(check_github_update(app_path, all_source, HttpOptions {}, .X86_64, flag)?)
+            assert all_update.release_tag == "v2.0"
+            assert all_update.download_url == stable_binary
+            assert http.ClientStubCtrl.request_count() == 2u64
+            let all_requests = http.ClientStubCtrl.requests()
+            assert all_requests[0].url == "https://api.github.com/repos/owner/repo/releases"
+            assert all_requests[1].url == stable_zsync
+
+            http.ClientStubCtrl.clear_requests()
+            let tag_source = gh_embedded_source("gh-releases-zsync|owner|repo|continuous/nightly|App-*x86_64.AppImage.zsync")
+            let tag_update = gh_update(check_github_update(app_path, tag_source, HttpOptions {}, .X86_64, flag)?)
+            assert tag_update.release_tag == "continuous/nightly"
+            assert tag_update.download_url == tag_binary
+            assert http.ClientStubCtrl.request_count() == 2u64
+            let tag_requests = http.ClientStubCtrl.requests()
+            assert tag_requests[0].url == "https://api.github.com/repos/owner/repo/releases/tags/continuous%2Fnightly"
+            assert tag_requests[1].url == tag_zsync
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "github config check compares digests size and selects the host architecture" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-github-config")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app_path = dir.join("App.AppImage")?
+        std.sys.Fs.write(app_path, std.bytes.of_str("old"))?
+        let old_sha256 = gh_sha256_hex(std.bytes.of_str("old"))
+        let arm_sha256 = gh_sha256_hex(std.bytes.of_str("arm-new"))
+        let x86_sha256 = gh_sha256_hex(std.bytes.of_str("x86-new"))
+
+        let universal_url = "https://github.com/owner/repo/releases/download/v2.0/App.AppImage"
+        let arm_url = "https://github.com/owner/repo/releases/download/v2.0/App-aarch64.AppImage"
+        let x86_url = "https://github.com/owner/repo/releases/download/v2.0/App-x86_64.AppImage"
+        let assets = "${gh_asset_json("App.AppImage", universal_url, 3u64, .Some(old_sha256.clone()))},${gh_asset_json("App-aarch64.AppImage", arm_url, 7u64, .Some(arm_sha256.clone()))},${gh_asset_json("App-x86_64.AppImage", x86_url, 7u64, .Some(x86_sha256.clone()))}"
+        let release = gh_release_json("v2.0", false, false, assets)
+        let same_release = gh_release_json("v2.0", false, false, gh_asset_json("App-x86_64.AppImage", "https://github.com/owner2/repo/releases/download/v2.0/App-x86_64.AppImage", 3u64, .Some(old_sha256.clone())))
+        let same_size_release = gh_release_json("v2.1", false, false, gh_asset_json("App-x86_64.AppImage", "https://github.com/owner3/repo/releases/download/v2.1/App-x86_64.AppImage", 3u64, .None))
+        let larger_release = gh_release_json("v2.2", false, false, gh_asset_json("App-x86_64.AppImage", "https://github.com/owner4/repo/releases/download/v2.2/App-x86_64.AppImage", 9u64, .None))
+        let prerelease_assets = gh_asset_json("App-x86_64.AppImage", "https://github.com/owner5/repo/releases/download/v2.1-rc/App-x86_64.AppImage", 7u64, .Some(x86_sha256.clone()))
+        let stable_assets = gh_asset_json("App-x86_64.AppImage", "https://github.com/owner5/repo/releases/download/v2.0/App-x86_64.AppImage", 7u64, .Some(x86_sha256.clone()))
+        let prerelease_release = gh_release_json("v2.1-rc", false, true, prerelease_assets)
+        let stable_release = gh_release_json("v2.0", false, false, stable_assets)
+        let list_body = "[${prerelease_release},${stable_release}]"
+
+        let config = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner/repo/releases/latest" },
+                200u16,
+                release,
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner2/repo/releases/latest" },
+                200u16,
+                same_release,
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner3/repo/releases/latest" },
+                200u16,
+                same_size_release,
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner4/repo/releases/latest" },
+                200u16,
+                larger_release,
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner5/repo/releases" },
+                200u16,
+                list_body,
+            ))
+
+        provide { http.Client.Stub(config) } {
+            let flag = CancelFlag.new()
+            defer CancelFlag.release(move flag)
+            let source = gh_source("owner/repo", "App*.AppImage", false)?
+            let x86_update = gh_update(check_github_update(app_path, source, HttpOptions {}, .X86_64, flag)?)
+            assert x86_update.download_url == x86_url
+            assert x86_update.asset_name == "App-x86_64.AppImage"
+            assert x86_update.sha256 == .Some(x86_sha256.clone())
+            assert x86_update.sha1 is .None
+            assert x86_update.size == .Some(7u64)
+            let arm_update = gh_update(check_github_update(app_path, source, HttpOptions {}, .Arm64, flag)?)
+            assert arm_update.download_url == arm_url
+            assert arm_update.asset_name == "App-aarch64.AppImage"
+            assert arm_update.sha256 == .Some(arm_sha256.clone())
+            assert arm_update.size == .Some(7u64)
+
+            let same_source = gh_source("owner2/repo", "App-x86_64.AppImage", false)?
+            match check_github_update(app_path, same_source, HttpOptions {}, .X86_64, flag)? {
+                GithubCheck.UpToDate => ()
+                _ => assert false
+            }
+            let same_size_source = gh_source("owner3/repo", "App-x86_64.AppImage", false)?
+            match check_github_update(app_path, same_size_source, HttpOptions {}, .X86_64, flag)? {
+                GithubCheck.UpToDate => ()
+                _ => assert false
+            }
+            let larger_source = gh_source("owner4/repo", "App-x86_64.AppImage", false)?
+            let larger_update = gh_update(check_github_update(app_path, larger_source, HttpOptions {}, .X86_64, flag)?)
+            assert larger_update.sha256 is .None
+            assert larger_update.size == .Some(9u64)
+            assert larger_update.release_tag == "v2.2"
+
+            http.ClientStubCtrl.clear_requests()
+            let pre_source = gh_source("owner5/repo", "App-x86_64.AppImage", true)?
+            let pre_update = gh_update(check_github_update(app_path, pre_source, HttpOptions {}, .X86_64, flag)?)
+            assert pre_update.release_tag == "v2.1-rc"
+            assert pre_update.download_url == "https://github.com/owner5/repo/releases/download/v2.1-rc/App-x86_64.AppImage"
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 1u64
+            assert requests[0].url == "https://api.github.com/repos/owner5/repo/releases"
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "github unavailable states and API errors are reported clearly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-github-errors")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app_path = dir.join("App-x86_64.AppImage")?
+        std.sys.Fs.write(app_path, std.bytes.of_str("abc"))?
+
+        let no_match_release = gh_release_json("v1", false, false, gh_asset_json("Other-x86_64.AppImage", "https://github.com/owner/nomatch/releases/download/v1/Other-x86_64.AppImage", 3u64, .None))
+        let wrong_arch_release = gh_release_json("v1", false, false, gh_asset_json("App-aarch64.AppImage", "https://github.com/owner/wrongarch/releases/download/v1/App-aarch64.AppImage", 3u64, .None))
+        let draft_release = gh_release_json("v1-draft", true, false, gh_asset_json("App-x86_64.AppImage", "https://github.com/owner/drafts/releases/download/v1/App-x86_64.AppImage", 3u64, .None))
+        let draft_list = "[${draft_release}]"
+
+        let config = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner/nomatch/releases/latest" },
+                200u16,
+                no_match_release,
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner/wrongarch/releases/latest" },
+                200u16,
+                wrong_arch_release,
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner/norelease/releases/latest" },
+                404u16,
+                "",
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner/empty/releases" },
+                200u16,
+                "[]",
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner/drafts/releases" },
+                200u16,
+                draft_list,
+            ))
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner/limited/releases/latest" },
+                403u16,
+                gh_rate_headers("0", "1700000000"),
+                std.bytes.of_str("{\"message\":\"API rate limit exceeded for 127.0.0.1\"}"),
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner/limited2/releases/latest" },
+                429u16,
+                "{}",
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner/servererror/releases/latest" },
+                500u16,
+                "{\"message\":\"boom\"}",
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner/badjson/releases/latest" },
+                200u16,
+                "not json",
+            ))
+            .with_route(http.StubRoute.err(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/repos/owner/offline/releases/latest" },
+                http.RequestError.Connect { detail: "api.github.com: Network is unreachable" },
+            ))
+
+        provide { http.Client.Stub(config) } {
+            let flag = CancelFlag.new()
+            defer CancelFlag.release(move flag)
+            let no_match = gh_unavailable(check_github_update(app_path, gh_source("owner/nomatch", "App-*.AppImage", false)?, HttpOptions {}, .X86_64, flag)?)
+            assert no_match.reason == .NoMatchingAsset
+            assert no_match.message.contains("App-*.AppImage")
+            assert no_match.message.contains("owner/nomatch")
+            assert http.ClientStubCtrl.request_count() == 1u64
+
+            let wrong_arch = gh_unavailable(check_github_update(app_path, gh_source("owner/wrongarch", "App-*.AppImage", false)?, HttpOptions {}, .X86_64, flag)?)
+            assert wrong_arch.reason == .IncompatibleArch
+            assert wrong_arch.message.contains("x86_64")
+
+            let no_release = gh_unavailable(check_github_update(app_path, gh_source("owner/norelease", "App-*.AppImage", false)?, HttpOptions {}, .X86_64, flag)?)
+            assert no_release.reason == .NoRelease
+            assert no_release.message.contains("owner/norelease")
+
+            let empty = gh_unavailable(check_github_update(app_path, gh_source("owner/empty", "App-*.AppImage", true)?, HttpOptions {}, .X86_64, flag)?)
+            assert empty.reason == .NoRelease
+            let drafts = gh_unavailable(check_github_update(app_path, gh_source("owner/drafts", "App-*.AppImage", true)?, HttpOptions {}, .X86_64, flag)?)
+            assert drafts.reason == .NoRelease
+
+            let rate_error = gh_check_error(app_path, gh_source("owner/limited", "App-*.AppImage", false)?, .X86_64, flag)
+            assert rate_error.failure == .RateLimited
+            assert rate_error.message.contains("rate limit")
+            assert rate_error.message.contains("1700000000")
+            let rate2_error = gh_check_error(app_path, gh_source("owner/limited2", "App-*.AppImage", false)?, .X86_64, flag)
+            assert rate2_error.failure == .RateLimited
+
+            let api_error = gh_check_error(app_path, gh_source("owner/servererror", "App-*.AppImage", false)?, .X86_64, flag)
+            assert api_error.failure == .Api
+            assert api_error.message.contains("500")
+            assert api_error.message.contains("boom")
+
+            let json_error = gh_check_error(app_path, gh_source("owner/badjson", "App-*.AppImage", false)?, .X86_64, flag)
+            assert json_error.failure == .MalformedApi
+
+            let offline_error = gh_check_error(app_path, gh_source("owner/offline", "App-*.AppImage", false)?, .X86_64, flag)
+            assert offline_error.failure == .Http
+            assert offline_error.is_offline()
+
+            let before_invalid = http.ClientStubCtrl.request_count()
+            let invalid_repo = gh_check_error(app_path, GithubSource {
+                repo: "bad"
+                repo_filename: "App-*.AppImage"
+            }, .X86_64, flag)
+            assert invalid_repo.failure == .InvalidSource
+            let invalid_pattern = gh_check_error(app_path, GithubSource {
+                repo: "owner/repo"
+                repo_filename: ""
+            }, .X86_64, flag)
+            assert invalid_pattern.failure == .InvalidSource
+            let invalid_tag = gh_check_error(app_path, GithubSource {
+                repo: "owner/repo"
+                repo_filename: "App-*.AppImage"
+                release: ""
+                mode: .Tag
+            }, .X86_64, flag)
+            assert invalid_tag.failure == .InvalidSource
+
+            let cancelled = CancelFlag.new()
+            CancelFlag.cancel(cancelled)
+            defer CancelFlag.release(move cancelled)
+            let cancelled_error = gh_check_error(app_path, gh_source("owner/nomatch", "App-*.AppImage", false)?, .X86_64, cancelled)
+            assert cancelled_error.failure == .Cancelled
+            assert http.ClientStubCtrl.request_count() == before_invalid
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "github download verifies checksums size cancellation and cleanup" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-github-download")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let downloads_dir = gh_downloads_dir(dir)
+        let env = gh_test_env(dir)
+        let payload: Vec<u8> = std.bytes.of_str("new payload")
+        let expected: Vec<u8> = payload.clone()
+        let total = payload.len()
+        let payload_sha1 = gh_sha1_hex(payload.view_of())
+        let payload_sha256 = gh_sha256_hex(payload.view_of())
+        let ok_url = "https://github.com/owner/repo/releases/download/v2.0/App-x86_64.AppImage"
+        let bad_sha_url = "https://github.com/owner/repo/releases/download/v2.0/BadSha.AppImage"
+        let bad_size_url = "https://github.com/owner/repo/releases/download/v2.0/BadSize.AppImage"
+        let cancel_url = "https://github.com/owner/repo/releases/download/v2.0/Cancel.AppImage"
+        let tampered: Vec<u8> = std.bytes.of_str("tampered")
+        let tampered_len = tampered.len()
+        let short_payload: Vec<u8> = std.bytes.of_str("short")
+        let short_len = short_payload.len()
+        let long_payload: Vec<u8> = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+        let long_len = long_payload.len()
+
+        let config = http.ClientStubConfig.empty()
+            .with_chunk_size(4u64)
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/owner/repo/releases/download/v2.0/App-x86_64.AppImage" },
+                200u16,
+                gh_length_headers(total),
+                move payload,
+            ))
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/owner/repo/releases/download/v2.0/BadSha.AppImage" },
+                200u16,
+                gh_length_headers(tampered_len),
+                move tampered,
+            ))
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/owner/repo/releases/download/v2.0/BadSize.AppImage" },
+                200u16,
+                gh_length_headers(short_len),
+                move short_payload,
+            ))
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/owner/repo/releases/download/v2.0/Cancel.AppImage" },
+                200u16,
+                gh_length_headers(long_len),
+                move long_payload,
+            ))
+
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { http.Client.Stub(config) } {
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let calls = 0u64
+                let last_done = 0u64
+                let last_total: Option<u64> = .None
+                let update = GithubUpdate {
+                    download_url: ok_url
+                    asset_name: "App-x86_64.AppImage"
+                    release_tag: "v2.0"
+                    sha1: .Some(payload_sha1.clone())
+                    sha256: .Some(payload_sha256.clone())
+                    size: .Some(total)
+                }
+                let downloaded = download_github_update(
+                    update,
+                    HttpOptions {},
+                    { done, total_bytes =>
+                        calls += 1u64
+                        last_done = done
+                        last_total = total_bytes
+                    },
+                    flag,
+                )?
+                assert downloaded.size == total
+                assert downloaded.status == 200u16
+                assert downloaded.content_length == .Some(total)
+                assert downloaded.path.starts_with(downloads_dir)
+                assert std.sys.Fs.read(downloaded.path)? == expected
+                assert calls > 1u64
+                assert last_done == total
+                assert last_total == .Some(total)
+                std.sys.Fs.remove(downloaded.path)?
+
+                let tampered_update = GithubUpdate {
+                    download_url: bad_sha_url
+                    asset_name: "BadSha.AppImage"
+                    release_tag: "v2.0"
+                    sha1: .None
+                    sha256: .Some(gh_sha256_hex(std.bytes.of_str("different")))
+                    size: .Some(tampered_len)
+                }
+                let sha_error = gh_download_error(tampered_update, flag)
+                assert sha_error.failure == .ChecksumMismatch
+                assert gh_no_downloads(downloads_dir)
+
+                let size_update = GithubUpdate {
+                    download_url: bad_size_url
+                    asset_name: "BadSize.AppImage"
+                    release_tag: "v2.0"
+                    sha1: .None
+                    sha256: .None
+                    size: .Some(short_len + 1u64)
+                }
+                let size_error = gh_download_error(size_update, flag)
+                assert size_error.failure == .ChecksumMismatch
+                assert gh_no_downloads(downloads_dir)
+
+                let pre = CancelFlag.new()
+                CancelFlag.cancel(pre)
+                defer CancelFlag.release(move pre)
+                http.ClientStubCtrl.clear_requests()
+                let cancel_update = GithubUpdate {
+                    download_url: cancel_url
+                    asset_name: "Cancel.AppImage"
+                    release_tag: "v2.0"
+                    sha1: .None
+                    sha256: .None
+                    size: .Some(long_len)
+                }
+                let pre_error = gh_download_error(cancel_update, pre)
+                assert pre_error.failure == .Cancelled
+                assert http.ClientStubCtrl.request_count() == 0u64
+                assert gh_no_downloads(downloads_dir)
+
+                let mid = CancelFlag.new()
+                defer CancelFlag.release(move mid)
+                let mid_flag = CancelFlag.share(mid)
+                defer CancelFlag.release(move mid_flag)
+                let progress_calls = 0u64
+                let mid_error = try {
+                    let _ = download_github_update(
+                        cancel_update,
+                        HttpOptions {},
+                        { done, _ =>
+                            progress_calls += 1u64
+                            if done >= 8u64 { CancelFlag.cancel(mid_flag) }
+                        },
+                        mid,
+                    )?
+                    fail GithubError { failure: .MalformedApi, message: "expected cancellation" }
+                } catch {
+                    err => err
+                }
+                assert mid_error.failure == .Cancelled
+                assert progress_calls == 3u64
+                assert gh_no_downloads(downloads_dir)
+                assert http.ClientStubCtrl.open_body_count() == 0u64
+            }
+        }
+    }
+}

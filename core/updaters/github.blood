@@ -1,0 +1,943 @@
+namespace gearpulse.core
+
+pub const GITHUB_API_BASE: str = "https://api.github.com"
+
+const X86_ARCH_TOKENS: [str; 5] = ["x86_64", "x86-64", "amd64", "x64", "x86"]
+const ARM64_ARCH_TOKENS: [str; 2] = ["arm64", "aarch64"]
+const OTHER_ARM_ARCH_TOKENS: [str; 4] = ["armv7l", "armhf", "armv7", "arm"]
+
+@derive(Copy, Eq, Show)
+pub enum GithubReleaseMode {
+    Latest
+    LatestPre
+    LatestAll
+    Tag
+}
+
+@derive(Eq, Show)
+pub struct GithubSource {
+    pub repo: str
+    pub repo_filename: str
+    pub release: str = ""
+    pub mode: GithubReleaseMode = .Latest
+    pub embedded: bool = false
+    pub allow_prereleases: bool = false
+}
+
+@derive(Eq, Show)
+pub struct GithubForm {
+    pub repo: str
+    pub repo_filename: str
+    pub allow_prereleases: bool = false
+    pub embedded: bool = false
+}
+
+@derive(Eq, Show)
+pub struct GithubUpdate {
+    pub download_url: str
+    pub asset_name: str = ""
+    pub release_tag: str = ""
+    pub sha1: Option<str> = .None
+    pub sha256: Option<str> = .None
+    pub size: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum GithubUnavailableReason {
+    NoRelease
+    NoMatchingAsset
+    IncompatibleArch
+}
+
+@derive(Eq, Show)
+pub struct GithubUnavailable {
+    pub reason: GithubUnavailableReason
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub enum GithubCheck {
+    Update(GithubUpdate)
+    UpToDate
+    Unavailable(GithubUnavailable)
+}
+
+@derive(Copy, Eq, Show)
+pub enum GithubFailure {
+    InvalidSource
+    Http
+    RateLimited
+    Api
+    MalformedApi
+    ChecksumMismatch
+    Io
+    Cancelled
+}
+
+@derive(Eq, Show)
+pub struct GithubError {
+    pub failure: GithubFailure
+    pub message: str
+    pub http_kind: Option<HttpErrorKind> = .None
+}
+
+pub fn GithubError.is_offline(err: GithubError) -> bool {
+    match err.http_kind {
+        .Some(.Offline) | .Some(.Dns) => true
+        _ => false
+    }
+}
+
+@derive(Eq, Show)
+priv struct GithubAsset {
+    pub name: str
+    pub browser_download_url: str
+    pub size: Option<u64> = .None
+    pub digest: Option<str> = .None
+}
+
+@derive(Eq, Show)
+priv struct GithubRelease {
+    pub tag_name: str = ""
+    pub draft: bool = false
+    pub prerelease: bool = false
+    pub assets: Vec<GithubAsset> = []
+}
+
+priv enum GithubAssetSelection {
+    Selected(GithubAsset)
+    IncompatibleArch
+    NoMatch
+}
+
+priv enum GithubAssetCheck {
+    UpToDate
+    Update(GithubUpdate)
+}
+
+pub fn parse_github_release_mode(raw: str) -> GithubReleaseMode {
+    let trimmed = raw.trim()
+    if trimmed == "latest" { return .Latest }
+    if trimmed == "latest-pre" { return .LatestPre }
+    if trimmed == "latest-all" { return .LatestAll }
+    .Tag
+}
+
+pub fn github_source_from_embedded(raw: str) -> Option<GithubSource> {
+    let embedded = match manager_for_embedded(raw) {
+        .Some(source) => source
+        .None => return .None
+    }
+    if embedded.manager != GITHUB_MANAGER { return .None }
+    let parts = embedded.embedded.split("|")
+    if parts.len() != 5u64 { return .None }
+    if parts[1].is_empty() || parts[2].is_empty() || parts[3].is_empty() || parts[4].is_empty() {
+        return .None
+    }
+    if !parts[4].ends_with(".zsync") { return .None }
+    let repo = "${parts[1]}/${parts[2]}"
+    let options: Map<str, str> = Map.new()
+    options.insert("repo", repo.clone())
+    options.insert("repo_filename", parts[4].clone())
+    let valid = try {
+        let _ = validate_update_config(GITHUB_MANAGER, options)?
+        true
+    } catch {
+        UpdateConfigError { .. } => false
+    }
+    if !valid { return .None }
+    let release = parts[3].clone()
+    let mode = parse_github_release_mode(release)
+    .Some(GithubSource {
+        repo
+        repo_filename: parts[4].clone()
+        release
+        mode
+        embedded: true
+        allow_prereleases: mode == .LatestPre || mode == .LatestAll
+    })
+}
+
+pub fn github_source_from_config(config: UpdateManagerConfig) -> GithubSource fails { UpdateConfigError } {
+    if config.manager != GITHUB_MANAGER {
+        fail UpdateConfigError {
+            failure: .UnknownManager
+            field: ""
+            message: "Unknown update manager: ${config.manager}"
+        }
+    }
+    let normalized = validate_update_config(GITHUB_MANAGER, config.options)?
+    let repo = (normalized.options.lookup_str("repo") ?? "").trim()
+    let repo_filename = (normalized.options.lookup_str("repo_filename") ?? "").trim()
+    let allow_raw = (normalized.options.lookup_str("allow_prereleases") ?? "false").trim()
+    let allow = parse_github_bool_setting(allow_raw)
+    GithubSource {
+        repo
+        repo_filename
+        release: ""
+        mode: if allow { .LatestAll } else { .Latest }
+        embedded: false
+        allow_prereleases: allow
+    }
+}
+
+pub fn load_github_form(embedded: Option<str>, config: Option<UpdateManagerConfig>) -> GithubForm {
+    if embedded is .Some(raw) {
+        if github_source_from_embedded(raw) is .Some(source) {
+            return GithubForm {
+                repo: source.repo.clone()
+                repo_filename: source.repo_filename.clone()
+                allow_prereleases: source.allow_prereleases
+                embedded: true
+            }
+        }
+    }
+    let repo = ""
+    let repo_filename = ""
+    let allow = false
+    if config is .Some(cfg) {
+        repo = (cfg.options.lookup_str("repo") ?? "").trim()
+        repo_filename = (cfg.options.lookup_str("repo_filename") ?? "").trim()
+        let allow_raw = (cfg.options.lookup_str("allow_prereleases") ?? "false").trim()
+        allow = parse_github_bool_setting(allow_raw)
+    }
+    GithubForm {
+        repo: repo
+        repo_filename: repo_filename
+        allow_prereleases: allow
+        embedded: false
+    }
+}
+
+pub fn github_config_from_form(repo: str, repo_filename: str, allow_prereleases: bool) -> UpdateManagerConfig fails { UpdateConfigError } {
+    let options: Map<str, str> = Map.new()
+    options.insert("repo", repo.clone())
+    options.insert("repo_filename", repo_filename.clone())
+    options.insert("allow_prereleases", if allow_prereleases { "true" } else { "false" })
+    validate_update_config(GITHUB_MANAGER, options)?
+}
+
+priv fn parse_github_bool_setting(raw: str) -> bool {
+    let value = raw.trim()
+    std.text.eq_ignore_ascii_case(value, "true")
+        || value == "1"
+        || std.text.eq_ignore_ascii_case(value, "yes")
+        || std.text.eq_ignore_ascii_case(value, "on")
+}
+
+pub fn github_glob_match(pattern: str, name: str) -> bool {
+    let p = 0u64
+    let n = 0u64
+    let star_p: Option<u64> = .None
+    let star_n = 0u64
+    while n < name.len() {
+        let matched = false
+        if p < pattern.len() {
+            let pc = pattern.byte(p)
+            if pc == 42u8 {
+                while p < pattern.len() && pattern.byte(p) == 42u8 {
+                    p += 1u64
+                }
+                star_p = .Some(p)
+                star_n = n
+                continue
+            }
+            if pc == 63u8 {
+                p += 1u64
+                matched = true
+            } else if pc == 91u8 {
+                match glob_class_match(pattern, p, name.byte(n)) {
+                    .Some(result) => {
+                        if result.0 {
+                            p = result.1
+                            matched = true
+                        }
+                    }
+                    .None => {
+                        if name.byte(n) == 91u8 {
+                            p += 1u64
+                            matched = true
+                        }
+                    }
+                }
+            } else if pc == name.byte(n) {
+                p += 1u64
+                matched = true
+            }
+        }
+        if matched {
+            n += 1u64
+            continue
+        }
+        if star_p is .Some(sp) {
+            p = sp
+            star_n += 1u64
+            n = star_n
+            continue
+        }
+        return false
+    }
+    while p < pattern.len() && pattern.byte(p) == 42u8 {
+        p += 1u64
+    }
+    p == pattern.len()
+}
+
+priv fn glob_class_match(pattern: str, start: u64, ch: u8) -> Option<(bool, u64)> {
+    let len = pattern.len()
+    let i = start + 1u64
+    if i >= len { return .None }
+    let negate = false
+    if pattern.byte(i) == 33u8 || pattern.byte(i) == 94u8 {
+        negate = true
+        i += 1u64
+        if i >= len { return .None }
+    }
+    let matched = false
+    if i < len && pattern.byte(i) == 93u8 {
+        if ch == 93u8 { matched = true }
+        i += 1u64
+    }
+    while i < len {
+        if pattern.byte(i) == 93u8 {
+            let ok = if negate { !matched } else { matched }
+            return .Some((ok, i + 1u64))
+        }
+        let a = pattern.byte(i)
+        if i + 2u64 < len && pattern.byte(i + 1u64) == 45u8 && pattern.byte(i + 2u64) != 93u8 {
+            let b = pattern.byte(i + 2u64)
+            if ch >= a && ch <= b { matched = true }
+            i += 3u64
+        } else {
+            if ch == a { matched = true }
+            i += 1u64
+        }
+    }
+    .None
+}
+
+pub fn check_github_update(
+    app_path: str,
+    source: GithubSource,
+    options: HttpOptions,
+    arch: Arch,
+    cancel: CancelFlag,
+) -> GithubCheck needs { http.Client, std.sys.Fs } fails { GithubError } {
+    check_github_cancel(cancel)?
+    validate_github_source(source)?
+    let releases = fetch_github_releases(source, options)?
+    check_github_cancel(cancel)?
+    let had_release = false
+    let saw_incompatible = false
+    for release in releases {
+        if !github_release_eligible(release, source) { continue }
+        had_release = true
+        let matched = matching_release_assets(release, source)
+        if matched.len() == 0u64 { continue }
+        match select_github_asset(matched, arch) {
+            .Selected(selected) => {
+                if selected.name.ends_with(".zsync") {
+                    let base_len = selected.name.len() - 6u64
+                    let binary_name = selected.name[0u64..base_len].clone()
+                    let binary = match find_release_asset(release.assets, binary_name) {
+                        .Some(asset) => asset
+                        .None => continue
+                    }
+                    let result = check_github_zsync_asset(app_path, selected, binary, release.tag_name, options, cancel)?
+                    match result {
+                        .UpToDate => return GithubCheck.UpToDate
+                        .Update(update) => return GithubCheck.Update(update)
+                    }
+                } else {
+                    let result = check_github_direct_asset(app_path, selected, release.tag_name, cancel)?
+                    match result {
+                        .UpToDate => return GithubCheck.UpToDate
+                        .Update(update) => return GithubCheck.Update(update)
+                    }
+                }
+            }
+            .IncompatibleArch => { saw_incompatible = true }
+            .NoMatch => ()
+        }
+    }
+    if !had_release {
+        return GithubCheck.Unavailable(no_release_unavailable(source))
+    }
+    if saw_incompatible {
+        return GithubCheck.Unavailable(incompatible_arch_unavailable(source, arch))
+    }
+    GithubCheck.Unavailable(no_matching_asset_unavailable(source))
+}
+
+pub fn check_github_update_host(
+    app_path: str,
+    source: GithubSource,
+    options: HttpOptions,
+    cancel: CancelFlag,
+) -> GithubCheck needs { http.Client, std.sys.Fs, std.sys.Env } fails { GithubError } {
+    check_github_update(app_path, source, options, host_arch(), cancel)?
+}
+
+pub fn download_github_update(
+    update: GithubUpdate,
+    options: HttpOptions,
+    on_progress: (u64, Option<u64>) -> (),
+    cancel: CancelFlag,
+) -> DownloadedFile needs { http.Client, std.sys.Fs, std.sys.Env } fails { GithubError } {
+    check_github_cancel(cancel)?
+    let source = StaticSource {
+        url: update.download_url.clone()
+        embedded: false
+    }
+    let downloaded = download_static_update(source, options, on_progress, cancel) catch {
+        err => fail github_error_from_http(err)
+    }
+    verify_github_download(update.clone(), downloaded, cancel)?
+    downloaded
+}
+
+priv fn validate_github_source(source: GithubSource) -> () fails { GithubError } {
+    let parts = source.repo.split("/")
+    if parts.len() != 2u64 || !is_valid_repo_part(parts[0]) || !is_valid_repo_part(parts[1]) {
+        fail GithubError {
+            failure: .InvalidSource
+            message: "Invalid GitHub repository: ${source.repo}"
+        }
+    }
+    if source.repo_filename.is_empty() {
+        fail GithubError {
+            failure: .InvalidSource
+            message: "GitHub release file pattern is empty"
+        }
+    }
+    if has_control(source.repo_filename) {
+        fail GithubError {
+            failure: .InvalidSource
+            message: "GitHub release file pattern contains control characters"
+        }
+    }
+    if source.embedded && !source.repo_filename.ends_with(".zsync") {
+        fail GithubError {
+            failure: .InvalidSource
+            message: "Embedded GitHub pattern must end with .zsync: ${source.repo_filename}"
+        }
+    }
+    if source.mode == .Tag {
+        if source.release.trim().is_empty() || has_whitespace_or_control(source.release) {
+            fail GithubError {
+                failure: .InvalidSource
+                message: "Invalid GitHub release tag: ${source.release}"
+            }
+        }
+    }
+}
+
+priv fn is_valid_repo_part(part: str) -> bool {
+    if part.is_empty() { return false }
+    let i = 0u64
+    while i < part.len() {
+        let b = part.byte(i)
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 45u8 && b != 95u8 && b != 46u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn github_api_url(source: GithubSource) -> str fails { GithubError } {
+    validate_github_source(source)?
+    let parts = source.repo.split("/")
+    let base = "${GITHUB_API_BASE}/repos/${parts[0]}/${parts[1]}/releases"
+    if source.mode == .Latest {
+        return "${base}/latest"
+    }
+    if source.mode == .Tag {
+        let encoded: str = ""
+        std.url.encode_component(mut encoded, source.release)
+        return "${base}/tags/${encoded}"
+    }
+    base
+}
+
+priv fn fetch_github_releases(source: GithubSource, options: HttpOptions) -> Vec<GithubRelease> needs { http.Client } fails { GithubError } {
+    let url = github_api_url(source)?
+    let response = http_get(url, options) catch {
+        err => fail github_error_from_http(err)
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        if response.status == 404u16 {
+            return []
+        }
+        fail github_api_error(response)
+    }
+    let expect_array = source.mode == .LatestPre || source.mode == .LatestAll
+    parse_releases_response(response.body.view_of(), expect_array) catch {
+        std.json.Bad { .. } => fail GithubError {
+            failure: .MalformedApi
+            message: "GitHub API returned invalid JSON for ${source.repo}"
+        }
+    }
+}
+
+priv fn parse_releases_response(body: [u8], expect_array: bool) -> Vec<GithubRelease> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let releases: Vec<GithubRelease> = []
+    if expect_array {
+        loop {
+            let next = root.next_elem()?
+            if next is .Some(elem) {
+                releases.push(parse_github_release(elem)?)
+            } else {
+                break
+            }
+        }
+    } else {
+        releases.push(parse_github_release(root)?)
+    }
+    releases
+}
+
+priv fn parse_github_release(c: std.json.Cursor) -> GithubRelease fails { std.json.Bad } {
+    let tag_name = c.opt_str("tag_name")? ?? ""
+    let draft = c.bool_or("draft", false)?
+    let prerelease = c.bool_or("prerelease", false)?
+    let assets: Vec<GithubAsset> = []
+    if c.opt_field("assets")? is .Some(assets_cursor) {
+        let elements = assets_cursor
+        loop {
+            let next = elements.next_elem()?
+            if next is .Some(elem) {
+                assets.push(parse_github_asset(elem)?)
+            } else {
+                break
+            }
+        }
+    }
+    GithubRelease {
+        tag_name: tag_name
+        draft: draft
+        prerelease: prerelease
+        assets: assets
+    }
+}
+
+priv fn parse_github_asset(c: std.json.Cursor) -> GithubAsset fails { std.json.Bad } {
+    let name = c.opt_str("name")? ?? ""
+    let browser_download_url = c.opt_str("browser_download_url")? ?? ""
+    let digest = c.opt_str("digest")?
+    let size = c.opt_u64("size")?
+    GithubAsset {
+        name: name
+        browser_download_url: browser_download_url
+        size: size
+        digest: digest
+    }
+}
+
+priv fn github_release_eligible(release: GithubRelease, source: GithubSource) -> bool {
+    if release.draft { return false }
+    if source.mode == .LatestPre { return release.prerelease }
+    true
+}
+
+priv fn matching_release_assets(release: GithubRelease, source: GithubSource) -> Vec<GithubAsset> {
+    let matched: Vec<GithubAsset> = []
+    for asset in release.assets {
+        if asset.name.is_empty() || asset.browser_download_url.is_empty() { continue }
+        if source.embedded && !asset.name.ends_with(".zsync") { continue }
+        if github_glob_match(source.repo_filename, asset.name) {
+            matched.push(asset.clone())
+        }
+    }
+    matched
+}
+
+priv fn find_release_asset(assets: [GithubAsset], name: str) -> Option<GithubAsset> {
+    for asset in assets {
+        if asset.name == name {
+            return .Some(asset.clone())
+        }
+    }
+    .None
+}
+
+priv fn select_github_asset(candidates: [GithubAsset], arch: Arch) -> GithubAssetSelection {
+    if candidates.len() == 0u64 { return .NoMatch }
+    let host_matches: Vec<u64> = []
+    let neutral: Vec<u64> = []
+    let other_count = 0u64
+    for i in 0..candidates.len() {
+        let name = candidates[i].name
+        if arch == .Unknown {
+            neutral.push(i)
+        } else {
+            let host = asset_host_arch_match(name, arch)
+            let other = asset_other_arch_match(name, arch)
+            if host && !other {
+                host_matches.push(i)
+            } else if other && !host {
+                other_count += 1u64
+            } else {
+                neutral.push(i)
+            }
+        }
+    }
+    if host_matches.len() > 0u64 {
+        return .Selected(candidates[host_matches[0u64]].clone())
+    }
+    if neutral.len() > 0u64 {
+        return .Selected(candidates[neutral[0u64]].clone())
+    }
+    if other_count > 0u64 {
+        return .IncompatibleArch
+    }
+    .NoMatch
+}
+
+priv fn asset_host_arch_match(name: str, arch: Arch) -> bool {
+    match arch {
+        .X86_64 => name_has_any_token(name, X86_ARCH_TOKENS)
+        .Arm64 => name_has_any_token(name, ARM64_ARCH_TOKENS)
+        .Unknown => false
+    }
+}
+
+priv fn asset_other_arch_match(name: str, arch: Arch) -> bool {
+    match arch {
+        .X86_64 => name_has_any_token(name, ARM64_ARCH_TOKENS) || name_has_any_token(name, OTHER_ARM_ARCH_TOKENS)
+        .Arm64 => name_has_any_token(name, X86_ARCH_TOKENS) || name_has_any_token(name, OTHER_ARM_ARCH_TOKENS)
+        .Unknown => false
+    }
+}
+
+priv fn name_has_any_token(name: str, tokens: [str]) -> bool {
+    for token in tokens {
+        if asset_name_has_token(name, token) { return true }
+    }
+    false
+}
+
+priv fn asset_name_has_token(name: str, token: str) -> bool {
+    let lower_name = std.text.ascii_lower_str(name)
+    let lower_token = std.text.ascii_lower_str(token)
+    let token_len = lower_token.len()
+    if token_len == 0u64 || token_len > lower_name.len() { return false }
+    let i = 0u64
+    while i + token_len <= lower_name.len() {
+        let same = true
+        let k = 0u64
+        while k < token_len {
+            if lower_name.byte(i + k) != lower_token.byte(k) {
+                same = false
+                break
+            }
+            k += 1u64
+        }
+        if same {
+            let before_ok = i == 0u64 || is_arch_delimiter(lower_name.byte(i - 1u64))
+            let after = i + token_len
+            let after_ok = after == lower_name.len() || is_arch_delimiter(lower_name.byte(after))
+            if before_ok && after_ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_arch_delimiter(b: u8) -> bool {
+    b == 45u8 || b == 95u8 || b == 46u8
+}
+
+priv fn check_github_zsync_asset(
+    app_path: str,
+    zsync_asset: GithubAsset,
+    binary_asset: GithubAsset,
+    release_tag: str,
+    options: HttpOptions,
+    cancel: CancelFlag,
+) -> GithubAssetCheck needs { http.Client, std.sys.Fs } fails { GithubError } {
+    check_github_cancel(cancel)?
+    let response = http_get(zsync_asset.browser_download_url, options) catch {
+        err => fail github_error_from_http(err)
+    }
+    if !response.is_ok() {
+        fail github_asset_status_error(response, zsync_asset.browser_download_url)
+    }
+    let text = response.body_text() catch {
+        err => fail github_error_from_http(err)
+    }
+    let header = parse_zsync_header(text)
+    check_github_cancel(cancel)?
+    if header.sha1 is .Some(expected) {
+        let local = hash_local_file(app_path, .Sha1, cancel)?
+        if std.text.eq_ignore_ascii_case(expected, local) {
+            return .UpToDate
+        }
+        return .Update(GithubUpdate {
+            download_url: binary_asset.browser_download_url.clone()
+            asset_name: binary_asset.name.clone()
+            release_tag: release_tag.clone()
+            sha1: .Some(expected.clone())
+            sha256: parse_sha256_digest(binary_asset.digest)
+            size: binary_asset.size
+        })
+    }
+    check_github_direct_asset(app_path, binary_asset, release_tag, cancel)?
+}
+
+priv fn check_github_direct_asset(
+    app_path: str,
+    asset: GithubAsset,
+    release_tag: str,
+    cancel: CancelFlag,
+) -> GithubAssetCheck needs { std.sys.Fs } fails { GithubError } {
+    check_github_cancel(cancel)?
+    let expected_sha256 = parse_sha256_digest(asset.digest)
+    if expected_sha256 is .Some(expected) {
+        let local = hash_local_file(app_path, .Sha256, cancel)?
+        if std.text.eq_ignore_ascii_case(expected, local) {
+            return .UpToDate
+        }
+        return .Update(direct_github_update(asset, release_tag, .Some(expected)))
+    }
+    let local_size = local_file_size(app_path)?
+    match asset.size {
+        .Some(remote_size) => {
+            if remote_size == local_size {
+                return .UpToDate
+            }
+            .Update(direct_github_update(asset, release_tag, .None))
+        }
+        .None => fail GithubError {
+            failure: .MalformedApi
+            message: "GitHub release asset has no size or sha256 digest: ${asset.name}"
+        }
+    }
+}
+
+priv fn direct_github_update(asset: GithubAsset, release_tag: str, sha256: Option<str>) -> GithubUpdate {
+    GithubUpdate {
+        download_url: asset.browser_download_url.clone()
+        asset_name: asset.name.clone()
+        release_tag: release_tag.clone()
+        sha1: .None
+        sha256: sha256.clone()
+        size: asset.size
+    }
+}
+
+priv fn parse_sha256_digest(raw: Option<str>) -> Option<str> {
+    if raw is .Some(value) {
+        let trimmed = value.trim()
+        if trimmed.len() == 71u64 && trimmed.starts_with("sha256:") {
+            let hex = trimmed[7u64..trimmed.len()].clone()
+            if is_hex_len(hex, 64u64) {
+                return .Some(std.text.ascii_lower_str(hex))
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_hex_len(value: str, len: u64) -> bool {
+    if value.len() != len { return false }
+    let i = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        let digit = b >= 48u8 && b <= 57u8
+        let lower = b >= 97u8 && b <= 102u8
+        let upper = b >= 65u8 && b <= 70u8
+        if !digit && !lower && !upper { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hash_local_file(path: str, hash_kind: HashKind, cancel: CancelFlag) -> str needs { std.sys.Fs } fails { GithubError } {
+    check_github_cancel(cancel)?
+    hash_file_cancellable(path, hash_kind, cancel) catch {
+        std.sys.IoError { kind, .. } => fail github_io_error(path, kind)
+        CancelError { .. } => fail github_cancelled_error()
+    }
+}
+
+priv fn local_file_size(path: str) -> u64 needs { std.sys.Fs } fails { GithubError } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind, .. } => fail github_io_error(path, kind)
+    }
+    st.len
+}
+
+priv fn verify_github_download(move update: GithubUpdate, downloaded: DownloadedFile, cancel: CancelFlag) -> () needs { std.sys.Fs } fails { GithubError } {
+    if cancel.is_cancelled() {
+        remove_github_partial(downloaded.path)
+        fail github_cancelled_error()
+    }
+    if update.size is .Some(expected_size) {
+        if downloaded.size != expected_size {
+            remove_github_partial(downloaded.path)
+            fail GithubError {
+                failure: .ChecksumMismatch
+                message: "Downloaded file size ${downloaded.size} does not match expected ${expected_size}"
+            }
+        }
+    }
+    if update.sha256 is .Some(expected) {
+        let actual = hash_downloaded_file(downloaded.path, .Sha256, cancel)?
+        if !std.text.eq_ignore_ascii_case(expected, actual) {
+            remove_github_partial(downloaded.path)
+            fail GithubError {
+                failure: .ChecksumMismatch
+                message: "Downloaded file SHA-256 does not match GitHub release metadata"
+            }
+        }
+    }
+    if update.sha1 is .Some(expected) {
+        let actual = hash_downloaded_file(downloaded.path, .Sha1, cancel)?
+        if !std.text.eq_ignore_ascii_case(expected, actual) {
+            remove_github_partial(downloaded.path)
+            fail GithubError {
+                failure: .ChecksumMismatch
+                message: "Downloaded file SHA-1 does not match GitHub release metadata"
+            }
+        }
+    }
+}
+
+priv fn hash_downloaded_file(path: str, hash_kind: HashKind, cancel: CancelFlag) -> str needs { std.sys.Fs } fails { GithubError } {
+    if cancel.is_cancelled() {
+        remove_github_partial(path)
+        fail github_cancelled_error()
+    }
+    hash_file_cancellable(path, hash_kind, cancel) catch {
+        std.sys.IoError { kind, .. } => {
+            remove_github_partial(path)
+            fail github_io_error(path, kind)
+        }
+        CancelError { .. } => {
+            remove_github_partial(path)
+            fail github_cancelled_error()
+        }
+    }
+}
+
+priv fn remove_github_partial(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn github_error_from_http(err: HttpError) -> GithubError {
+    let HttpError { kind, message } = err
+    if kind is .Cancelled {
+        return GithubError {
+            failure: .Cancelled
+            message: message.clone()
+            http_kind: .Some(kind)
+        }
+    }
+    GithubError {
+        failure: .Http
+        message: message.clone()
+        http_kind: .Some(kind)
+    }
+}
+
+priv fn github_io_error(path: str, kind: std.sys.IoKind) -> GithubError {
+    GithubError {
+        failure: .Io
+        message: "${path}: ${std.sys.IoKind.message(kind)}"
+    }
+}
+
+priv fn github_cancelled_error() -> GithubError {
+    GithubError { failure: .Cancelled, message: "Cancelled" }
+}
+
+priv fn check_github_cancel(cancel: CancelFlag) -> () fails { GithubError } {
+    if cancel.is_cancelled() { fail github_cancelled_error() }
+}
+
+priv fn github_rate_limited(response: HttpResponse) -> bool {
+    if response.status != 403u16 && response.status != 429u16 { return false }
+    if response.status == 429u16 { return true }
+    let remaining = response.headers.get("X-RateLimit-Remaining") ?? ""
+    if remaining.trim() == "0" { return true }
+    let text = std.text.lower(std.text.from_utf8_lossy(response.body.view_of()))
+    text.contains("rate limit")
+}
+
+priv fn github_rate_limit_error(response: HttpResponse) -> GithubError {
+    let reset = response.headers.get("X-RateLimit-Reset") ?? ""
+    let suffix = if reset.is_empty() { "" } else { " (resets at ${reset})" }
+    GithubError {
+        failure: .RateLimited
+        message: "GitHub API rate limit exceeded${suffix}"
+        http_kind: .Some(HttpErrorKind.Status { status: response.status })
+    }
+}
+
+priv fn github_api_error(response: HttpResponse) -> GithubError {
+    if github_rate_limited(response) {
+        return github_rate_limit_error(response)
+    }
+    let status = response.status
+    let body = github_snippet(std.text.from_utf8_lossy(response.body.view_of()))
+    let suffix = if body.is_empty() { "" } else { ": ${body}" }
+    GithubError {
+        failure: .Api
+        message: "GitHub API request failed (HTTP ${status})${suffix}"
+        http_kind: .Some(HttpErrorKind.Status { status: status })
+    }
+}
+
+priv fn github_asset_status_error(response: HttpResponse, url: str) -> GithubError {
+    let status = response.status
+    GithubError {
+        failure: .Http
+        message: "GitHub release asset request failed (HTTP ${status}): ${url}"
+        http_kind: .Some(HttpErrorKind.Status { status: status })
+    }
+}
+
+priv fn github_snippet(text: str) -> str {
+    let trimmed = text.trim()
+    let limit = 200u64
+    let end = if trimmed.len() > limit { trimmed.floor_char_boundary(limit) } else { trimmed.len() }
+    trimmed[0u64..end].clone()
+}
+
+priv fn arch_label(arch: Arch) -> str {
+    match arch {
+        .X86_64 => "x86_64"
+        .Arm64 => "arm64"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn no_release_unavailable(source: GithubSource) -> GithubUnavailable {
+    let message = if source.mode == .Tag {
+        "No GitHub release found for ${source.repo} with tag ${source.release}"
+    } else {
+        "No GitHub release found for ${source.repo}"
+    }
+    GithubUnavailable {
+        reason: .NoRelease
+        message: message
+    }
+}
+
+priv fn incompatible_arch_unavailable(source: GithubSource, arch: Arch) -> GithubUnavailable {
+    GithubUnavailable {
+        reason: .IncompatibleArch
+        message: "No GitHub release asset matches architecture ${arch_label(arch)} for '${source.repo_filename}' in ${source.repo}"
+    }
+}
+
+priv fn no_matching_asset_unavailable(source: GithubSource) -> GithubUnavailable {
+    GithubUnavailable {
+        reason: .NoMatchingAsset
+        message: "No GitHub release asset matches '${source.repo_filename}' in ${source.repo}"
+    }
+}
