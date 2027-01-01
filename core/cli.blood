@@ -223,7 +223,7 @@ pub fn command_flag(command: CliCommand) -> str {
     }
 }
 
-pub fn run_cli(args: [str]) -> CliResult needs { std.sys.Stdio } {
+pub fn run_cli(args: [str]) -> CliResult needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     match parse_cli(args) {
         .Gui { files } => CliResult.Gui { files },
         .Response { code, text } => {
@@ -246,9 +246,14 @@ pub fn run_cli(args: [str]) -> CliResult needs { std.sys.Stdio } {
             }
         }
         .Command(command) => {
-            let flag = command_flag(command)
-            std.sys.Stdio.eprintln("gearpulse: $flag is not implemented yet")
-            .Exit(1)
+            match command {
+                .Integrate(integrate_args) => .Exit(run_integrate_command(integrate_args)),
+                other => {
+                    let flag = command_flag(other)
+                    std.sys.Stdio.eprintln("gearpulse: $flag is not implemented yet")
+                    .Exit(1)
+                }
+            }
         }
     }
 }

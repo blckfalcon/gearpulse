@@ -1,0 +1,241 @@
+namespace gearpulse.core
+
+const PROMPT_CONFIRM: str = "\nDo you really want to integrate this AppImage? (y/N) "
+const PROMPT_CONFLICT: str = "\nAnother version of this app is already integrated.\nHow do you want to proceed? ((K)eep both/(R)eplace): "
+const PROMPT_MAX_LINE: u64 = 1024u64
+
+priv enum PromptLine {
+    Line { text: str }
+    Eof
+}
+
+@derive(Copy)
+priv enum ConflictChoice {
+    Keep
+    Replace
+    Abort
+}
+
+priv struct InfoRow {
+    label: str
+    value: str
+}
+
+priv fn integrate_stdout(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out_or_broken_pipe(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn integrate_error(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gearpulse: ${message}")
+}
+
+pub fn run_integrate_command(args: IntegrateArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    run_integrate_command_with_tools(args, ExtractTools {}, InstallTools {})
+}
+
+pub fn run_integrate_command_with_tools(args: IntegrateArgs, extract_tools: ExtractTools, install_tools: InstallTools) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let settings = load_settings(settings_path())
+    let default_folder = expand_tilde(settings.appimages_default_folder)
+    let preview = try {
+        preview_local_file(args.file, default_folder)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            integrate_error("Cannot read ${args.file}: ${std.sys.IoKind.message(kind)}")
+            return 1u8
+        }
+        UnsupportedFile { .. } => {
+            integrate_error("Not a supported AppImage: ${args.file}")
+            return 1u8
+        }
+    }
+    if preview.duplicate_path is .Some(_) {
+        integrate_stdout("This AppImage is already integrated\n")
+        return 0u8
+    }
+    if !args.yes && !std.sys.Stdio.is_tty(0) {
+        integrate_error("stdin is not a terminal; pass --yes to integrate without prompts")
+        return 1u8
+    }
+
+    let entry = preview.entry
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    let meta = try {
+        extract_metadata_with_cancel(entry.file_path, default_extraction_root(), settings.block_unsafe_extractor, extract_tools, flag)?
+    } catch {
+        ExtractError { failure, message } => {
+            integrate_error(message)
+            return 1u8
+        }
+    }
+    let cache_dir = meta.cache_dir.clone()
+    defer std.sys.Fs.remove_tree(cache_dir) ?? ()
+    let entry = apply_extracted_metadata(move entry, move meta)
+
+    let existing: Option<AppEntry> = .None
+    for app in list_installed_for_settings(settings) {
+        if app.name == entry.name {
+            existing = .Some(app.clone())
+            break
+        }
+    }
+
+    if !args.yes {
+        integrate_stdout(format_integration_info(entry))
+        if !ask_confirm() {
+            return 0u8
+        }
+    }
+
+    let logic = if args.replace { UpdateLogic.Replace } else { UpdateLogic.Keep }
+    let previous: Option<AppEntry> = .None
+    if existing is .Some(old) {
+        if args.replace {
+            previous = .Some(old)
+        } else if !args.yes && !args.keep_both {
+            match ask_conflict() {
+                .Replace => {
+                    previous = .Some(old)
+                    logic = UpdateLogic.Replace
+                }
+                .Keep => {}
+                .Abort => return 0u8
+            }
+        }
+    }
+
+    let options = match previous {
+        .Some(old) => InstallOptions { source: .Update { previous: old } }
+        .None => InstallOptions { source: .Fresh { update_logic: logic } }
+    }
+    let paths = InstallPaths {
+        appimages_dir: default_folder
+        applications_dir: applications_dir()
+        apps_config_path: apps_config_path()
+    }
+    let installed = try {
+        install_app_with_cancel(entry, settings, options, paths, install_tools, flag)?
+    } catch {
+        InstallError { message, .. } => {
+            integrate_error(message)
+            return 1u8
+        }
+    }
+    integrate_stdout("${installed.file_path} was integrated successfully\n")
+    0u8
+}
+
+priv fn one_line(value: str) -> str {
+    value.replace("\r", " ").replace("\n", " ")
+}
+
+priv fn current_update_source(app_path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let config = get_app_config(apps_config_path(), app_path)
+    match config.update_manager {
+        .Some(manager) if !manager.manager.is_empty() => manager.manager.clone()
+        _ => "None"
+    }
+}
+
+priv fn format_integration_info(entry: AppEntry) -> str needs { std.sys.Fs, std.sys.Env } {
+    let version = match entry.version {
+        .Some(found) if !found.trim().is_empty() => found.clone()
+        _ => "Not specified"
+    }
+    let description = if entry.description.trim().is_empty() { "None" } else { one_line(entry.description) }
+    let rows: Vec<InfoRow> = [
+        InfoRow { label: "Name", value: one_line(entry.name) }
+        InfoRow { label: "Version", value: version }
+        InfoRow { label: "Description", value: description }
+        InfoRow { label: "Update Source", value: current_update_source(entry.file_path) }
+    ]
+    let width = 0u64
+    for row in rows {
+        if row.label.len() + 3u64 > width {
+            width = row.label.len() + 3u64
+        }
+    }
+    let out = std.text.Builder.with_capacity(128u64)
+    for row in rows {
+        out.push_str(row.label)
+        let i = row.label.len()
+        while i < width {
+            out.push_scalar(32u32)
+            i += 1u64
+        }
+        out.push_str(row.value)
+        out.push_scalar(10u32)
+    }
+    out.finish()
+}
+
+priv fn read_prompt_line() -> PromptLine needs { std.sys.Stdio } {
+    let text = std.text.Builder.with_capacity(32u64)
+    let count = 0u64
+    while count < PROMPT_MAX_LINE {
+        let chunk = std.bytes.Bytes.with_capacity(4u64)
+        let read = std.sys.Stdio.read_in_max(mut chunk, 1u64) catch {
+            std.sys.IoError { .. } => return .Eof
+        }
+        if read == 0u64 {
+            if count == 0u64 { return .Eof }
+            break
+        }
+        let byte = chunk.view_of()[0]
+        if byte == 10u8 {
+            break
+        }
+        if byte == 13u8 {
+            continue
+        }
+        text.push_scalar(byte.to_u32())
+        count += 1u64
+    }
+    .Line { text: text.finish() }
+}
+
+priv fn ask_confirm() -> bool needs { std.sys.Stdio } {
+    while true {
+        integrate_stdout(PROMPT_CONFIRM)
+        match read_prompt_line() {
+            .Eof => return false
+            .Line { text } => {
+                let answer = text.trim()
+                if answer == "y" || answer == "Y" {
+                    return true
+                }
+                if answer == "n" || answer == "N" || answer.is_empty() {
+                    return false
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn ask_conflict() -> ConflictChoice needs { std.sys.Stdio } {
+    while true {
+        integrate_stdout(PROMPT_CONFLICT)
+        match read_prompt_line() {
+            .Eof => return .Abort
+            .Line { text } => {
+                let answer = text.trim()
+                if answer == "k" || answer == "K" {
+                    return .Keep
+                }
+                if answer == "r" || answer == "R" {
+                    return .Replace
+                }
+                if answer.is_empty() {
+                    return .Abort
+                }
+            }
+        }
+    }
+    .Abort
+}

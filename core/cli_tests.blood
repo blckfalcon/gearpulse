@@ -364,62 +364,70 @@ test "cli per-command help documents every option" {
 }
 
 test "cli run writes help and version to stdout" {
-    provide { std.sys.Stdio.Capture } {
-        match run_cli(["--help"]) {
-            .Exit(code) => assert code == 0u8
-            _ => assert false
-        }
-        let help = std.sys.Stdio.Capture.stdout_text()?
-        assert help.contains("Usage: gearpulse")
-        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            match run_cli(["--help"]) {
+                .Exit(code) => assert code == 0u8
+                _ => assert false
+            }
+            let help = std.sys.Stdio.Capture.stdout_text()?
+            assert help.contains("Usage: gearpulse")
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
 
-        std.sys.Stdio.Capture.clear_stdout()
-        match run_cli(["--version"]) {
-            .Exit(code) => assert code == 0u8
-            _ => assert false
+            std.sys.Stdio.Capture.clear_stdout()
+            match run_cli(["--version"]) {
+                .Exit(code) => assert code == 0u8
+                _ => assert false
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == "gearpulse 0.1.0\n"
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
         }
-        assert std.sys.Stdio.Capture.stdout_text()? == "gearpulse 0.1.0\n"
-        assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
 
 test "cli run writes errors to stderr with exit code 1" {
-    provide { std.sys.Stdio.Capture } {
-        match run_cli(["--other"]) {
-            .Exit(code) => assert code == 1u8
-            _ => assert false
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            match run_cli(["--other"]) {
+                .Exit(code) => assert code == 1u8
+                _ => assert false
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let error = std.sys.Stdio.Capture.stderr_text()?
+            assert error.contains("error:")
+            assert error.contains("--other")
         }
-        assert std.sys.Stdio.Capture.stdout_text()? == ""
-        let error = std.sys.Stdio.Capture.stderr_text()?
-        assert error.contains("error:")
-        assert error.contains("--other")
     }
 }
 
 test "cli run returns GUI files without writing output" {
-    provide { std.sys.Stdio.Capture } {
-        match run_cli(["preview.AppImage"]) {
-            .Gui { files } => {
-                assert files.len() == 1u64
-                assert files[0u64] == "preview.AppImage"
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            match run_cli(["preview.AppImage"]) {
+                .Gui { files } => {
+                    assert files.len() == 1u64
+                    assert files[0u64] == "preview.AppImage"
+                }
+                _ => assert false
             }
-            _ => assert false
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
         }
-        assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
 
 test "cli recognized commands do not open the GUI before implementation" {
-    provide { std.sys.Stdio.Capture } {
-        match run_cli(["--list-installed", "--json"]) {
-            .Exit(code) => assert code == 1u8
-            _ => assert false
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            match run_cli(["--list-installed", "--json"]) {
+                .Exit(code) => assert code == 1u8
+                _ => assert false
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let error = std.sys.Stdio.Capture.stderr_text()?
+            assert error.contains("--list-installed")
+            assert error.contains("not implemented yet")
         }
-        assert std.sys.Stdio.Capture.stdout_text()? == ""
-        let error = std.sys.Stdio.Capture.stderr_text()?
-        assert error.contains("--list-installed")
-        assert error.contains("not implemented yet")
     }
 }
 
@@ -503,5 +511,384 @@ test "cli binary invocation checks help version unknown flags and exit codes" {
         assert unimplemented_rc == 1u8
         assert unimplemented.stdout == ""
         assert unimplemented.stderr.contains("not implemented yet")
+    }
+}
+
+priv fn ci_write_exec(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+}
+
+priv fn ci_write_appimage(path: str, marker: u8) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: [u8; 64] = [0u8; 64]
+    raw[0] = 0x7fu8
+    raw[1] = 0x45u8
+    raw[2] = 0x4cu8
+    raw[3] = 0x46u8
+    raw[4] = 2u8
+    raw[5] = 1u8
+    raw[8] = 0x41u8
+    raw[9] = 0x49u8
+    raw[10] = 2u8
+    raw[18] = 0x3eu8
+    raw[19] = 0x00u8
+    raw[32] = marker
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 64u64 {
+        out.push(raw[i])
+        i += 1u64
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn ci_marker(path: str) -> u8 needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 0u8 }
+    if bytes.len() <= 32u64 { return 0u8 }
+    bytes[32]
+}
+
+priv fn ci_write_fixture(dir: str, version: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let desktop = "[Desktop Entry]\nType=Application\nName=Demo\nComment=Test app\nExec=/bin/true\nIcon=demo\nTerminal=false\nX-AppImage-Version=${version}\nX-Custom-Key=keep me\n"
+    std.sys.write_text(std.path.join(dir, "demo.desktop"), desktop)?
+    std.sys.write_text(std.path.join(dir, "demo.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")?
+}
+
+priv fn ci_write_tools(dir: str, fixture: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    ci_write_exec(std.path.join(dir, "dwarfsck"), "#!/bin/sh\nexit 0\n")?
+    let template = r#"#!/bin/sh
+out=""
+for a in "$@"; do
+  case "$a" in
+    --output=*) out="${a#--output=}" ;;
+  esac
+done
+mkdir -p "$out"
+cp -a '__FIXTURE__/.' "$out"/
+exit 0
+"#
+    ci_write_exec(std.path.join(dir, "dwarfsextract"), template.replace("__FIXTURE__", fixture))?
+    ci_write_exec(std.path.join(dir, "update-desktop-database"), "#!/bin/sh\nexit 0\n")?
+}
+
+priv fn ci_extract_tools(root: str) -> ExtractTools {
+    let dir = std.path.join(root, "tools")
+    ExtractTools {
+        dwarfsck: std.path.join(dir, "dwarfsck")
+        dwarfsextract: std.path.join(dir, "dwarfsextract")
+        sevenzip: std.path.join(dir, "7zz")
+        get_appimage_offset: std.path.join(dir, "get_appimage_offset")
+        unsquashfs: std.path.join(dir, "unsquashfs")
+    }
+}
+
+priv fn ci_install_tools(root: str) -> InstallTools {
+    InstallTools { update_desktop_database: std.path.join(std.path.join(root, "tools"), "update-desktop-database") }
+}
+
+priv fn ci_integrate(root: str, argv: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let extract_tools = ci_extract_tools(root)
+    let install_tools = ci_install_tools(root)
+    match parse_cli(argv) {
+        .Command(.Integrate(args)) => run_integrate_command_with_tools(args, extract_tools, install_tools)
+        _ => 255u8
+    }
+}
+
+priv struct CiEnv {
+    fixture: str
+    env: std.sys.EnvMap
+}
+
+priv fn ci_prepare(root: str) -> CiEnv needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tools_dir = std.path.join(root, "tools")
+    let fixture = std.path.join(root, "fixture")
+    std.sys.Fs.make_dir_all(tools_dir)?
+    std.sys.Fs.make_dir_all(fixture)?
+    ci_write_fixture(fixture, "1.2.3")?
+    ci_write_tools(tools_dir, fixture)?
+    let config_dir = std.path.join(root, "config/gearpulse")
+    std.sys.Fs.make_dir_all(config_dir)?
+    std.sys.write_text(std.path.join(config_dir, "settings.json"), "{\"move_appimage_on_integration\":false}")?
+    let env = std.sys.EnvMap.from([
+        ("HOME", root.clone())
+        ("XDG_CONFIG_HOME", std.path.join(root, "config"))
+        ("XDG_DATA_HOME", std.path.join(root, "data"))
+        ("XDG_CACHE_HOME", std.path.join(root, "cache"))
+        ("PATH", "${tools_dir}:/usr/bin:/bin")
+    ]) ?? std.sys.EnvMap.empty()
+    CiEnv { fixture, env }
+}
+
+priv fn ci_cache_is_empty(root: str) -> bool needs { std.sys.Fs } {
+    let cache_root = std.path.join(root, "cache/gearpulse/tmp/appimages")
+    let remaining: Vec<std.sys.DirEntry> = std.sys.Fs.list(cache_root) catch { std.sys.IoError { .. } => [] }
+    remaining.len() == 0u64
+}
+
+test "cli integrate installs fixture AppImage with metadata and desktop entry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-integrate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let source = std.path.join(root, "Demo.AppImage")
+        ci_write_appimage(source, 1u8)?
+        let dest = std.path.join(root, "AppImages/demo.AppImage")
+        let desktop_path = std.path.join(root, "data/applications/demo.desktop")
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                let code = ci_integrate(root, ["--integrate", source.clone(), "--yes"])
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert code == 0u8
+                assert std.sys.Stdio.Capture.stdout_text()? == "${dest} was integrated successfully\n"
+                assert std.sys.Fs.exists(dest)?
+                assert std.sys.Fs.exists(source)?
+                assert std.sys.Fs.exists(desktop_path)?
+                let desktop = parse_desktop_entry(std.sys.Fs.read_text(desktop_path)?)
+                assert desktop.name == "Demo"
+                assert desktop.comment == "Test app"
+                assert desktop.try_exec == dest
+                assert desktop.x_keys.lookup_str("X-AppImage-Version") == .Some("1.2.3")
+                assert std.sys.Fs.exists(std.path.join(root, "AppImages/.icons/demo.svg"))?
+                assert ci_cache_is_empty(root)
+                let config_path = std.path.join(root, "config/gearpulse/apps.json")
+                assert get_app_config(config_path, dest).default_exec_arguments == ""
+            }
+        }
+    }
+}
+
+test "cli integrate reports already integrated AppImage without changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-integrated")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let source = std.path.join(root, "Demo.AppImage")
+        ci_write_appimage(source, 1u8)?
+        let dest = std.path.join(root, "AppImages/demo.AppImage")
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                assert ci_integrate(root, ["--integrate", source.clone(), "--yes"]) == 0u8
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                assert ci_integrate(root, ["--integrate", source.clone(), "--yes"]) == 0u8
+                assert std.sys.Stdio.Capture.stdout_text()? == "This AppImage is already integrated\n"
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert ci_marker(dest) == 1u8
+                let desktop_files: Vec<std.sys.DirEntry> = std.sys.Fs.list(std.path.join(root, "data/applications"))?
+                assert desktop_files.len() == 1u64
+                assert std.sys.Fs.exists(source)?
+            }
+        }
+    }
+}
+
+test "cli integrate declined prompt shows info table and leaves disk untouched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-decline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let source = std.path.join(root, "Demo.AppImage")
+        ci_write_appimage(source, 1u8)?
+        let dest = std.path.join(root, "AppImages/demo.AppImage")
+        let desktop_path = std.path.join(root, "data/applications/demo.desktop")
+        let config_path = std.path.join(root, "config/gearpulse/apps.json")
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(true)
+                std.sys.Stdio.Capture.feed_text("n\n")
+                assert ci_integrate(root, ["--integrate", source.clone()]) == 0u8
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("Name")
+                assert out.contains("Demo")
+                assert out.contains("Version")
+                assert out.contains("1.2.3")
+                assert out.contains("Description")
+                assert out.contains("Test app")
+                assert out.contains("Update Source")
+                assert out.contains("None")
+                assert out.contains("Do you really want to integrate this AppImage? (y/N)")
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert !std.sys.Fs.exists(dest)?
+                assert !std.sys.Fs.exists(desktop_path)?
+                assert !std.sys.Fs.exists(config_path)?
+                assert std.sys.Fs.exists(source)?
+                assert ci_cache_is_empty(root)
+            }
+        }
+    }
+}
+
+test "cli integrate requires a tty when prompting" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-tty")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let source = std.path.join(root, "Demo.AppImage")
+        ci_write_appimage(source, 1u8)?
+        let dest = std.path.join(root, "AppImages/demo.AppImage")
+        let desktop_path = std.path.join(root, "data/applications/demo.desktop")
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                std.sys.Stdio.Capture.feed_text("y\n")
+                assert ci_integrate(root, ["--integrate", source.clone()]) == 1u8
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                let error = std.sys.Stdio.Capture.stderr_text()?
+                assert error.contains("stdin is not a terminal")
+                assert error.contains("--yes")
+                assert !std.sys.Fs.exists(dest)?
+                assert !std.sys.Fs.exists(desktop_path)?
+                assert std.sys.Fs.exists(source)?
+                assert ci_cache_is_empty(root)
+            }
+        }
+    }
+}
+
+test "cli integrate conflict keeps both by default and replaces with flag" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-conflict")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let fixture = prepared.fixture.clone()
+        let env = prepared.env
+        let source1 = std.path.join(root, "Demo-v1.AppImage")
+        ci_write_appimage(source1, 1u8)?
+        let dest1 = std.path.join(root, "AppImages/demo.AppImage")
+        let dest2 = std.path.join(root, "AppImages/demo_2_0.AppImage")
+        let desktop1 = std.path.join(root, "data/applications/demo.desktop")
+        let desktop2 = std.path.join(root, "data/applications/demo_2_0.desktop")
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                assert ci_integrate(root, ["--integrate", source1.clone(), "--yes"]) == 0u8
+                assert ci_marker(dest1) == 1u8
+
+                ci_write_fixture(fixture, "2.0")?
+                let source2 = std.path.join(root, "Demo-v2.AppImage")
+                ci_write_appimage(source2, 2u8)?
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                assert ci_integrate(root, ["--integrate", source2.clone(), "--yes"]) == 0u8
+                assert std.sys.Stdio.Capture.stdout_text()? == "${dest2} was integrated successfully\n"
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert std.sys.Fs.exists(dest1)?
+                assert std.sys.Fs.exists(dest2)?
+                assert ci_marker(dest1) == 1u8
+                assert ci_marker(dest2) == 2u8
+                let desktop_meta2 = parse_desktop_entry(std.sys.Fs.read_text(desktop2)?)
+                assert desktop_meta2.name == "Demo (2.0)"
+                assert desktop_meta2.x_keys.lookup_str("X-AppImage-Version") == .Some("2.0")
+
+                ci_write_fixture(fixture, "3.0")?
+                let source3 = std.path.join(root, "Demo-v3.AppImage")
+                ci_write_appimage(source3, 3u8)?
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                assert ci_integrate(root, ["--integrate", source3.clone(), "--replace", "--yes"]) == 0u8
+                assert std.sys.Stdio.Capture.stdout_text()? == "${dest1} was integrated successfully\n"
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert ci_marker(dest1) == 3u8
+                assert ci_marker(dest2) == 2u8
+                assert std.sys.Fs.exists(desktop1)?
+                assert std.sys.Fs.exists(desktop2)?
+                let desktop_meta1 = parse_desktop_entry(std.sys.Fs.read_text(desktop1)?)
+                assert desktop_meta1.name == "Demo"
+                assert desktop_meta1.x_keys.lookup_str("X-AppImage-Version") == .Some("3.0")
+            }
+        }
+    }
+}
+
+test "cli integrate conflict prompt can replace existing app" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-conflict-prompt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let fixture = prepared.fixture.clone()
+        let env = prepared.env
+        let source1 = std.path.join(root, "Demo-v1.AppImage")
+        ci_write_appimage(source1, 1u8)?
+        let dest = std.path.join(root, "AppImages/demo.AppImage")
+        let desktop = std.path.join(root, "data/applications/demo.desktop")
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                assert ci_integrate(root, ["--integrate", source1.clone(), "--yes"]) == 0u8
+                assert ci_marker(dest) == 1u8
+                ci_write_fixture(fixture, "4.0")?
+                let source2 = std.path.join(root, "Demo-v4.AppImage")
+                ci_write_appimage(source2, 4u8)?
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                std.sys.Stdio.Capture.set_tty(true)
+                std.sys.Stdio.Capture.feed_text("y\nr\n")
+                assert ci_integrate(root, ["--integrate", source2.clone()]) == 0u8
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("Another version of this app is already integrated")
+                assert out.contains("((K)eep both/(R)eplace)")
+                assert out.contains("${dest} was integrated successfully")
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert ci_marker(dest) == 4u8
+                let meta = parse_desktop_entry(std.sys.Fs.read_text(desktop)?)
+                assert meta.name == "Demo"
+                assert meta.x_keys.lookup_str("X-AppImage-Version") == .Some("4.0")
+                let apps_dir = std.path.join(root, "AppImages")
+                let app_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(apps_dir)?
+                let image_count = 0u64
+                for item in app_entries {
+                    if item.name.ends_with(".AppImage") { image_count += 1u64 }
+                }
+                assert image_count == 1u64
+                let desktop_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(std.path.join(root, "data/applications"))?
+                assert desktop_entries.len() == 1u64
+            }
+        }
+    }
+}
+
+test "cli run integrate validates files without touching the GUI" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-integrate-validate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let env = std.sys.EnvMap.from([("HOME", root.clone())]) ?? std.sys.EnvMap.empty()
+        let missing = std.path.join(root, "Missing.AppImage")
+        let not_app = std.path.join(root, "notes.txt")
+        std.sys.write_text(not_app, "hello")?
+        provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                match run_cli(["--integrate", missing.clone(), "--yes"]) {
+                    .Exit(code) => assert code == 1u8
+                    _ => assert false
+                }
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                let missing_error = std.sys.Stdio.Capture.stderr_text()?
+                assert missing_error.contains("Cannot read")
+                assert missing_error.contains(missing)
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                match run_cli(["--integrate", not_app.clone()]) {
+                    .Exit(code) => assert code == 1u8
+                    _ => assert false
+                }
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                let unsupported_error = std.sys.Stdio.Capture.stderr_text()?
+                assert unsupported_error.contains("Not a supported AppImage")
+                assert unsupported_error.contains(not_app)
+            }
+        }
     }
 }
