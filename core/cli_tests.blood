@@ -1,0 +1,507 @@
+namespace gearpulse.core
+
+test "cli parses GUI file arguments" {
+    match parse_cli(["one.AppImage", "two.AppImage"]) {
+        .Gui { files } => {
+            assert files.len() == 2u64
+            assert files[0u64] == "one.AppImage"
+            assert files[1u64] == "two.AppImage"
+        }
+        _ => assert false
+    }
+    match parse_cli([]) {
+        .Gui { files } => assert files.len() == 0u64
+        _ => assert false
+    }
+}
+
+test "cli root help and version responses" {
+    match parse_cli(["--help"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.starts_with("Usage: gearpulse")
+            assert text.contains("[FILE...]")
+            assert text.contains("Manage AppImages with a native desktop UI.")
+            assert text.contains("--integrate")
+            assert text.contains("--update")
+            assert text.contains("--remove")
+            assert text.contains("--remove-all")
+            assert text.contains("--list-installed")
+            assert text.contains("--list-updates")
+            assert text.contains("--list-update-managers")
+            assert text.contains("--set-update-source")
+            assert !text.contains("--fetch-updates")
+            assert text.contains("Pass one or more AppImage files")
+        }
+        _ => assert false
+    }
+    match parse_cli(["-h"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.contains("Usage: gearpulse")
+            assert text.contains("--integrate")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--version"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text == "gearpulse 0.1.0\n"
+        }
+        _ => assert false
+    }
+    match parse_cli(["-v"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text == "gearpulse 0.1.0\n"
+        }
+        _ => assert false
+    }
+}
+
+test "cli rejects unknown root flags" {
+    match parse_cli(["--other"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("error:")
+            assert text.contains("--other")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--fetch-updates"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("--fetch-updates")
+        }
+        _ => assert false
+    }
+    match parse_cli(["file.AppImage", "--other"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("--other")
+        }
+        _ => assert false
+    }
+}
+
+test "cli parses integrate options" {
+    match parse_cli(["--integrate", "app.AppImage", "--keep-both", "-y"]) {
+        .Command(.Integrate(args)) => {
+            assert args.file == "app.AppImage"
+            assert args.keep_both
+            assert !args.replace
+            assert args.yes
+        }
+        _ => assert false
+    }
+    match parse_cli(["--integrate", "--replace", "app.AppImage", "--yes"]) {
+        .Command(.Integrate(args)) => {
+            assert args.file == "app.AppImage"
+            assert !args.keep_both
+            assert args.replace
+            assert args.yes
+        }
+        _ => assert false
+    }
+}
+
+test "cli validates integrate grammar" {
+    match parse_cli(["--integrate", "app.AppImage", "--keep-both", "--replace"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("--keep-both")
+            assert text.contains("--replace")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--integrate"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("<FILE>")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--integrate", "app.AppImage", "--update-url", "https://example.com/update"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("--update-url")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--integrate", "app.AppImage", "--json"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("--json")
+        }
+        _ => assert false
+    }
+}
+
+test "cli parses update options" {
+    match parse_cli(["--update"]) {
+        .Command(.Update(args)) => {
+            assert !args.all
+            assert !args.force
+            assert !args.yes
+            assert args.file == .None
+        }
+        _ => assert false
+    }
+    match parse_cli(["--update", "--all", "--force", "-y"]) {
+        .Command(.Update(args)) => {
+            assert args.all
+            assert args.force
+            assert args.yes
+            assert args.file == .None
+        }
+        _ => assert false
+    }
+    match parse_cli(["--update", "app.AppImage", "--yes"]) {
+        .Command(.Update(args)) => {
+            assert !args.all
+            assert !args.force
+            assert args.yes
+            assert args.file == .Some("app.AppImage")
+        }
+        _ => assert false
+    }
+}
+
+test "cli parses remove and remove-all options" {
+    match parse_cli(["--remove", "app.AppImage", "--delete", "-y"]) {
+        .Command(.Remove(args)) => {
+            assert args.file == "app.AppImage"
+            assert args.delete
+            assert args.yes
+        }
+        _ => assert false
+    }
+    match parse_cli(["--remove"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("<FILE>")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--remove", "app.AppImage", "--bogus"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("--bogus")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--remove-all"]) {
+        .Command(.RemoveAll(args)) => assert !args.yes
+        _ => assert false
+    }
+    match parse_cli(["--remove-all", "--yes"]) {
+        .Command(.RemoveAll(args)) => assert args.yes
+        _ => assert false
+    }
+}
+
+test "cli parses list command JSON flags" {
+    match parse_cli(["--list-installed"]) {
+        .Command(.ListInstalled(args)) => assert !args.json
+        _ => assert false
+    }
+    match parse_cli(["--list-installed", "--json"]) {
+        .Command(.ListInstalled(args)) => assert args.json
+        _ => assert false
+    }
+    match parse_cli(["--list-updates"]) {
+        .Command(.ListUpdates(args)) => assert !args.json
+        _ => assert false
+    }
+    match parse_cli(["--list-updates", "--json"]) {
+        .Command(.ListUpdates(args)) => assert args.json
+        _ => assert false
+    }
+    match parse_cli(["--list-update-managers"]) {
+        .Command(.ListUpdateManagers(args)) => assert !args.json
+        _ => assert false
+    }
+    match parse_cli(["--list-update-managers", "--json"]) {
+        .Command(.ListUpdateManagers(args)) => assert args.json
+        _ => assert false
+    }
+    match parse_cli(["--list-installed", "--all"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("--all")
+        }
+        _ => assert false
+    }
+}
+
+test "cli parses set-update-source options" {
+    match parse_cli(["--set-update-source", "app.AppImage", "--manager", "GitHub", "repo=owner/repo", "prerelease=false"]) {
+        .Command(.SetUpdateSource(args)) => {
+            assert args.file == "app.AppImage"
+            assert args.manager == .Some("GitHub")
+            assert !args.unset
+            assert args.options.len() == 2u64
+            assert args.options[0u64] == "repo=owner/repo"
+            assert args.options[1u64] == "prerelease=false"
+        }
+        _ => assert false
+    }
+    match parse_cli(["--set-update-source", "app.AppImage", "--unset"]) {
+        .Command(.SetUpdateSource(args)) => {
+            assert args.file == "app.AppImage"
+            assert args.manager == .None
+            assert args.unset
+            assert args.options.len() == 0u64
+        }
+        _ => assert false
+    }
+    match parse_cli(["--set-update-source", "--manager", "GitHub", "app.AppImage", "repo=a/b"]) {
+        .Command(.SetUpdateSource(args)) => {
+            assert args.file == "app.AppImage"
+            assert args.manager == .Some("GitHub")
+            assert args.options.len() == 1u64
+        }
+        _ => assert false
+    }
+    match parse_cli(["--set-update-source"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("<FILE>")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--set-update-source", "app.AppImage", "--manager"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("--manager")
+        }
+        _ => assert false
+    }
+}
+
+test "cli per-command help documents every option" {
+    match parse_cli(["--integrate", "--help"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.contains("Usage: gearpulse --integrate")
+            assert text.contains("--keep-both")
+            assert text.contains("--replace")
+            assert text.contains("--yes")
+            assert !text.contains("--update-url")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--update", "--help"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.contains("Usage: gearpulse --update")
+            assert text.contains("--all")
+            assert text.contains("--force")
+            assert text.contains("--yes")
+            assert text.contains("[FILE]")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--remove", "--help"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.contains("Usage: gearpulse --remove")
+            assert text.contains("--delete")
+            assert text.contains("--yes")
+            assert text.contains("<FILE>")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--remove-all", "--help"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.contains("Usage: gearpulse --remove-all")
+            assert text.contains("--yes")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--list-installed", "--help"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.contains("Usage: gearpulse --list-installed")
+            assert text.contains("--json")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--list-updates", "--help"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.contains("Usage: gearpulse --list-updates")
+            assert text.contains("--json")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--list-update-managers", "--help"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.contains("Usage: gearpulse --list-update-managers")
+            assert text.contains("--json")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--set-update-source", "--help"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.contains("Usage: gearpulse --set-update-source")
+            assert text.contains("--manager")
+            assert text.contains("--unset")
+            assert text.contains("key=value")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--list-installed", "-h"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.contains("Usage: gearpulse --list-installed")
+        }
+        _ => assert false
+    }
+}
+
+test "cli run writes help and version to stdout" {
+    provide { std.sys.Stdio.Capture } {
+        match run_cli(["--help"]) {
+            .Exit(code) => assert code == 0u8
+            _ => assert false
+        }
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("Usage: gearpulse")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        std.sys.Stdio.Capture.clear_stdout()
+        match run_cli(["--version"]) {
+            .Exit(code) => assert code == 0u8
+            _ => assert false
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "gearpulse 0.1.0\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "cli run writes errors to stderr with exit code 1" {
+    provide { std.sys.Stdio.Capture } {
+        match run_cli(["--other"]) {
+            .Exit(code) => assert code == 1u8
+            _ => assert false
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let error = std.sys.Stdio.Capture.stderr_text()?
+        assert error.contains("error:")
+        assert error.contains("--other")
+    }
+}
+
+test "cli run returns GUI files without writing output" {
+    provide { std.sys.Stdio.Capture } {
+        match run_cli(["preview.AppImage"]) {
+            .Gui { files } => {
+                assert files.len() == 1u64
+                assert files[0u64] == "preview.AppImage"
+            }
+            _ => assert false
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "cli recognized commands do not open the GUI before implementation" {
+    provide { std.sys.Stdio.Capture } {
+        match run_cli(["--list-installed", "--json"]) {
+            .Exit(code) => assert code == 1u8
+            _ => assert false
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let error = std.sys.Stdio.Capture.stderr_text()?
+        assert error.contains("--list-installed")
+        assert error.contains("not implemented yet")
+    }
+}
+
+priv fn cli_run_binary(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    std.sys.Process.run_status(cmd)?
+}
+
+test "cli binary invocation checks help version unknown flags and exit codes" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var_non_empty("PWD") ?? "."
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-bin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let binary = dir.join("gearpulse-cli")?
+        let build = std.sys.command("blood")
+        build.args = ["build", "-o", binary.clone()].to_vec()
+        build.cwd = root
+        std.sys.timeout(mut build, 60_000_000_000u64)
+        let built = std.sys.Process.run_status(build)?
+        let built_ok = match built.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        assert built_ok
+
+        let help = cli_run_binary(binary, ["--help"])?
+        let help_ok = match help.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        assert help_ok
+        assert help.stdout.starts_with("Usage: gearpulse")
+        assert help.stdout.contains("[FILE...]")
+        assert help.stdout.contains("--integrate")
+        assert help.stderr == ""
+
+        let version = cli_run_binary(binary, ["--version"])?
+        let version_ok = match version.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        assert version_ok
+        assert version.stdout == "gearpulse 0.1.0\n"
+        assert version.stderr == ""
+
+        let unknown = cli_run_binary(binary, ["--unknown-flag"])?
+        let unknown_rc = match unknown.status {
+            .Code { code } => code
+            _ => 255u8
+        }
+        assert unknown_rc == 1u8
+        assert unknown.stdout == ""
+        assert unknown.stderr.contains("--unknown-flag")
+
+        let fetch = cli_run_binary(binary, ["--fetch-updates"])?
+        let fetch_rc = match fetch.status {
+            .Code { code } => code
+            _ => 255u8
+        }
+        assert fetch_rc == 1u8
+        assert fetch.stdout == ""
+        assert fetch.stderr.contains("--fetch-updates")
+
+        let command_help = cli_run_binary(binary, ["--integrate", "--help"])?
+        let command_help_ok = match command_help.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        assert command_help_ok
+        assert command_help.stdout.contains("Usage: gearpulse --integrate")
+        assert !command_help.stdout.contains("--update-url")
+        assert command_help.stderr == ""
+
+        let unimplemented = cli_run_binary(binary, ["--list-installed"])?
+        let unimplemented_rc = match unimplemented.status {
+            .Code { code } => code
+            _ => 255u8
+        }
+        assert unimplemented_rc == 1u8
+        assert unimplemented.stdout == ""
+        assert unimplemented.stderr.contains("not implemented yet")
+    }
+}

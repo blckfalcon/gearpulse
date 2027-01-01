@@ -1,0 +1,254 @@
+namespace gearpulse.core
+
+pub const VERSION_LINE: str = "gearpulse 0.1.0"
+
+const ROOT_AFTER_HELP: str = "Manage AppImages with a native desktop UI.\n\nCommands:\n  --integrate <FILE>              Integrate an AppImage file\n  --update [FILE]                 Update an AppImage file or all with --all\n  --remove <FILE>                 Trash an AppImage, its .desktop file and icons\n  --remove-all                    Remove all AppImages\n  --list-installed                List integrated apps\n  --list-updates                  List available updates\n  --list-update-managers          List available update managers\n  --set-update-source <FILE>      Set a custom update source\n\nPass one or more AppImage files to open them directly."
+
+@derive(cli.Command)
+@cli.Command(name: "gearpulse")
+pub struct RootArgs {
+    @cli.Command(positional: true, help: "AppImage files to open")
+    pub files: Vec<str>,
+}
+
+@derive(cli.Command)
+@cli.Command(about: "Integrate an AppImage file")
+pub struct IntegrateArgs {
+    @cli.Command(long: "keep-both", help: "If a name conflict occurs, keeps both files (default behaviour)", conflicts: "replace")
+    pub keep_both: bool,
+    @cli.Command(long: "replace", help: "If a name conflict occurs, replaces the old file with the one that you are currently integrating")
+    pub replace: bool,
+    @cli.Command(short: "y", long: "yes", help: "Skip all interactive questions and integrates the file")
+    pub yes: bool,
+    @cli.Command(positional: true, help: "AppImage file to integrate")
+    pub file: str,
+}
+
+@derive(cli.Command)
+@cli.Command(about: "Update an AppImage file")
+pub struct UpdateArgs {
+    @cli.Command(long: "all", help: "Updates all AppImages")
+    pub all: bool,
+    @cli.Command(long: "force", help: "Forces updates for running applications")
+    pub force: bool,
+    @cli.Command(short: "y", long: "yes", help: "Skips any interactive question")
+    pub yes: bool,
+    @cli.Command(positional: true, help: "AppImage file to update")
+    pub file: Option<str>,
+}
+
+@derive(cli.Command)
+@cli.Command(about: "Trashes an AppImage, its .desktop file and icons")
+pub struct RemoveArgs {
+    @cli.Command(long: "delete", help: "Deletes the AppImage file from disk, instead of trashing it")
+    pub delete: bool,
+    @cli.Command(short: "y", long: "yes", help: "Skips any interactive question")
+    pub yes: bool,
+    @cli.Command(positional: true, help: "AppImage file to remove")
+    pub file: str,
+}
+
+@derive(Copy, cli.Command)
+@cli.Command(about: "Removes all AppImages")
+pub struct RemoveAllArgs {
+    @cli.Command(short: "y", long: "yes", help: "Skips any interactive question")
+    pub yes: bool,
+}
+
+@derive(Copy, cli.Command)
+@cli.Command(about: "List integrated apps")
+pub struct ListInstalledArgs {
+    @cli.Command(long: "json", help: "Prints a versioned, machine-readable JSON document")
+    pub json: bool,
+}
+
+@derive(Copy, cli.Command)
+@cli.Command(about: "List available updates")
+pub struct ListUpdatesArgs {
+    @cli.Command(long: "json", help: "Prints a versioned, machine-readable JSON document")
+    pub json: bool,
+}
+
+@derive(Copy, cli.Command)
+@cli.Command(about: "List available update managers")
+pub struct ListManagersArgs {
+    @cli.Command(long: "json", help: "Prints a versioned, machine-readable JSON document")
+    pub json: bool,
+}
+
+@derive(cli.Command)
+@cli.Command(about: "Set a custom update source")
+pub struct SetUpdateSourceArgs {
+    @cli.Command(long: "manager", help: "Specify an update manager by name", value_name: "NAME")
+    pub manager: Option<str>,
+    @cli.Command(long: "unset", help: "Unset a custom config for an app")
+    pub unset: bool,
+    @cli.Command(positional: true, help: "AppImage file")
+    pub file: str,
+    @cli.Command(positional: true, help: "Manager option as key=value")
+    pub options: Vec<str>,
+}
+
+pub enum CliCommand {
+    Integrate(IntegrateArgs)
+    Update(UpdateArgs)
+    Remove(RemoveArgs)
+    RemoveAll(RemoveAllArgs)
+    ListInstalled(ListInstalledArgs)
+    ListUpdates(ListUpdatesArgs)
+    ListUpdateManagers(ListManagersArgs)
+    SetUpdateSource(SetUpdateSourceArgs)
+}
+
+pub enum CliParse {
+    Gui { files: Vec<str> }
+    Command(CliCommand)
+    Response { code: u8, text: str }
+}
+
+pub enum CliResult {
+    Gui { files: Vec<str> }
+    Exit(u8)
+}
+
+priv fn root_spec() -> cli.Spec {
+    let spec = cli.describe<RootArgs>("gearpulse")
+    let spec = cli.with_usage_lines(spec, ["gearpulse [OPTION...] [FILE...]"])
+    let spec = cli.with_version(spec, VERSION_LINE)
+    cli.with_after_help(spec, ROOT_AFTER_HELP)
+}
+
+priv fn usage_response(move usage: cli.Usage) -> CliParse {
+    let code = if usage.code == 0u8 { 0u8 } else { 1u8 }
+    CliParse.Response { code, text: cli.show(move usage) }
+}
+
+priv fn parse_root(args: [str]) -> CliParse {
+    let normalized: Vec<str> = []
+    for arg in args {
+        if arg == "-v" {
+            normalized.push("--version")
+        } else {
+            normalized.push(arg.clone())
+        }
+    }
+    try {
+        let parsed = cli.parse_spec<RootArgs>(root_spec(), normalized)?
+        CliParse.Gui { files: parsed.files }
+    } catch {
+        usage => usage_response(move usage),
+    }
+}
+
+pub fn parse_cli(args: [str]) -> CliParse {
+    if args.len() > 0u64 {
+        if args[0] == "--integrate" {
+            return try {
+                let parsed = cli.parse_spec<IntegrateArgs>(cli.describe<IntegrateArgs>("gearpulse --integrate"), args[1..args.len()])?
+                CliParse.Command(.Integrate(parsed))
+            } catch {
+                usage => usage_response(move usage),
+            }
+        }
+        if args[0] == "--update" {
+            return try {
+                let parsed = cli.parse_spec<UpdateArgs>(cli.describe<UpdateArgs>("gearpulse --update"), args[1..args.len()])?
+                CliParse.Command(.Update(parsed))
+            } catch {
+                usage => usage_response(move usage),
+            }
+        }
+        if args[0] == "--remove" {
+            return try {
+                let parsed = cli.parse_spec<RemoveArgs>(cli.describe<RemoveArgs>("gearpulse --remove"), args[1..args.len()])?
+                CliParse.Command(.Remove(parsed))
+            } catch {
+                usage => usage_response(move usage),
+            }
+        }
+        if args[0] == "--remove-all" {
+            return try {
+                let parsed = cli.parse_spec<RemoveAllArgs>(cli.describe<RemoveAllArgs>("gearpulse --remove-all"), args[1..args.len()])?
+                CliParse.Command(.RemoveAll(parsed))
+            } catch {
+                usage => usage_response(move usage),
+            }
+        }
+        if args[0] == "--list-installed" {
+            return try {
+                let parsed = cli.parse_spec<ListInstalledArgs>(cli.describe<ListInstalledArgs>("gearpulse --list-installed"), args[1..args.len()])?
+                CliParse.Command(.ListInstalled(parsed))
+            } catch {
+                usage => usage_response(move usage),
+            }
+        }
+        if args[0] == "--list-updates" {
+            return try {
+                let parsed = cli.parse_spec<ListUpdatesArgs>(cli.describe<ListUpdatesArgs>("gearpulse --list-updates"), args[1..args.len()])?
+                CliParse.Command(.ListUpdates(parsed))
+            } catch {
+                usage => usage_response(move usage),
+            }
+        }
+        if args[0] == "--list-update-managers" {
+            return try {
+                let parsed = cli.parse_spec<ListManagersArgs>(cli.describe<ListManagersArgs>("gearpulse --list-update-managers"), args[1..args.len()])?
+                CliParse.Command(.ListUpdateManagers(parsed))
+            } catch {
+                usage => usage_response(move usage),
+            }
+        }
+        if args[0] == "--set-update-source" {
+            return try {
+                let parsed = cli.parse_spec<SetUpdateSourceArgs>(cli.describe<SetUpdateSourceArgs>("gearpulse --set-update-source"), args[1..args.len()])?
+                CliParse.Command(.SetUpdateSource(parsed))
+            } catch {
+                usage => usage_response(move usage),
+            }
+        }
+    }
+    parse_root(args)
+}
+
+pub fn command_flag(command: CliCommand) -> str {
+    match command {
+        .Integrate(_) => "--integrate",
+        .Update(_) => "--update",
+        .Remove(_) => "--remove",
+        .RemoveAll(_) => "--remove-all",
+        .ListInstalled(_) => "--list-installed",
+        .ListUpdates(_) => "--list-updates",
+        .ListUpdateManagers(_) => "--list-update-managers",
+        .SetUpdateSource(_) => "--set-update-source",
+    }
+}
+
+pub fn run_cli(args: [str]) -> CliResult needs { std.sys.Stdio } {
+    match parse_cli(args) {
+        .Gui { files } => CliResult.Gui { files },
+        .Response { code, text } => {
+            if code == 0u8 {
+                let status = try {
+                    let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => 1u8,
+                }
+                .Exit(status)
+            } else {
+                let _ = try {
+                    std.sys.Stdio.write_err_bytes_no_sigpipe(text)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                .Exit(1)
+            }
+        }
+        .Command(command) => {
+            let flag = command_flag(command)
+            std.sys.Stdio.eprintln("gearpulse: $flag is not implemented yet")
+            .Exit(1)
+        }
+    }
+}

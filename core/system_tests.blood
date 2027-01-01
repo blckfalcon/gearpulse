@@ -508,22 +508,43 @@ exit 1
 }
 
 test "help and version responses need no filesystem side effects" {
-    let help_args: Vec<str> = ["gearpulse", "--help"]
-    let help = gearpulse.early_response(help_args)
-    let .Some(help_text) = help else { assert false; return }
-    assert help_text.starts_with("Usage: gearpulse")
-    assert help_text.contains("[FILE...]")
-    assert help_text.contains("Pass one or more AppImage files")
-    let short: Vec<str> = ["gearpulse", "-h"]
-    assert gearpulse.early_response(short).is_some()
-    let version_args: Vec<str> = ["gearpulse", "--version"]
-    let version = gearpulse.early_response(version_args)
-    let .Some(version_text) = version else { assert false; return }
-    assert version_text == "gearpulse 0.1.0\n"
-    let short_version: Vec<str> = ["gearpulse", "-v"]
-    assert gearpulse.early_response(short_version).is_some()
-    let unknown: Vec<str> = ["gearpulse", "--other"]
-    assert gearpulse.early_response(unknown).is_none()
+    match parse_cli(["--help"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.starts_with("Usage: gearpulse")
+            assert text.contains("[FILE...]")
+            assert text.contains("Pass one or more AppImage files")
+        }
+        _ => assert false
+    }
+    match parse_cli(["-h"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text.contains("Usage: gearpulse")
+        }
+        _ => assert false
+    }
+    match parse_cli(["--version"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text == "gearpulse 0.1.0\n"
+        }
+        _ => assert false
+    }
+    match parse_cli(["-v"]) {
+        .Response { code, text } => {
+            assert code == 0u8
+            assert text == "gearpulse 0.1.0\n"
+        }
+        _ => assert false
+    }
+    match parse_cli(["--other"]) {
+        .Response { code, text } => {
+            assert code == 1u8
+            assert text.contains("error:")
+        }
+        _ => assert false
+    }
 }
 
 priv fn st_lines_contain(lines: Vec<str>, needle: str) -> bool {

@@ -1,47 +1,36 @@
 namespace gearpulse
 
-const USAGE: str = "Usage: gearpulse [OPTION...] [FILE...]\n\nManage AppImages with a native desktop UI.\n\nOptions:\n  -h, --help       Show this help screen\n  -v, --version    Show the application version\n\nPass one or more AppImage files to open them directly.\n"
-
-pub fn early_response(args: Vec<str>) -> Option<str> {
-    for arg in args {
-        if arg == "--help" || arg == "-h" {
-            return .Some(USAGE)
-        }
-        if arg == "--version" || arg == "-v" {
-            return .Some("gearpulse 0.1.0\n")
-        }
-    }
-    .None
-}
-
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live, ui.WindowHost } {
-        if early_response(std.os.args()) is .Some(text) {
-            let _ = std.sys.Stdio.write_out(text) ?? ()
-            return 0
-        }
-        let settings = core.load_settings(core.settings_path())
-        core.prepare_run_temp() ?? ()
-        core.prepare_log() ?? ()
-        core.log_line(settings, "Starting Gear Pulse", false) ?? ()
-        let folder = core.expand_tilde(settings.appimages_default_folder)
-        let state = app.State {
-            settings: settings.clone()
-            appimages_dir: folder
-            initial_refresh: true
-        }
-        let files = app.positional_file_args(std.os.args())
-        if app.should_show_welcome(state.settings, files.len() > 0u64) {
-            state.screen = .Welcome
-        }
-        if files.len() > 0u64 {
-            let _ = app.open_local_files(mut state, files, true)
-        }
-        let runtime = app.start_live_jobs()
-        provide { app.Jobs = app.Jobs.Live(runtime) } {
-            let status = app.run(move state)
-            core.cleanup_run_temp() ?? ()
-            status
+    let outcome = provide { std.sys.Host } {
+        core.run_cli(std.os.args())
+    }
+    match outcome {
+        .Exit(code) => return code,
+        .Gui { files } => {
+            provide { std.sys.Host, std.sys.Threads.Live, ui.WindowHost } {
+                let settings = core.load_settings(core.settings_path())
+                core.prepare_run_temp() ?? ()
+                core.prepare_log() ?? ()
+                core.log_line(settings, "Starting Gear Pulse", false) ?? ()
+                let folder = core.expand_tilde(settings.appimages_default_folder)
+                let state = app.State {
+                    settings: settings.clone()
+                    appimages_dir: folder
+                    initial_refresh: true
+                }
+                if app.should_show_welcome(state.settings, files.len() > 0u64) {
+                    state.screen = .Welcome
+                }
+                if files.len() > 0u64 {
+                    let _ = app.open_local_files(mut state, files, true)
+                }
+                let runtime = app.start_live_jobs()
+                provide { app.Jobs = app.Jobs.Live(runtime) } {
+                    let status = app.run(move state)
+                    core.cleanup_run_temp() ?? ()
+                    status
+                }
+            }
         }
     }
 }
