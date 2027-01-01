@@ -2,8 +2,20 @@ namespace gearpulse.core
 
 pub const LIST_SCHEMA_VERSION: u8 = 1u8
 
-@derive(std.Json, Eq, Show)
+@derive(Eq, Show)
 pub struct ListedApp {
+    pub name: str
+    pub path: str
+    pub desktop_id: Option<str> = .None
+    pub current_version: Option<str> = .None
+    pub available_version: Option<str> = .None
+    pub download_size: Option<u64> = .None
+    pub source: UpdateSourceInfo = .NoSource
+    pub running: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ListedAppDocument {
     pub name: str
     pub path: str
     pub desktop_id: Option<str> = .None
@@ -18,13 +30,13 @@ pub struct ListedApp {
 @derive(std.Json, Eq, Show)
 pub struct InstalledListDocument {
     pub schema_version: u8
-    pub installed: Vec<ListedApp>
+    pub installed: Vec<ListedAppDocument>
 }
 
 @derive(std.Json, Eq, Show)
 pub struct UpdatesListDocument {
     pub schema_version: u8
-    pub updates: Vec<ListedApp>
+    pub updates: Vec<ListedAppDocument>
 }
 
 @derive(std.Json, Eq, Show)
@@ -84,8 +96,7 @@ pub fn listed_app_with_update(
     move source: UpdateSourceInfo,
 ) -> ListedApp {
     let listed = listed_app_from_entry(move entry, running)
-    listed.manager = source.manager
-    listed.embedded_source = source.embedded_source
+    listed.source = source
     match move plan {
         .Static { update, .. } => {
             listed.download_size = update.size
@@ -141,26 +152,39 @@ priv fn format_table(rows: [Vec<str>]) -> str {
     out.finish()
 }
 
-priv fn installed_manager_badge(manager: Option<str>, embedded: bool) -> str {
-    match manager {
-        .Some(name) if !name.is_empty() => {
-            if embedded {
-                "[${name}|embedded]"
-            } else {
-                "[${name}]"
-            }
-        }
-        _ => "[UpdatesNotAvailable]"
+priv fn installed_manager_badge(source: UpdateSourceInfo) -> str {
+    match source {
+        .Configured { manager } if !manager.is_empty() => "[${manager}]",
+        .Embedded { manager } if !manager.is_empty() => "[${manager}|embedded]",
+        _ => "[UpdatesNotAvailable]",
     }
 }
 
-priv fn update_badge(manager: Option<str>, embedded: bool) -> str {
-    match manager {
-        .Some(name) if !name.is_empty() => {
-            let label = if embedded { "${name}|embedded" } else { name }
-            "[Update available, ${label}]"
-        }
-        _ => "[Update available]"
+priv fn update_badge(source: UpdateSourceInfo) -> str {
+    match source {
+        .Configured { manager } if !manager.is_empty() => "[Update available, ${manager}]",
+        .Embedded { manager } if !manager.is_empty() => "[Update available, ${manager}|embedded]",
+        _ => "[Update available]",
+    }
+}
+
+priv fn listed_app_document(row: ListedApp) -> ListedAppDocument {
+    let embedded = row.source is .Embedded { .. }
+    let manager: Option<str> = match row.source {
+        .NoSource => .None,
+        .Configured { manager } => .Some(manager.clone()),
+        .Embedded { manager } => .Some(manager.clone()),
+    }
+    ListedAppDocument {
+        name: row.name.clone()
+        path: row.path.clone()
+        desktop_id: row.desktop_id.clone()
+        current_version: row.current_version.clone()
+        available_version: row.available_version.clone()
+        download_size: row.download_size
+        manager
+        embedded_source: embedded
+        running: row.running
     }
 }
 
@@ -171,7 +195,7 @@ pub fn format_installed_table(rows: [ListedApp]) -> str {
             .Some(found) if !found.is_empty() => "[${found}]"
             _ => "[Not specified]"
         }
-        let manager = installed_manager_badge(row.manager, row.embedded_source)
+        let manager = installed_manager_badge(row.source)
         table.push([row.name.clone(), version, manager, row.path.clone()].to_vec())
     }
     format_table(table)
@@ -181,7 +205,7 @@ pub fn format_updates_table(rows: [ListedApp]) -> str {
     if rows.is_empty() { return "No updates available\n" }
     let table: Vec<Vec<str>> = []
     for row in rows {
-        let badge = update_badge(row.manager, row.embedded_source)
+        let badge = update_badge(row.source)
         table.push([row.name.clone(), badge, row.path.clone()].to_vec())
     }
     format_table(table)
@@ -189,9 +213,13 @@ pub fn format_updates_table(rows: [ListedApp]) -> str {
 
 pub fn render_installed_output(json_output: bool, rows: [ListedApp]) -> str {
     if json_output {
+        let entries: Vec<ListedAppDocument> = []
+        for row in rows {
+            entries.push(listed_app_document(row))
+        }
         let doc = InstalledListDocument {
             schema_version: LIST_SCHEMA_VERSION
-            installed: rows.to_vec()
+            installed: entries
         }
         "${std.json.encode(doc)}\n"
     } else {
@@ -201,9 +229,13 @@ pub fn render_installed_output(json_output: bool, rows: [ListedApp]) -> str {
 
 pub fn render_updates_output(json_output: bool, rows: [ListedApp]) -> str {
     if json_output {
+        let entries: Vec<ListedAppDocument> = []
+        for row in rows {
+            entries.push(listed_app_document(row))
+        }
         let doc = UpdatesListDocument {
             schema_version: LIST_SCHEMA_VERSION
-            updates: rows.to_vec()
+            updates: entries
         }
         "${std.json.encode(doc)}\n"
     } else {
@@ -240,8 +272,7 @@ pub fn run_list_installed_command_with_tools(args: ListInstalledArgs, tools: Lau
         let running = is_app_running_with(entry, tools)
         let source = resolve_app_update_source(entry.file_path, config_path)
         let listed = listed_app_from_entry(entry.clone(), running)
-        listed.manager = source.manager
-        listed.embedded_source = source.embedded_source
+        listed.source = source
         rows.push(listed)
     }
     cli_stdout(render_installed_output(args.json, rows))

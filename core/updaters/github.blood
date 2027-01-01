@@ -6,22 +6,20 @@ const X86_ARCH_TOKENS: [str; 5] = ["x86_64", "x86-64", "amd64", "x64", "x86"]
 const ARM64_ARCH_TOKENS: [str; 2] = ["arm64", "aarch64"]
 const OTHER_ARM_ARCH_TOKENS: [str; 4] = ["armv7l", "armhf", "armv7", "arm"]
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum GithubReleaseMode {
     Latest
     LatestPre
     LatestAll
-    Tag
+    Tag { tag: str }
 }
 
 @derive(Eq, Show)
 pub struct GithubSource {
     pub repo: str
     pub repo_filename: str
-    pub release: str = ""
     pub mode: GithubReleaseMode = .Latest
     pub embedded: bool = false
-    pub allow_prereleases: bool = false
 }
 
 @derive(Eq, Show)
@@ -120,7 +118,7 @@ pub fn parse_github_release_mode(raw: str) -> GithubReleaseMode {
     if trimmed == "latest" { return .Latest }
     if trimmed == "latest-pre" { return .LatestPre }
     if trimmed == "latest-all" { return .LatestAll }
-    .Tag
+    .Tag { tag: trimmed.clone() }
 }
 
 pub fn github_source_from_embedded(raw: str) -> Option<GithubSource> {
@@ -146,15 +144,12 @@ pub fn github_source_from_embedded(raw: str) -> Option<GithubSource> {
         UpdateConfigError { .. } => false
     }
     if !valid { return .None }
-    let release = parts[3].clone()
-    let mode = parse_github_release_mode(release)
+    let mode = parse_github_release_mode(parts[3])
     .Some(GithubSource {
         repo
         repo_filename: parts[4].clone()
-        release
         mode
         embedded: true
-        allow_prereleases: mode == .LatestPre || mode == .LatestAll
     })
 }
 
@@ -174,20 +169,22 @@ pub fn github_source_from_config(config: UpdateManagerConfig) -> GithubSource fa
     GithubSource {
         repo
         repo_filename
-        release: ""
         mode: if allow { .LatestAll } else { .Latest }
         embedded: false
-        allow_prereleases: allow
     }
 }
 
 pub fn load_github_form(embedded: Option<str>, config: Option<UpdateManagerConfig>) -> GithubForm {
     if embedded is .Some(raw) {
         if github_source_from_embedded(raw) is .Some(source) {
+            let allow = match source.mode {
+                .LatestPre | .LatestAll => true
+                _ => false
+            }
             return GithubForm {
                 repo: source.repo.clone()
                 repo_filename: source.repo_filename.clone()
-                allow_prereleases: source.allow_prereleases
+                allow_prereleases: allow
                 embedded: true
             }
         }
@@ -413,13 +410,16 @@ priv fn validate_github_source(source: GithubSource) -> () fails { GithubError }
             message: "Embedded GitHub pattern must end with .zsync: ${source.repo_filename}"
         }
     }
-    if source.mode == .Tag {
-        if source.release.trim().is_empty() || has_whitespace_or_control(source.release) {
-            fail GithubError {
-                failure: .InvalidSource
-                message: "Invalid GitHub release tag: ${source.release}"
+    match source.mode {
+        .Tag { tag } => {
+            if tag.trim().is_empty() || has_whitespace_or_control(tag) {
+                fail GithubError {
+                    failure: .InvalidSource
+                    message: "Invalid GitHub release tag: ${tag}"
+                }
             }
         }
+        _ => {}
     }
 }
 
@@ -442,13 +442,14 @@ priv fn github_api_url(source: GithubSource) -> str fails { GithubError } {
     validate_github_source(source)?
     let parts = source.repo.split("/")
     let base = "${GITHUB_API_BASE}/repos/${parts[0]}/${parts[1]}/releases"
-    if source.mode == .Latest {
-        return "${base}/latest"
-    }
-    if source.mode == .Tag {
-        let encoded: str = ""
-        std.url.encode_component(mut encoded, source.release)
-        return "${base}/tags/${encoded}"
+    match source.mode {
+        .Latest => return "${base}/latest",
+        .Tag { tag } => {
+            let encoded: str = ""
+            std.url.encode_component(mut encoded, tag)
+            return "${base}/tags/${encoded}"
+        }
+        _ => {}
     }
     base
 }
@@ -464,7 +465,7 @@ priv fn fetch_github_releases(source: GithubSource, options: HttpOptions) -> Vec
         }
         fail github_api_error(response)
     }
-    let expect_array = source.mode == .LatestPre || source.mode == .LatestAll
+    let expect_array = source.mode is .LatestPre || source.mode is .LatestAll
     parse_releases_response(response.body.view_of(), expect_array) catch {
         std.json.Bad { .. } => fail GithubError {
             failure: .MalformedApi
@@ -530,7 +531,7 @@ priv fn parse_github_asset(c: std.json.Cursor) -> GithubAsset fails { std.json.B
 
 priv fn github_release_eligible(release: GithubRelease, source: GithubSource) -> bool {
     if release.draft { return false }
-    if source.mode == .LatestPre { return release.prerelease }
+    if source.mode is .LatestPre { return release.prerelease }
     true
 }
 
@@ -908,10 +909,9 @@ priv fn arch_label(arch: Arch) -> str {
 }
 
 priv fn no_release_unavailable(source: GithubSource) -> GithubUnavailable {
-    let message = if source.mode == .Tag {
-        "No GitHub release found for ${source.repo} with tag ${source.release}"
-    } else {
-        "No GitHub release found for ${source.repo}"
+    let message = match source.mode {
+        .Tag { tag } => "No GitHub release found for ${source.repo} with tag ${tag}"
+        _ => "No GitHub release found for ${source.repo}"
     }
     GithubUnavailable {
         reason: .NoRelease

@@ -40,9 +40,10 @@ pub struct EmbeddedSource {
 }
 
 @derive(Eq, Show)
-pub struct UpdateSourceInfo {
-    pub manager: Option<str> = .None
-    pub embedded_source: bool = false
+pub enum UpdateSourceInfo {
+    NoSource
+    Configured { manager: str }
+    Embedded { manager: str }
 }
 
 @derive(Copy, Eq, Show)
@@ -623,17 +624,11 @@ pub fn resolve_app_update_source(app_path: str, config_path: str) -> UpdateSourc
     let config = get_app_config(config_path, app_path)
     if config.update_manager is .Some(saved) && !saved.manager.is_empty() {
         if find_update_manager(saved.manager) is .Some(spec) {
-            return UpdateSourceInfo {
-                manager: .Some(spec.name)
-                embedded_source: false
-            }
+            return UpdateSourceInfo.Configured { manager: spec.name }
         }
     }
     if detect_embedded_source(app_path) is .Some(source) {
-        return UpdateSourceInfo {
-            manager: .Some(source.manager)
-            embedded_source: true
-        }
+        return UpdateSourceInfo.Embedded { manager: source.manager }
     }
-    UpdateSourceInfo {}
+    UpdateSourceInfo.NoSource
 }

@@ -1089,8 +1089,7 @@ test "cli integrate persists deprecated update-url config" {
                 assert manager.manager == STATIC_MANAGER
                 assert manager.options.get_str("url")? == "https://updates.example.test/Demo.AppImage"
                 let source_info = resolve_app_update_source(dest, config_path)
-                assert source_info.manager == .Some(STATIC_MANAGER)
-                assert !source_info.embedded_source
+                assert source_info == UpdateSourceInfo.Configured { manager: STATIC_MANAGER }
             }
         }
     }
@@ -1527,8 +1526,7 @@ test "list installed JSON golden document covers all fields and running states" 
             path: "/home/u/AppImages/alpha.AppImage"
             desktop_id: .Some("alpha.desktop")
             current_version: .Some("1.2.3")
-            manager: .Some("GithubUpdater")
-            embedded_source: true
+            source: .Embedded { manager: "GithubUpdater" }
             running: .Some(true)
         }
         ListedApp {
@@ -1541,7 +1539,7 @@ test "list installed JSON golden document covers all fields and running states" 
             name: "Gamma"
             path: "/home/u/AppImages/gamma.AppImage"
             current_version: .Some("0.9")
-            manager: .Some("StaticFileUpdater")
+            source: .Configured { manager: "StaticFileUpdater" }
             running: .None
         }
     ]
@@ -1564,8 +1562,7 @@ test "list updates JSON and table cover available and no-update states" {
             current_version: .Some("1.0")
             available_version: .Some("2.0")
             download_size: .Some(1048576u64)
-            manager: .Some("GithubUpdater")
-            embedded_source: true
+            source: .Embedded { manager: "GithubUpdater" }
             running: .Some(false)
         }
     ]
@@ -1597,6 +1594,24 @@ test "list update managers renders human table and JSON document" {
             }
             assert std.sys.Stdio.Capture.stdout_text()? == expected_json
             assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "cli update rejects conflicting target options" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { std.sys.Stdio.Capture } {
+                let args = UpdateArgs {
+                    all: true
+                    force: false
+                    yes: true
+                    file: .Some("app.AppImage")
+                }
+                assert run_update_command_with_tools(args, UpdateTools {}) == 1u8
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                assert std.sys.Stdio.Capture.stderr_text()? == "gearpulse: --update accepts either <FILE> or --all, not both\n"
+            }
         }
     }
 }
@@ -2040,8 +2055,7 @@ test "cli list-updates renders golden JSON and human tables with warnings" {
                 path: alpha_path.clone()
                 desktop_id: .Some("alpha.desktop")
                 download_size: .Some(96u64)
-                manager: .Some("StaticFileUpdater")
-                embedded_source: false
+                source: .Configured { manager: "StaticFileUpdater" }
                 running: .Some(true)
             }
             ListedApp {
@@ -2050,8 +2064,7 @@ test "cli list-updates renders golden JSON and human tables with warnings" {
                 desktop_id: .Some("beta.desktop")
                 available_version: .Some("v2.5.0")
                 download_size: .Some(1_048_576u64)
-                manager: .Some("GithubUpdater")
-                embedded_source: false
+                source: .Configured { manager: "GithubUpdater" }
                 running: .Some(false)
             }
         ].to_vec()

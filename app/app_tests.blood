@@ -328,8 +328,8 @@ priv fn modal_error_message(s: State) -> str {
 
 priv fn update_percent_of(s: State) -> u8 {
     match s.update {
-        .Some(progress) => progress.percent
-        .None => 0u8
+        .Single { percent, .. } => percent
+        _ => 0u8
     }
 }
 
@@ -1846,14 +1846,17 @@ test "details update button starts background update, shows progress, cancels cl
 
         w.input_with(mut s, .Activate { id: details_launch_id() }, draw, scene_on_deferred)
         assert s.apps[0u64].status is .Updating
-        assert s.update_jobs.lookup_str(path) is .Some(.Cancelling { .. })
+        match s.update {
+            .Single { job, .. } => assert job.is_cancelling(),
+            _ => assert false
+        }
         w.invalidate()
         let _ = w.step_with(s, mut sh, text, draw)
         assert has_text(painted_texts(w), "Cancelling...")
         pump_manual_jobs(mut s, mut cmds)
         assert s.apps[0u64].status is .Installed
         assert update_percent_of(s) == 0u8
-        assert s.update is .None
+        assert s.update is .Idle
         assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Update cancelled"
         w.invalidate()
         let _ = w.step_with(s, mut sh, text, draw)
@@ -1862,7 +1865,7 @@ test "details update button starts background update, shows progress, cancels cl
 
         w.input_with(mut s, .Activate { id: details_update_id() }, draw, scene_on)
         assert s.apps[0u64].status is .Installed
-        assert s.update is .None
+        assert s.update is .Idle
         assert s.modal is .Some(.Error { .. })
         assert modal_error_title(s) == "Update error"
         assert modal_error_message(s).contains("No update method")
@@ -4264,8 +4267,7 @@ test "check updates button shows checking then no updates found" {
         let s = State { apps: sample_apps(), host_arch: .X86_64 }
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .CheckUpdates, mut cmds)
-        assert s.check_status is .Checking
-        assert s.check_job is .Some(_)
+        assert s.check_status is .Checking { .. }
         let w_checking = render(s, 700.0, 700.0)
         let checking_texts = painted_texts(w_checking)
         assert has_text(checking_texts, "Checking updates...")
@@ -4273,7 +4275,6 @@ test "check updates button shows checking then no updates found" {
 
         pump_manual_jobs(mut s, mut cmds)
         assert s.check_status is .NoUpdates
-        assert s.check_job is .None
         assert s.updates.len() == 0u64
         let w_done = render(s, 700.0, 700.0)
         let done_texts = painted_texts(w_done)
@@ -4300,12 +4301,11 @@ test "check updates shows no connection and resets after the timer" {
                 let s = update_fixture_state(fx)
                 let cmds = ui.Cmds.new<Msg>()
                 on(mut s, .CheckUpdates, mut cmds)
-                assert s.check_status is .Checking
+                assert s.check_status is .Checking { .. }
                 let ran = Jobs.run_next()
                 assert ran
                 on(mut s, .PollJobs, mut cmds)
-                assert s.check_status is .NoConnection
-                assert s.check_job is .None
+                assert s.check_status is .NoConnection { .. }
                 let w = render(s, 700.0, 700.0)
                 assert has_text(painted_texts(w), "No connection")
 
@@ -4327,7 +4327,7 @@ test "check updates shows no connection and resets after the timer" {
                 assert reset_delay == 3_000_000_000u64
                 let cmds2 = ui.Cmds.new<Msg>()
                 on(mut s, .ResetCheckConnection { seq: reset_seq - 1u64 }, mut cmds2)
-                assert s.check_status is .NoConnection
+                assert s.check_status is .NoConnection { .. }
                 on(mut s, .ResetCheckConnection { seq: reset_seq }, mut cmds2)
                 assert s.check_status is .Idle
                 let w2 = render(s, 700.0, 700.0)
@@ -4393,7 +4393,7 @@ test "check updates finds an update and update all installs it" {
                 assert s.multi_update.items.len() == 0u64
                 assert s.updates.len() == 0u64
                 assert s.check_status is .Idle
-                assert s.update_jobs.len() == 0u64
+                assert s.update is .Idle
                 assert s.apps[0u64].name == "Demo Updated"
                 assert s.apps[0u64].version == .Some("2.0.0")
                 assert s.apps[0u64].status is .Installed
@@ -4430,14 +4430,10 @@ test "multi update cancel leaves the app intact and returns to installed" {
                 assert Jobs.pending() == 1u64
                 let w_multi = render(s, 700.0, 700.0)
                 w_multi.input_with(mut s, .Activate { id: multi_update_cancel_id() }, draw, scene_on_deferred)
-                match s.multi_update.stage {
-                    .Running { progress } => {
-                        match progress.job {
-                            .Some(job) => assert job.is_cancelling()
-                            .None => assert false
-                        }
-                    }
-                    .Idle => assert false
+                assert s.multi_update.stage is .Running { .. }
+                match s.update {
+                    .Multi { job, .. } => assert job.is_cancelling(),
+                    _ => assert false
                 }
                 let w_cancelling = render(s, 700.0, 700.0)
                 assert has_text(painted_texts(w_cancelling), "Cancelling...")
@@ -4446,7 +4442,7 @@ test "multi update cancel leaves the app intact and returns to installed" {
                 assert s.screen is .Installed
                 assert s.multi_update.stage is .Idle
                 assert s.multi_update.items.len() == 0u64
-                assert s.update_jobs.len() == 0u64
+                assert s.update is .Idle
                 assert s.updates.contains(app_path.clone())
                 assert std.sys.Fs.read(app_path)?.len() == old_len
                 assert s.toasts.len() == 1u64 && s.toasts[0u64].text == "Update cancelled"
@@ -4520,8 +4516,7 @@ test "details update installs an update and refreshes app details" {
                 assert s.apps[0u64].name == "Demo Updated"
                 assert s.apps[0u64].version == .Some("2.0.0")
                 assert s.apps[0u64].status is .Installed
-                assert s.update is .None
-                assert s.update_jobs.len() == 0u64
+                assert s.update is .Idle
                 assert s.updates.len() == 0u64
                 assert std.sys.Fs.read(app_path)?.len() == new_len
                 assert drafts_of(s).version.text == "2.0.0"

@@ -91,27 +91,25 @@ pub fn run_integrate_command_with_tools(args: IntegrateArgs, extract_tools: Extr
         }
     }
 
-    let logic = if args.replace { UpdateLogic.Replace } else { UpdateLogic.Keep }
-    let previous: Option<AppEntry> = .None
-    if existing is .Some(old) {
-        if args.replace {
-            previous = .Some(old)
-        } else if !args.yes && !args.keep_both {
-            match ask_conflict() {
-                .Replace => {
-                    previous = .Some(old)
-                    logic = UpdateLogic.Replace
+    let source: InstallSource = match existing {
+        .Some(old) => {
+            if args.replace {
+                InstallSource.Update { previous: old }
+            } else if args.yes || args.keep_both {
+                InstallSource.Fresh { update_logic: .Keep }
+            } else {
+                match ask_conflict() {
+                    .Replace => InstallSource.Update { previous: old }
+                    .Keep => InstallSource.Fresh { update_logic: .Keep }
+                    .Abort => return 0u8
                 }
-                .Keep => {}
-                .Abort => return 0u8
             }
         }
+        .None => InstallSource.Fresh {
+            update_logic: if args.replace { .Replace } else { .Keep }
+        }
     }
-
-    let options = match previous {
-        .Some(old) => InstallOptions { source: .Update { previous: old } }
-        .None => InstallOptions { source: .Fresh { update_logic: logic } }
-    }
+    let options = InstallOptions { source }
     let paths = InstallPaths {
         appimages_dir: default_folder
         applications_dir: applications_dir()
@@ -146,8 +144,8 @@ priv fn one_line(value: str) -> str {
 
 priv fn current_update_source(app_path: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let source = resolve_app_update_source(app_path, apps_config_path())
-    match source.manager {
-        .Some(name) if !name.is_empty() => name
+    match source {
+        .Configured { manager } | .Embedded { manager } if !manager.is_empty() => manager
         _ => "None"
     }
 }

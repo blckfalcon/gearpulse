@@ -81,8 +81,7 @@ test "installed app launches through gtk-launch when available" {
         }
         let tools = lt_tools(root, gtk, lt_missing(root, "appimage-run"), "ps")
         let outcome = run_app_with(entry, tools, LaunchOptions { output_dir: root.clone() })?
-        assert outcome.mode == .GtkLaunch
-        assert outcome.pid is .None
+        assert outcome is .Exited { mode: .GtkLaunch, .. }
         let lines = std.sys.Fs.read_text(log)?.lines()
         assert lines.len() == 2u64
         assert lines[0] == "gtk-launch"
@@ -110,8 +109,7 @@ test "installed fallback runs desktop Exec with field codes filtered" {
         }
         let tools = lt_tools(root, lt_missing(root, "no-gtk-launch"), lt_missing(root, "appimage-run"), "ps")
         let outcome = run_app_with(entry, tools, LaunchOptions { output_dir: root.clone() })?
-        assert outcome.mode == .DesktopExec
-        assert outcome.pid is .None
+        assert outcome is .Exited { mode: .DesktopExec, .. }
         let lines = std.sys.Fs.read_text(log)?.lines()
         assert lines.len() == 5u64
         assert lines[0] == "script"
@@ -144,8 +142,7 @@ test "uninstalled preview runs AppImage path with extracted args filtered" {
         }
         let tools = lt_tools(root, gtk, lt_missing(root, "appimage-run"), "ps")
         let outcome = run_app_with(entry, tools, LaunchOptions { output_dir: root.clone() })?
-        assert outcome.mode == .Direct
-        assert outcome.pid is .None
+        assert outcome is .Exited { mode: .Direct, .. }
         let lines = std.sys.Fs.read_text(log)?.lines()
         assert lines.len() == 5u64
         assert lines[0] == "script"
@@ -274,9 +271,13 @@ test "fuse missing output and nonzero exits surface as launch errors" {
         }
         let ok_tools = lt_tools(root, gtk_ok, lt_missing(root, "appimage-run"), "ps")
         let outcome = run_app_with(ok_entry, ok_tools, options)?
-        assert outcome.mode == .GtkLaunch
-        assert outcome.output.contains("hello")
-        assert outcome.pid is .None
+        match outcome {
+            .Exited { mode, output } => {
+                assert mode == .GtkLaunch
+                assert output.contains("hello")
+            }
+            _ => assert false
+        }
 
         let listing = std.sys.Fs.list(root)?
         for item in listing {
@@ -303,8 +304,7 @@ test "still-running launch is detached after the probe" {
         }
         let tools = lt_tools(root, gtk, lt_missing(root, "appimage-run"), "ps")
         let outcome = run_app_with(entry, tools, LaunchOptions { probe_timeout_ns: 1_000_000u64, output_dir: root.clone() })?
-        assert outcome.mode == .GtkLaunch
-        assert outcome.pid is .Some(_)
+        assert outcome is .Detached { mode: .GtkLaunch, .. }
     }
 }
 
@@ -334,7 +334,7 @@ test "nixos fallback runs appimage-run with filtered args and env" {
             os_release_path: os_release.clone()
         }
         let outcome = run_app_with(entry, tools, LaunchOptions { output_dir: root.clone() })?
-        assert outcome.mode == .AppImageRun
+        assert outcome is .Exited { mode: .AppImageRun, .. }
         let lines = std.sys.Fs.read_text(log)?.lines()
         assert lines.len() == 6u64
         assert lines[0] == "script"
@@ -431,7 +431,7 @@ test "bare gtk-launch resolves from PATH" {
                 os_release_path: std.path.join(root, "os-release")
             }
             let outcome = run_app_with(entry, tools, LaunchOptions { output_dir: root.clone() })?
-            assert outcome.mode == .GtkLaunch
+            assert outcome is .Exited { mode: .GtkLaunch, .. }
             assert std.sys.Fs.exists(log)?
         }
     }

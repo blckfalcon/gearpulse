@@ -21,12 +21,34 @@ priv enum CliUpdateOutcome {
     Failed { error: UpdateError }
 }
 
+priv enum UpdateTarget {
+    All
+    File { raw: str }
+}
+
 pub fn run_update_command(args: UpdateArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Threads, http.Client } {
     let tools = default_update_tools()
     run_update_command_with_tools(args, tools)
 }
 
 pub fn run_update_command_with_tools(args: UpdateArgs, tools: UpdateTools) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Threads, http.Client } {
+    let force = args.force
+    let yes = args.yes
+    if args.all && args.file.is_some() {
+        cli_error("--update accepts either <FILE> or --all, not both")
+        return 1u8
+    }
+    let update_target = if args.all {
+        UpdateTarget.All
+    } else {
+        match args.file {
+            .Some(value) => UpdateTarget.File { raw: value.clone() }
+            .None => {
+                cli_error("--update requires <FILE> or --all")
+                return 1u8
+            }
+        }
+    }
     let settings = load_settings(settings_path())
     let installed = list_installed_for_settings(settings)
     let paths = InstallPaths {
@@ -34,20 +56,11 @@ pub fn run_update_command_with_tools(args: UpdateArgs, tools: UpdateTools) -> u8
         applications_dir: applications_dir()
         apps_config_path: apps_config_path()
     }
-    let all = args.all
-    let force = args.force
-    let yes = args.yes
     let flag = CancelFlag.new()
     defer CancelFlag.release(move flag)
-    if all {
-        return run_update_all(installed, settings, paths, tools, force, yes, flag)
-    }
-    let raw = match args.file {
-        .Some(value) => value
-        .None => {
-            cli_error("--update requires <FILE> or --all")
-            return 1u8
-        }
+    let raw = match update_target {
+        .All => return run_update_all(installed, settings, paths, tools, force, yes, flag),
+        .File { raw } => raw,
     }
     let target = normalize_cli_path(raw)
     let found: Option<AppEntry> = .None
@@ -271,8 +284,8 @@ priv fn cli_update_one(
 
 priv fn update_manager_label(app_path: str, config_path: str) -> str needs { std.sys.Fs } {
     let source = resolve_app_update_source(app_path, config_path)
-    match source.manager {
-        .Some(name) if !name.is_empty() => name
+    match source {
+        .Configured { manager } | .Embedded { manager } if !manager.is_empty() => manager
         _ => "Unknown"
     }
 }

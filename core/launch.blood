@@ -48,10 +48,9 @@ pub struct LaunchOptions {
 }
 
 @derive(Eq, Show)
-pub struct LaunchOutcome {
-    pub mode: LaunchMode
-    pub output: str = ""
-    pub pid: Option<u32> = .None
+pub enum LaunchOutcome {
+    Exited { mode: LaunchMode, output: str }
+    Detached { mode: LaunchMode, output: str, pid: u32 }
 }
 
 priv struct LaunchPlan {
@@ -127,7 +126,7 @@ pub fn run_app_with(entry: AppEntry, tools: LaunchTools, options: LaunchOptions)
                 }
                 fail LaunchError { failure: .Failed, message }
             }
-            LaunchOutcome { mode: plan.mode, output, pid: .None }
+            LaunchOutcome.Exited { mode: plan.mode, output }
         }
         .None => {
             let output = read_launch_output(log_path)
@@ -137,7 +136,7 @@ pub fn run_app_with(entry: AppEntry, tools: LaunchTools, options: LaunchOptions)
             }
             let detached = std.sys.IoChild.detach(move child)
             match move detached {
-                .Ok(pid) => LaunchOutcome { mode: plan.mode, output, pid: .Some(pid) }
+                .Ok(pid) => LaunchOutcome.Detached { mode: plan.mode, output, pid }
                 .Err(err) => {
                     let std.sys.IoDetachError { child, error: detach_error } = move err
                     std.sys.IoChild.abort(move child)

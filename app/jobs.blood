@@ -51,6 +51,12 @@ pub enum JobRequest {
     UpdateApp { entry: gearpulse.core.AppEntry, settings: gearpulse.core.Settings }
 }
 
+pub enum UpdateAppResult {
+    Updated { entry: gearpulse.core.AppEntry }
+    UpToDate
+    Failed { failure: gearpulse.core.UpdateFailure }
+}
+
 pub enum JobOutcome {
     Noop
     Refreshed {
@@ -78,9 +84,7 @@ pub enum JobOutcome {
     UpdatesChecked { available: Vec<str>, offline: bool }
     Updated {
         path: str
-        entry: Option<gearpulse.core.AppEntry>
-        failure: Option<gearpulse.core.UpdateFailure>
-        up_to_date: bool = false
+        result: UpdateAppResult
     }
 }
 
@@ -162,8 +166,7 @@ priv fn execute_job(move request: JobRequest, flag: gearpulse.core.CancelFlag, p
             .CheckUpdates { .. } => .UpdatesChecked { available: [], offline: false }
             .UpdateApp { entry, .. } => .Updated {
                 path: entry.file_path.clone()
-                entry: .None
-                failure: .Some(.Cancelled)
+                result: .Failed { failure: .Cancelled }
             }
         }
         return cancelled_event(empty)
@@ -428,8 +431,7 @@ priv fn execute_job(move request: JobRequest, flag: gearpulse.core.CancelFlag, p
                 gearpulse.core.UpdateError { failure, message, .. } => {
                     let result = JobOutcome.Updated {
                         path: path.clone()
-                        entry: .None
-                        failure: .Some(failure)
+                        result: .Failed { failure }
                     }
                     if failure is .Cancelled {
                         return cancelled_event(result)
@@ -440,9 +442,9 @@ priv fn execute_job(move request: JobRequest, flag: gearpulse.core.CancelFlag, p
             match outcome {
                 .Updated(updated) => {
                     JobProgressCell.set(progress, 100u64)
-                    ok_event(.Updated { path, entry: .Some(updated), failure: .None })
+                    ok_event(.Updated { path, result: .Updated { entry: updated } })
                 }
-                .UpToDate => ok_event(.Updated { path, entry: .None, failure: .None, up_to_date: true })
+                .UpToDate => ok_event(.Updated { path, result: .UpToDate })
             }
         }
     }

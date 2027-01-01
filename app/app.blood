@@ -170,27 +170,28 @@ pub enum DetailsView {
     Preview { preview: PreviewState }
 }
 
-@derive(Copy, Eq, Show)
-pub struct UpdateProgress {
-    pub index: u64
-    pub percent: u8 = 0
+@derive(Eq, Show)
+pub enum UpdateState {
+    Idle
+    Single { path: str, job: PendingJob, percent: u8 }
+    Multi { path: str, job: PendingJob }
 }
 
 @derive(Copy, Eq, Show)
 pub enum UpdateCheckStatus {
     Idle
-    Checking
+    Checking { job: PendingJob }
     NoUpdates
     Available
-    NoConnection
+    NoConnection { seq: u64 }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum MultiUpdateItemState {
     Pending
     Updated
     Skipped
-    Failed
+    Failed { message: str }
 }
 
 pub struct MultiUpdateItem {
@@ -198,19 +199,9 @@ pub struct MultiUpdateItem {
     pub state: MultiUpdateItemState = .Pending
 }
 
-@derive(Eq, Show)
-pub struct MultiUpdateFailure {
-    pub name: str = ""
-    pub message: str = ""
-}
-
 @derive(Copy, Eq, Show)
 pub struct MultiUpdateProgress {
-    pub index: u64 = 0
-    pub total: u64 = 0
-    pub done: u64 = 0
     pub percent: u8 = 0
-    pub job: Option<PendingJob> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -222,15 +213,12 @@ pub enum MultiUpdateStage {
 pub struct MultiUpdateState {
     pub items: Vec<MultiUpdateItem> = []
     pub stage: MultiUpdateStage = .Idle
-    pub failures: Vec<MultiUpdateFailure> = []
-    pub updated: u64 = 0
-    pub skipped: u64 = 0
 }
 
-pub struct SettingsSave {
-    pub job: PendingJob
-    pub revert: gearpulse.core.Settings
-    pub pending: bool = false
+pub enum SettingsSave {
+    Idle
+    Saving { job: PendingJob, revert: gearpulse.core.Settings }
+    Queued { job: PendingJob, revert: gearpulse.core.Settings }
 }
 
 pub struct FolderPick {
@@ -342,10 +330,8 @@ pub struct State {
     pub host_arch: gearpulse.core.Arch = .Unknown
     pub details: DetailsView = .None
     pub detail_mode: DetailMode = .Standard
-    pub update: Option<UpdateProgress> = .None
-    pub update_jobs: Map<str, PendingJob> = Map.new()
+    pub update: UpdateState = .Idle
     pub check_status: UpdateCheckStatus = .Idle
-    pub check_job: Option<PendingJob> = .None
     pub check_reset_seq: u64 = 0
     pub multi_update: MultiUpdateState = MultiUpdateState {}
     pub url_opener: str = "xdg-open"
@@ -363,7 +349,7 @@ pub struct State {
     pub version_jobs: Map<str, PendingJob> = Map.new()
     pub env_jobs: Map<str, PendingJob> = Map.new()
     pub open_jobs: Map<str, PendingJob> = Map.new()
-    pub settings_save: Option<SettingsSave> = .None
+    pub settings_save: SettingsSave = .Idle
     pub folder_pick: Option<FolderPick> = .None
     pub open_file_job: Option<PendingJob> = .None
     pub initial_refresh: bool = false
@@ -543,16 +529,25 @@ pub fn update_available_count(s: State) -> u64 {
 }
 
 pub fn update_busy(s: State) -> bool {
-    s.update is .Some(_) || s.multi_update.stage is .Running { .. }
+    !(s.update is .Idle) || s.multi_update.stage is .Running { .. }
+}
+
+priv fn multi_update_done(s: State) -> u64 {
+    let done = 0u64
+    for item in s.multi_update.items {
+        if !(item.state is .Pending) { done += 1u64 }
+    }
+    done
 }
 
 pub fn multi_update_fraction(s: State) -> f32 {
     match s.multi_update.stage {
         .Running { progress } => {
-            if progress.total == 0u64 { return 1.0 }
+            let total = s.multi_update.items.len()
+            if total == 0u64 { return 1.0 }
             let current = progress.percent.to_f32() / 100.0
-            let running = progress.job is .Some(_)
-            let fraction = (progress.done.to_f32() + if running { current } else { 0.0 }) / progress.total.to_f32()
+            let running = s.update is .Multi { .. }
+            let fraction = (multi_update_done(s).to_f32() + if running { current } else { 0.0 }) / total.to_f32()
             std.f32.min(std.f32.max(fraction, 0.0), 1.0)
         }
         _ => 1.0
@@ -577,9 +572,9 @@ priv fn start_refresh_installed(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jo
         Jobs.cancel(old.id())
         s.refresh_job = .Some(old.request_cancel())
     }
-    if s.check_job is .Some(check) {
-        Jobs.cancel(check.id())
-        s.check_job = .None
+    match s.check_status {
+        .Checking { job } => Jobs.cancel(job.id())
+        _ => {}
     }
     s.check_reset_seq += 1u64
     s.check_status = .Idle
@@ -651,21 +646,21 @@ priv fn matches_search(s: State, entry: gearpulse.core.AppEntry) -> bool {
 
 priv fn schedule_settings_save(mut s: State, mut cmds: ui.Cmds<Msg>, previous: gearpulse.core.Settings) needs { Jobs, std.sys.Env } {
     match s.settings_save {
-        .Some(existing) => {
-            s.settings_save = .Some(SettingsSave {
-                job: existing.job
-                revert: existing.revert.clone()
-                pending: true
-            })
+        .Saving { job, revert } => {
+            s.settings_save = .Queued { job, revert: revert.clone() }
             return
         }
-        .None => {}
+        .Queued { job, revert } => {
+            s.settings_save = .Queued { job, revert: revert.clone() }
+            return
+        }
+        .Idle => {}
     }
     let id = submit_job(mut s, mut cmds, .SaveSettings { settings: s.settings.clone() })
-    s.settings_save = .Some(SettingsSave {
+    s.settings_save = .Saving {
         job: PendingJob.Running { id }
         revert: previous.clone()
-    })
+    }
 }
 
 priv fn sort_app_list(mut apps: Vec<gearpulse.core.AppEntry>) {
@@ -769,39 +764,28 @@ priv fn clear_tracked_job(mut s: State, id: u64) {
         let _ = s.icon_loads.remove(key)
     }
     if s.refresh_job is .Some(job) && job.id() == id { s.refresh_job = .None }
-    if s.check_job is .Some(job) && job.id() == id {
-        s.check_job = .None
-        if s.check_status is .Checking { s.check_status = .Idle }
+    match s.check_status {
+        .Checking { job } if job.id() == id => { s.check_status = .Idle }
+        _ => {}
     }
-    if s.settings_save is .Some(save) && save.job.id() == id { s.settings_save = .None }
+    match s.settings_save {
+        .Saving { job, .. } if job.id() == id => { s.settings_save = .Idle }
+        .Queued { job, .. } if job.id() == id => { s.settings_save = .Idle }
+        _ => {}
+    }
     if s.folder_pick is .Some(pick) && pick.job.id() == id { s.folder_pick = .None }
     if s.open_file_job is .Some(job) && job.id() == id { s.open_file_job = .None }
-    let update_path = remove_id_from_job_map(mut s.update_jobs, id)
-    match update_path {
-        .Some(path) => {
-            match find_app_index(s, path) {
-                .Some(index) => {
-                    if s.apps[index].status == .Updating { s.apps[index].status = .Installed }
-                }
-                .None => {}
-            }
-            match s.update {
-                .Some(progress) if progress.index < s.apps.len() && s.apps[progress.index].file_path == path => {
-                    s.update = .None
-                }
-                _ => {}
-            }
+    match s.update {
+        .Single { path, job, .. } if job.id() == id => {
+            restore_app_status_installed(mut s, path.clone())
+            s.update = .Idle
         }
-        .None => {}
-    }
-    match s.multi_update.stage {
-        .Running { progress } => match progress.job {
-            .Some(job) if job.id() == id => {
-                s.multi_update = MultiUpdateState {}
-                if s.screen is .MultiUpdate { go_home(mut s) }
-            }
-            _ => {}
-        },
+        .Multi { path, job } if job.id() == id => {
+            restore_app_status_installed(mut s, path.clone())
+            s.update = .Idle
+            s.multi_update = MultiUpdateState {}
+            if s.screen is .MultiUpdate { go_home(mut s) }
+        }
         _ => {}
     }
     match s.details {
@@ -1256,7 +1240,7 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
                     s.apps = remaining
                     let _ = s.updates.remove(app_path);
                     s.details = .None
-                    s.update = .None
+                    s.update = .Idle
                     go_home(mut s)
                     notify(mut s, mut cmds, "Removed ${name}")
                 }
@@ -1498,29 +1482,31 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
             }
         }
         .SettingsSaved { settings } => {
-            let save = match s.settings_save {
-                .Some(current) if current.job.id() == event_id => current.clone()
+            let revert = match s.settings_save {
+                .Saving { job, revert } if job.id() == event_id => revert.clone(),
+                .Queued { job, revert } if job.id() == event_id => revert.clone(),
                 _ => { return }
             }
+            let queued = s.settings_save is .Queued { .. }
             if event_cancelled {
-                s.settings = save.revert.clone()
-                s.settings_save = .None
+                s.settings = revert.clone()
+                s.settings_save = .Idle
                 return
             }
             if !event_ok {
-                s.settings = save.revert.clone()
-                s.settings_save = .None
+                s.settings = revert.clone()
+                s.settings_save = .Idle
                 show_error(mut s, "Cannot save settings", event_error)
                 return
             }
-            if save.pending {
+            if queued {
                 let id = submit_job(mut s, mut cmds, .SaveSettings { settings: s.settings.clone() })
-                s.settings_save = .Some(SettingsSave {
+                s.settings_save = .Saving {
                     job: PendingJob.Running { id }
                     revert: settings.clone()
-                })
+                }
             } else {
-                s.settings_save = .None
+                s.settings_save = .Idle
             }
         }
         .IconLoaded { path, signature, data } => {
@@ -1547,12 +1533,11 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
             }
         }
         .UpdatesChecked { available, offline } => {
-            let matched = match s.check_job {
-                .Some(job) => job.id() == event_id
-                .None => false
+            let matched = match s.check_status {
+                .Checking { job } => job.id() == event_id
+                _ => false
             }
             if !matched { return }
-            s.check_job = .None
             if event_cancelled {
                 s.check_status = .Idle
                 return
@@ -1563,9 +1548,9 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
                 return
             }
             if offline && available.is_empty() {
-                s.check_status = .NoConnection
                 s.check_reset_seq += 1u64
                 let seq = s.check_reset_seq
+                s.check_status = .NoConnection { seq }
                 cmds.after(std.time.millis(UPDATE_NO_CONNECTION_RESET_MS), .ResetCheckConnection { seq })
                 return
             }
@@ -1581,18 +1566,15 @@ priv fn handle_job_event(mut s: State, mut cmds: ui.Cmds<Msg>, move event: JobEv
             s.updates = matched_updates
             s.check_status = if found > 0u64 { .Available } else { .NoUpdates }
         }
-        .Updated { path, entry, failure, up_to_date } => {
+        .Updated { path, result } => {
             handle_updated_event(
                 mut s,
                 mut cmds,
                 event_id,
-                event_ok,
                 event_cancelled,
                 event_error,
                 path,
-                move entry,
-                failure,
-                up_to_date,
+                move result,
             )
         }
         .Noop => {
@@ -2184,31 +2166,26 @@ priv fn poll_jobs(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.En
 
 priv fn sync_update_progress(mut s: State) needs { Jobs } {
     match s.update {
-        .Some(progress) if progress.index < s.apps.len() => {
-            let path = s.apps[progress.index].file_path.clone()
-            match s.update_jobs.lookup_str(path) {
-                .Some(job) => match Jobs.progress(job.id()) {
-                    .Some(percent) => {
-                        s.update = .Some(UpdateProgress { index: progress.index, percent })
-                    }
-                    .None => {}
-                },
+        .Single { path, job, .. } => {
+            match Jobs.progress(job.id()) {
+                .Some(percent) => {
+                    s.update = .Single { path: path.clone(), job, percent }
+                }
                 .None => {}
             }
         }
-        _ => {}
-    }
-    match s.multi_update.stage {
-        .Running { progress } => match progress.job {
-            .Some(job) => match Jobs.progress(job.id()) {
-                .Some(percent) => {
-                    s.multi_update.stage = .Running { progress: MultiUpdateProgress { percent, ..progress } }
-                }
-                .None => {}
-            },
-            .None => {}
-        },
-        _ => {}
+        .Multi { job, .. } => {
+            match s.multi_update.stage {
+                .Running { progress } => match Jobs.progress(job.id()) {
+                    .Some(percent) => {
+                        s.multi_update.stage = .Running { progress: MultiUpdateProgress { percent, ..progress } }
+                    }
+                    .None => {}
+                },
+                _ => {}
+            }
+        }
+        .Idle => {}
     }
 }
 
@@ -2509,7 +2486,7 @@ priv fn start_multi_install(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, 
 priv fn finish_multi_install_success(mut s: State, mut cmds: ui.Cmds<Msg>, moved: u64) {
     s.multi = MultiInstallState {}
     s.details = .None
-    s.update = .None
+    s.update = .Idle
     s.detail_mode = .Standard
     s.history.clear()
     s.screen = .Installed
@@ -2934,13 +2911,14 @@ priv fn open_folder_action(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) nee
 }
 
 priv fn reset_check_connection(mut s: State, seq: u64) {
-    if seq == s.check_reset_seq && s.check_status is .NoConnection && s.check_job is .None {
-        s.check_status = .Idle
+    match s.check_status {
+        .NoConnection { seq: active } if active == seq => { s.check_status = .Idle }
+        _ => {}
     }
 }
 
 priv fn start_check_updates(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
-    if s.check_job is .Some(_) { return }
+    if s.check_status is .Checking { .. } { return }
     let entries: Vec<gearpulse.core.AppEntry> = []
     for i in 0..s.apps.len() {
         let entry = s.apps[i].clone()
@@ -2950,26 +2928,24 @@ priv fn start_check_updates(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, 
     }
     s.check_reset_seq += 1u64
     let id = submit_job(mut s, mut cmds, .CheckUpdates { entries, host_arch: s.host_arch })
-    s.check_job = .Some(PendingJob.Running { id })
-    s.check_status = .Checking
+    s.check_status = .Checking { job: PendingJob.Running { id } }
 }
 
 priv fn start_update_all(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs, std.sys.Env } {
     if s.multi_update.stage is .Running { .. } { return }
-    if s.check_job is .Some(_) { return }
-    if s.update is .Some(_) { return }
+    if s.check_status is .Checking { .. } { return }
+    if !(s.update is .Idle) { return }
     let items: Vec<MultiUpdateItem> = []
     for i in 0..s.apps.len() {
         let entry = s.apps[i].clone()
-        if entry.status == .Installed && has_update(s, entry) && s.update_jobs.lookup_str(entry.file_path) is .None {
+        if entry.status == .Installed && has_update(s, entry) {
             items.push(MultiUpdateItem { entry })
         }
     }
     if items.is_empty() { return }
-    let total = items.len()
     s.multi_update = MultiUpdateState {
         items
-        stage: .Running { progress: MultiUpdateProgress { total } }
+        stage: .Running { progress: MultiUpdateProgress {} }
     }
     s.menu_open = false
     navigate(mut s, .MultiUpdate)
@@ -2981,8 +2957,8 @@ priv fn start_next_multi_update(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jo
         .Running { progress } => progress
         _ => return
     }
-    if progress.job is .Some(_) { return }
-    let i = progress.index
+    if !(s.update is .Idle) { return }
+    let i = 0u64
     let found: Option<u64> = .None
     while i < s.multi_update.items.len() {
         if s.multi_update.items[i].state is .Pending {
@@ -3000,18 +2976,8 @@ priv fn start_next_multi_update(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jo
     }
     let entry = s.multi_update.items[item_index].entry.clone()
     let path = entry.file_path.clone()
-    if s.update_jobs.lookup_str(path) is .Some(_) {
-        s.multi_update.items[item_index].state = .Skipped
-        s.multi_update.skipped += 1u64
-        let next = progress
-        next.index = item_index + 1u64
-        next.done += 1u64
-        s.multi_update.stage = .Running { progress: next }
-        start_next_multi_update(mut s, mut cmds)
-        return
-    }
     let id = submit_job(mut s, mut cmds, .UpdateApp { entry, settings: s.settings.clone() })
-    s.update_jobs.insert(path.clone(), PendingJob.Running { id })
+    s.update = .Multi { path: path.clone(), job: PendingJob.Running { id } }
     match find_app_index(s, path) {
         .Some(app_index) => {
             if s.apps[app_index].status == .Installed { s.apps[app_index].status = .Updating }
@@ -3019,29 +2985,33 @@ priv fn start_next_multi_update(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jo
         .None => {}
     }
     let next = progress
-    next.index = item_index
     next.percent = 0
-    next.job = .Some(PendingJob.Running { id })
     s.multi_update.stage = .Running { progress: next }
 }
 
 priv fn finish_multi_update(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    let progress = match s.multi_update.stage {
-        .Running { progress } => progress
-        _ => MultiUpdateProgress {}
+    let updated = 0u64
+    let skipped = 0u64
+    let failures: Vec<(str, str)> = []
+    for item in s.multi_update.items {
+        match item.state {
+            .Updated => updated += 1u64
+            .Skipped => skipped += 1u64
+            .Failed { message } => failures.push((item.entry.name.clone(), message.clone()))
+            .Pending => {}
+        }
     }
-    let failures = s.multi_update.failures.clone()
-    let updated = s.multi_update.updated
-    let skipped = s.multi_update.skipped
+    let total = s.multi_update.items.len()
     s.multi_update = MultiUpdateState {}
-    s.update = .None
+    s.update = .Idle
     go_home(mut s)
     if !failures.is_empty() {
-        let message = "Updated ${updated} of ${progress.total} apps.\n\n"
+        let report = "Updated ${updated} of ${total} apps.\n\n"
         for failure in failures {
-            message.push("${failure.name}: ${failure.message}\n")
+            let (name, detail) = failure
+            report.push("${name}: ${detail}\n")
         }
-        show_error(mut s, "Update error", message)
+        show_error(mut s, "Update error", report)
         return
     }
     if updated == 0u64 {
@@ -3059,47 +3029,32 @@ priv fn finish_multi_update(mut s: State, mut cmds: ui.Cmds<Msg>) {
 }
 
 priv fn cancel_update_all(mut s: State) needs { Jobs } {
-    let progress = match s.multi_update.stage {
-        .Running { progress } => progress
-        _ => return
-    }
-    match progress.job {
-        .Some(job) => {
+    if !(s.multi_update.stage is .Running { .. }) { return }
+    match s.update {
+        .Multi { path, job } => {
             Jobs.cancel(job.id())
-            s.multi_update.stage = .Running { progress: MultiUpdateProgress {
-                job: .Some(job.request_cancel())
-                ..progress
-            } }
+            s.update = .Multi { path: path.clone(), job: job.request_cancel() }
         }
-        .None => {}
+        _ => {}
     }
 }
 
 priv fn abandon_multi_update(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Jobs } {
-    let progress = match s.multi_update.stage {
-        .Running { progress } => progress
-        _ => {
-            s.multi_update = MultiUpdateState {}
-            go_home(mut s)
-            return
-        }
+    if !(s.multi_update.stage is .Running { .. }) {
+        s.multi_update = MultiUpdateState {}
+        s.update = .Idle
+        go_home(mut s)
+        return
     }
-    match progress.job {
-        .Some(job) => { Jobs.cancel(job.id()) }
-        .None => {}
-    }
-    if progress.index < s.multi_update.items.len() {
-        let path = s.multi_update.items[progress.index].entry.file_path.clone()
-        let _ = s.update_jobs.remove(path.clone())
-        match find_app_index(s, path) {
-            .Some(index) => {
-                if s.apps[index].status == .Updating { s.apps[index].status = .Installed }
-            }
-            .None => {}
+    match s.update {
+        .Multi { path, job } => {
+            Jobs.cancel(job.id())
+            restore_app_status_installed(mut s, path.clone())
         }
+        _ => {}
     }
     s.multi_update = MultiUpdateState {}
-    s.update = .None
+    s.update = .Idle
     go_home(mut s)
     notify(mut s, mut cmds, "Update cancelled")
 }
@@ -3109,22 +3064,22 @@ priv fn start_update(mut s: State, mut cmds: ui.Cmds<Msg>, index: u64) needs { J
     if s.apps[index].status != .Installed { return }
     if !has_update(s, s.apps[index]) { return }
     if update_busy(s) { return }
+    if !(s.update is .Idle) { return }
     let path = s.apps[index].file_path.clone()
-    if s.update_jobs.lookup_str(path) is .Some(_) { return }
     let entry = s.apps[index].clone()
     s.apps[index].status = .Updating
-    s.update = .Some(UpdateProgress { index })
     let id = submit_job(mut s, mut cmds, .UpdateApp { entry, settings: s.settings.clone() })
-    s.update_jobs.insert(path, PendingJob.Running { id })
+    s.update = .Single { path, job: PendingJob.Running { id }, percent: 0 }
 }
 
 priv fn update_progress(mut s: State, index: u64, percent: u8) {
     if index >= s.apps.len() { return }
     if s.apps[index].status != .Updating { return }
+    let path = s.apps[index].file_path.clone()
     match s.update {
-        .Some(progress) if progress.index == index => {
+        .Single { path: active_path, job, .. } if active_path == path => {
             let clamped = if percent > 100u8 { 100u8 } else { percent }
-            s.update = .Some(UpdateProgress { index, percent: clamped })
+            s.update = .Single { path: active_path.clone(), job, percent: clamped }
         }
         _ => {}
     }
@@ -3133,7 +3088,7 @@ priv fn update_progress(mut s: State, index: u64, percent: u8) {
 priv fn multi_update_progress(mut s: State, percent: u8) {
     let clamped = if percent > 100u8 { 100u8 } else { percent }
     match s.multi_update.stage {
-        .Running { progress } if progress.job is .Some(_) => {
+        .Running { progress } if s.update is .Multi { .. } => {
             s.multi_update.stage = .Running { progress: MultiUpdateProgress { percent: clamped, ..progress } }
         }
         _ => {}
@@ -3143,12 +3098,16 @@ priv fn multi_update_progress(mut s: State, percent: u8) {
 priv fn cancel_update(mut s: State, index: u64) needs { Jobs } {
     if index >= s.apps.len() { return }
     let path = s.apps[index].file_path.clone()
-    match s.update_jobs.lookup_str(path) {
-        .Some(job) => {
+    match s.update {
+        .Single { path: active_path, job, percent } if active_path == path => {
             Jobs.cancel(job.id())
-            s.update_jobs.insert(path, job.request_cancel())
+            s.update = .Single { path: active_path.clone(), job: job.request_cancel(), percent }
         }
-        .None => {}
+        .Multi { path: active_path, job } if active_path == path => {
+            Jobs.cancel(job.id())
+            s.update = .Multi { path: active_path.clone(), job: job.request_cancel() }
+        }
+        _ => {}
     }
 }
 
@@ -3171,39 +3130,35 @@ priv fn find_multi_update_item(s: State, path: str) -> Option<u64> {
 priv fn handle_single_updated(
     mut s: State,
     mut cmds: ui.Cmds<Msg>,
-    event_ok: bool,
     event_cancelled: bool,
     event_error: str,
     path: str,
-    move entry: Option<gearpulse.core.AppEntry>,
-    failure: Option<gearpulse.core.UpdateFailure>,
-    up_to_date: bool,
+    move result: UpdateAppResult,
 ) needs { Jobs, std.sys.Env, std.sys.Fs } {
-    let _ = s.update_jobs.remove(path.clone())
     let progress_matches = match s.update {
-        .Some(progress) if progress.index < s.apps.len() && s.apps[progress.index].file_path == path => true
+        .Single { path: active_path, .. } => active_path == path,
         _ => false
     }
-    if progress_matches { s.update = .None }
+    if progress_matches { s.update = .Idle }
     if event_cancelled {
         restore_app_status_installed(mut s, path)
         notify(mut s, mut cmds, "Update cancelled")
         return
     }
-    if !event_ok || failure is .Some(_) {
-        restore_app_status_installed(mut s, path)
-        show_error(mut s, "Update error", event_error)
-        return
-    }
-    match entry {
-        .Some(updated) => {
+    match move result {
+        .Failed { failure } => {
+            let _ = failure
+            restore_app_status_installed(mut s, path)
+            show_error(mut s, "Update error", event_error)
+        }
+        .Updated { entry } => {
             let selected_matches = match s.details {
                 .Installed { index, .. } if index < s.apps.len() => s.apps[index].file_path == path
                 _ => false
             }
-            let name = updated.name.clone()
-            let icon_entry = updated.clone()
-            let new_index = merge_installed_entry(mut s, updated)
+            let name = entry.name.clone()
+            let icon_entry = entry.clone()
+            let new_index = merge_installed_entry(mut s, entry)
             let _ = s.updates.remove(path.clone())
             if s.updates.is_empty() && s.check_status is .Available {
                 s.check_status = .Idle
@@ -3215,15 +3170,13 @@ priv fn handle_single_updated(
             request_icon_load(mut s, mut cmds, icon_entry)
             notify(mut s, mut cmds, "Updated ${name}")
         }
-        .None => {
+        .UpToDate => {
             restore_app_status_installed(mut s, path)
             let _ = s.updates.remove(path.clone())
             if s.updates.is_empty() && s.check_status is .Available {
                 s.check_status = .Idle
             }
-            if up_to_date {
-                notify(mut s, mut cmds, "App is already up to date")
-            }
+            notify(mut s, mut cmds, "App is already up to date")
         }
     }
 }
@@ -3231,146 +3184,94 @@ priv fn handle_single_updated(
 priv fn handle_multi_updated(
     mut s: State,
     mut cmds: ui.Cmds<Msg>,
-    event_ok: bool,
     event_cancelled: bool,
     event_error: str,
     path: str,
-    move entry: Option<gearpulse.core.AppEntry>,
-    failure: Option<gearpulse.core.UpdateFailure>,
-    up_to_date: bool,
+    move result: UpdateAppResult,
 ) needs { Jobs, std.sys.Env } {
     let progress = match s.multi_update.stage {
         .Running { progress } => progress
         _ => return
     }
-    let cancel_requested = match progress.job {
-        .Some(job) => job.is_cancelling()
-        .None => false
+    let cancel_requested = match s.update {
+        .Multi { job, .. } => job.is_cancelling(),
+        _ => false
     }
-    let _ = s.update_jobs.remove(path.clone())
+    s.update = .Idle
     restore_app_status_installed(mut s, path)
     if event_cancelled {
         s.multi_update = MultiUpdateState {}
-        s.update = .None
         go_home(mut s)
         notify(mut s, mut cmds, "Update cancelled")
         return
     }
-    let found: Option<u64> = if progress.index < s.multi_update.items.len()
-        && s.multi_update.items[progress.index].entry.file_path == path
-    {
-        Option.Some(progress.index)
-    } else {
-        find_multi_update_item(s, path)
+    let item_index = match find_multi_update_item(s, path) {
+        .Some(index) => index,
+        .None => { return }
     }
-    let item_index = match found {
-        .Some(index) => index
-        .None => progress.index
-    }
-    let next = progress
-    next.job = .None
-    next.percent = 0
     if item_index < s.multi_update.items.len() {
-        if event_ok && failure is .None {
-            match entry {
-                .Some(updated) => {
-                    let new_index = merge_installed_entry(mut s, updated)
-                    let _ = s.updates.remove(path.clone())
-                    s.multi_update.items[item_index].entry = s.apps[new_index].clone()
-                    s.multi_update.items[item_index].state = .Updated
-                    s.multi_update.updated += 1u64
-                    let icon_entry = s.apps[new_index].clone()
-                    request_icon_load(mut s, mut cmds, icon_entry)
-                }
-                .None => {
-                    let _ = s.updates.remove(path.clone())
-                    s.multi_update.items[item_index].state = .Updated
-                    s.multi_update.updated += 1u64
+        match move result {
+            .Updated { entry } => {
+                let new_index = merge_installed_entry(mut s, entry)
+                let _ = s.updates.remove(path.clone())
+                s.multi_update.items[item_index].entry = s.apps[new_index].clone()
+                s.multi_update.items[item_index].state = .Updated
+                let icon_entry = s.apps[new_index].clone()
+                request_icon_load(mut s, mut cmds, icon_entry)
+            }
+            .UpToDate => {
+                let _ = s.updates.remove(path.clone())
+                s.multi_update.items[item_index].state = .Updated
+            }
+            .Failed { failure } => {
+                if failure is .Running {
+                    s.multi_update.items[item_index].state = .Skipped
+                } else {
+                    let message = if event_error.is_empty() { "Update failed" } else { event_error.clone() }
+                    s.multi_update.items[item_index].state = .Failed { message }
                 }
             }
-        } else if !event_ok && failure is .Some(.Running) {
-            s.multi_update.items[item_index].state = .Skipped
-            s.multi_update.skipped += 1u64
-        } else {
-            s.multi_update.items[item_index].state = .Failed
-            let name = s.multi_update.items[item_index].entry.name.clone()
-            s.multi_update.failures.push(MultiUpdateFailure {
-                name
-                message: if event_error.is_empty() { "Update failed" } else { event_error.clone() }
-            })
         }
     }
-    let _ = up_to_date
-    next.done += 1u64
-    if item_index + 1u64 > next.index { next.index = item_index + 1u64 }
+    let next = progress
+    next.percent = 0
     if s.updates.is_empty() && s.check_status is .Available {
         s.check_status = .Idle
     }
     if cancel_requested {
         s.multi_update = MultiUpdateState {}
-        s.update = .None
+        s.update = .Idle
         go_home(mut s)
         notify(mut s, mut cmds, "Update cancelled")
         return
     }
-    if next.done >= next.total {
-        s.multi_update.stage = .Running { progress: next }
-        finish_multi_update(mut s, mut cmds)
-    } else {
-        s.multi_update.stage = .Running { progress: next }
-        start_next_multi_update(mut s, mut cmds)
-    }
+    s.multi_update.stage = .Running { progress: next }
+    start_next_multi_update(mut s, mut cmds)
 }
 
 priv fn handle_updated_event(
     mut s: State,
     mut cmds: ui.Cmds<Msg>,
     event_id: u64,
-    event_ok: bool,
     event_cancelled: bool,
     event_error: str,
     path: str,
-    move entry: Option<gearpulse.core.AppEntry>,
-    failure: Option<gearpulse.core.UpdateFailure>,
-    up_to_date: bool,
+    move result: UpdateAppResult,
 ) needs { Jobs, std.sys.Env, std.sys.Fs } {
-    let multi_match = match s.multi_update.stage {
-        .Running { progress } => match progress.job {
-            .Some(job) => job.id() == event_id
-            .None => false
-        },
+    let multi_match = match s.update {
+        .Multi { job, .. } => job.id() == event_id,
         _ => false
     }
     if multi_match {
-        handle_multi_updated(
-            mut s,
-            mut cmds,
-            event_ok,
-            event_cancelled,
-            event_error,
-            path,
-            move entry,
-            failure,
-            up_to_date,
-        )
+        handle_multi_updated(mut s, mut cmds, event_cancelled, event_error, path, move result)
         return
     }
-    let single_match = match s.update_jobs.lookup_str(path) {
-        .Some(job) => job.id() == event_id
-        .None => false
+    let single_match = match s.update {
+        .Single { path: active_path, job, .. } => active_path == path && job.id() == event_id,
+        _ => false
     }
     if !single_match { return }
-    handle_single_updated(
-        mut s,
-        mut cmds,
-        event_ok,
-        event_cancelled,
-        event_error,
-        path,
-        move entry,
-        failure,
-        up_to_date,
-    )
+    handle_single_updated(mut s, mut cmds, event_cancelled, event_error, path, move result)
 }
 
 priv fn draw_shortcuts(mut v: ui.View<Msg>, s: State) {
@@ -4062,9 +3963,9 @@ priv fn draw_preferences(mut v: ui.View<Msg>, s: State, p: Palette) {
 
 priv fn check_updates_label(s: State) -> str {
     match s.check_status {
-        .Checking => "Checking updates..."
+        .Checking { .. } => "Checking updates..."
         .NoUpdates => "No updates found"
-        .NoConnection => "No connection"
+        .NoConnection { .. } => "No connection"
         _ => "Check for updates"
     }
 }
@@ -4074,7 +3975,7 @@ priv fn check_updates_has_icon(s: State) -> bool {
 }
 
 priv fn show_update_all_button(s: State) -> bool {
-    update_available_count(s) > 0u64 && !(s.check_status is .Checking) && s.check_job is .None
+    update_available_count(s) > 0u64 && !(s.check_status is .Checking { .. })
 }
 
 priv fn draw_installed_toolbar(mut v: ui.View<Msg>, s: State, p: Palette, content_w: f32) {
@@ -4137,12 +4038,12 @@ priv fn draw_search_bar(mut v: ui.View<Msg>, s: State, p: Palette) {
 }
 
 priv fn draw_check_updates_button(mut v: ui.View<Msg>, s: State, p: Palette) {
-    if s.check_status is .Checking {
+    if s.check_status is .Checking { .. } {
         draw_disabled_button(mut v, "check_updates", check_updates_label(s), 36.0, 8.0, ui.Insets.xy(14.0, 0.0), p)
         return
     }
     let id = v.scope_id().child("check_updates")
-    let destructive = s.check_status is .NoConnection
+    let destructive = s.check_status is .NoConnection { .. }
     let st = v.style(ui.Style {
         bg: .Some(if destructive { p.danger_bg } else { p.button_bg })
         hover_bg: .Some(if destructive { p.danger_hover } else { p.button_hover })
@@ -4633,15 +4534,17 @@ priv fn draw_multi_update_progress(mut v: ui.View<Msg>, s: State, content_w: f32
         .Running { progress } => progress
         _ => MultiUpdateProgress {}
     }
-    let cancelling = match progress.job {
-        .Some(job) => job.is_cancelling()
-        .None => false
+    let cancelling = match s.update {
+        .Multi { job, .. } => job.is_cancelling(),
+        _ => false
     }
-    let position = if progress.done < progress.total { progress.done + 1u64 } else { progress.total }
+    let total = s.multi_update.items.len()
+    let done = multi_update_done(s)
+    let position = if done < total { done + 1u64 } else { total }
     let status = if cancelling {
         "Cancelling..."
     } else {
-        "Updating ${position} of ${progress.total} (${progress.percent.to_u64()}%)..."
+        "Updating ${position} of ${total} (${progress.percent.to_u64()}%)..."
     }
     v.text("update_status", status, label_st)
     v.row("update_cancel_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center }) { mut v =>
@@ -4730,7 +4633,7 @@ priv fn draw_multi_update_row(mut v: ui.View<Msg>, index: u64, s: State, p: Pale
     })
     let status_font = ui.Font.sized(11.5, ui.FACE_MEDIUM)
     let status_st = v.style(ui.Style {
-        color: .Some(if item.state is .Failed { p.danger } else { p.muted })
+        color: .Some(if item.state is .Failed { .. } { p.danger } else { p.muted })
         font: status_font
     })
     v.row_ix(index, ui.Box { w: .Fill, h: .Fixed(72.0), style: row_st, align: .Center, gap: ROW_GAP_POINTS }) { mut v =>
@@ -4772,7 +4675,7 @@ priv fn draw_multi_update_row(mut v: ui.View<Msg>, index: u64, s: State, p: Pale
                 v.describe_image("Update pending")
             }
             .Skipped => { v.text("update_state", "Skipped", status_st) }
-            .Failed => { v.text("update_state", "Failed", status_st) }
+            .Failed { .. } => { v.text("update_state", "Failed", status_st) }
         }
     }
 }
@@ -4781,10 +4684,17 @@ priv const DETAILS_ICON_POINTS: f32 = 128.0
 priv const DETAILS_ACTION_HEIGHT: f32 = 38.0
 priv const DETAILS_ACTION_WIDTH: f32 = 200.0
 
-priv fn details_banner_kind(s: State, entry: gearpulse.core.AppEntry) -> u8 {
-    if gearpulse.core.arch_mismatch(entry.arch, s.host_arch) { return 1u8 }
-    if entry.external_folder { return 2u8 }
-    0u8
+@derive(Copy, Eq, Show)
+priv enum DetailsBanner {
+    None
+    ArchMismatch
+    ExternalFolder
+}
+
+priv fn details_banner_kind(s: State, entry: gearpulse.core.AppEntry) -> DetailsBanner {
+    if gearpulse.core.arch_mismatch(entry.arch, s.host_arch) { return .ArchMismatch }
+    if entry.external_folder { return .ExternalFolder }
+    .None
 }
 
 priv fn draw_details(mut v: ui.View<Msg>, s: State, p: Palette) {
@@ -4815,7 +4725,7 @@ priv fn draw_details(mut v: ui.View<Msg>, s: State, p: Palette) {
     })
     let minimal = s.detail_mode is .Minimal
     v.col("details", ui.Box { h: .Fill, w: .Fill }) { mut v =>
-        if banner != 0u8 {
+        if !(banner is .None) {
             draw_details_banner(mut v, banner, side, p)
         }
         v.scroll("details_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
@@ -4849,7 +4759,7 @@ priv fn draw_preview(mut v: ui.View<Msg>, s: State, p: Palette) {
         if !entry.trusted {
             draw_unlock_banner(mut v, side, p)
         } else if arch_banner {
-            draw_details_banner(mut v, 1u8, side, p)
+            draw_details_banner(mut v, .ArchMismatch, side, p)
         }
         v.scroll("details_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
             v.col("details_content", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 16.0 }) { mut v =>
@@ -4928,7 +4838,7 @@ priv fn draw_preview_spinner(mut v: ui.View<Msg>, s: State, p: Palette) {
         }
     }
 }
-priv fn draw_details_banner(mut v: ui.View<Msg>, kind: u8, side: f32, p: Palette) {
+priv fn draw_details_banner(mut v: ui.View<Msg>, kind: DetailsBanner, side: f32, p: Palette) {
     let wrap_st = v.style(ui.Style {
         pad: ui.Insets { left: side, top: 12.0, right: side, bottom: 0.0 }
     })
@@ -4947,15 +4857,14 @@ priv fn draw_details_banner(mut v: ui.View<Msg>, kind: u8, side: f32, p: Palette
         color: .Some(p.muted)
         font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center)
     })
-    let title = if kind == 1u8 {
-        "This app might not be compatible with your system architecture"
-    } else {
-        "This app is located outside the default folder"
+    let title = match kind {
+        .ArchMismatch => "This app might not be compatible with your system architecture",
+        _ => "This app is located outside the default folder"
     }
     v.col("details_banner_wrap", ui.Box { w: .Fill, h: .Hug, style: wrap_st }) { mut v =>
         v.col("details_banner", ui.Box { w: .Fill, h: .Hug, style: banner_st, gap: 2.0 }) { mut v =>
             v.text_box("banner_title", title, .Fill, .Hug, title_st)
-            if kind == 2u8 {
+            if kind is .ExternalFolder {
                 v.text_box("banner_subtitle", "You can hide external apps in the settings", .Fill, .Hug, subtitle_st)
             }
         }
@@ -5042,7 +4951,7 @@ priv fn draw_details_actions(mut v: ui.View<Msg>, entry: gearpulse.core.AppEntry
         std.num.min<f32>(desired_w, std.f32.max((content_w - gap) * 0.5, 0.0))
     }
     let percent = match s.update {
-        .Some(progress) if progress.index == index => progress.percent
+        .Single { path, percent, .. } if path == entry.file_path => percent,
         _ => 0u8
     }
     v.col("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
@@ -5086,9 +4995,9 @@ priv fn draw_details_primary_buttons(mut v: ui.View<Msg>, entry: gearpulse.core.
         .None => {}
     }
     if updating {
-        let cancelling = match s.update_jobs.lookup_str(entry.file_path) {
-            .Some(job) => job.is_cancelling()
-            .None => false
+        let cancelling = match s.update {
+            .Single { path, job, .. } if path == entry.file_path => job.is_cancelling(),
+            _ => false
         }
         if cancelling {
             draw_disabled_action_button(mut v, "launch_button", "Cancelling...", side_w, false, p)
@@ -6191,6 +6100,13 @@ priv fn declare_window(mut r: ui.app.Runner<ui.app.Main, Msg>, window_w: f32, wi
     } }
 }
 
+@derive(Copy)
+priv enum ShellPass {
+    None
+    Reconcile
+    Probe { slot: u64, info: ui.WindowInfo }
+}
+
 pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, Jobs, ui.WindowHost } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -6226,29 +6142,27 @@ pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     while !r.should_exit() {
         clean = false
         let shell_retries: u8 = 0u8
-        let shell_mode: u8 = 1u8
-        let probe_slot: u64 = 0u64
-        let probe_info = ui.WindowInfo {}
+        let shell_pass: ShellPass = .Reconcile
         let pump = ui.app.TurnPump<Msg>.Done
         loop {
-            if shell_mode != 0u8 {
-                let mode = shell_mode
-                shell_mode = 0u8
-                if mode == 3u8 {
-                    r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info)
-                } else {
+            match shell_pass {
+                .None => {}
+                .Reconcile => {
+                    shell_pass = .None
                     r.sh.clear()
-                }
-                declare_window(mut r, window_w, window_h)
-                if mode == 1u8 {
+                    declare_window(mut r, window_w, window_h)
                     r.reconcile_windows()
                     if !opened {
                         if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
                         opened = true
                     }
                     pump = r.begin_pre_shell()
-                } else if mode == 3u8 {
-                    pump = r.finish_shell_change(probe_slot, probe_info)
+                }
+                .Probe { slot, info } => {
+                    shell_pass = .None
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    declare_window(mut r, window_w, window_h)
+                    pump = r.finish_shell_change(slot, info)
                 }
             }
             match move pump {
@@ -6258,7 +6172,7 @@ pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
                     if r.take_shell_dirty() {
                         if shell_retries < 4u8 {
                             shell_retries += 1u8
-                            shell_mode = 1u8
+                            shell_pass = .Reconcile
                             pump = .Done
                             continue
                         }
@@ -6296,9 +6210,7 @@ pub fn run(move state: State) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { slot, info } => {
-                    probe_slot = slot
-                    probe_info = info
-                    shell_mode = 3u8
+                    shell_pass = .Probe { slot, info }
                     pump = .Done
                 }
             }

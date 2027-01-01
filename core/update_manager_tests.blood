@@ -303,12 +303,10 @@ test "installed update source prefers saved manager and falls back to embedded" 
         std.sys.Fs.write(plain_path, updm_elf_with_section("", false))?
 
         let embedded = resolve_app_update_source(embedded_path, config_path)
-        assert embedded.manager == .Some(STATIC_MANAGER)
-        assert embedded.embedded_source
+        assert embedded == UpdateSourceInfo.Embedded { manager: STATIC_MANAGER }
 
         let none = resolve_app_update_source(plain_path, config_path)
-        assert none.manager is .None
-        assert !none.embedded_source
+        assert none is .NoSource
 
         let opts: Map<str, str> = Map.new()
         set_app_config(config_path, embedded_path, AppConfig {
@@ -318,14 +316,12 @@ test "installed update source prefers saved manager and falls back to embedded" 
             })
         })?
         let configured = resolve_app_update_source(embedded_path, config_path)
-        assert configured.manager == .Some(GITHUB_MANAGER)
-        assert !configured.embedded_source
+        assert configured == UpdateSourceInfo.Configured { manager: GITHUB_MANAGER }
 
         set_app_config(config_path, embedded_path, AppConfig {
             update_manager: .Some(UpdateManagerConfig { manager: "github", options: Map.new() })
         })?
         let invalid_config = resolve_app_update_source(embedded_path, config_path)
-        assert invalid_config.manager == .Some(STATIC_MANAGER)
-        assert invalid_config.embedded_source
+        assert invalid_config == UpdateSourceInfo.Embedded { manager: STATIC_MANAGER }
     }
 }

@@ -159,21 +159,18 @@ test "github source parsing forms and configuration validation" {
     let latest = gh_embedded_source("gh-releases-zsync|owner|repo|latest|App-*x86_64.AppImage.zsync")
     assert latest.repo == "owner/repo"
     assert latest.repo_filename == "App-*x86_64.AppImage.zsync"
-    assert latest.release == "latest"
-    assert latest.mode == .Latest
+    assert latest.mode is .Latest
     assert latest.embedded
-    assert !latest.allow_prereleases
 
     let pre = gh_embedded_source("gh-releases-zsync|owner|repo|latest-pre|App-*.zsync")
-    assert pre.mode == .LatestPre
-    assert pre.allow_prereleases
+    assert pre.mode is .LatestPre
     let all = gh_embedded_source("gh-releases-zsync|owner|repo|latest-all|App-*.zsync")
-    assert all.mode == .LatestAll
-    assert all.allow_prereleases
+    assert all.mode is .LatestAll
     let tagged = gh_embedded_source("gh-releases-zsync|owner|repo|continuous/nightly|App-*.zsync")
-    assert tagged.mode == .Tag
-    assert tagged.release == "continuous/nightly"
-    assert !tagged.allow_prereleases
+    match tagged.mode {
+        .Tag { tag } => assert tag == "continuous/nightly"
+        _ => assert false
+    }
 
     assert github_source_from_embedded("zsync|https://example.test/App.zsync") is .None
     assert github_source_from_embedded("gh-releases-zsync|owner|repo|latest") is .None
@@ -193,9 +190,8 @@ test "github source parsing forms and configuration validation" {
     let source = github_source_from_config(config)?
     assert source.repo == "owner/repo"
     assert source.repo_filename == "App-*.AppImage"
-    assert source.mode == .LatestAll
+    assert source.mode is .LatestAll
     assert !source.embedded
-    assert source.allow_prereleases
 
     let embedded_form = load_github_form(
         .Some("gh-releases-zsync|embedded|thing|latest-pre|App-*.zsync"),
@@ -668,8 +664,7 @@ test "github unavailable states and API errors are reported clearly" {
             let invalid_tag = gh_check_error(app_path, GithubSource {
                 repo: "owner/repo"
                 repo_filename: "App-*.AppImage"
-                release: ""
-                mode: .Tag
+                mode: .Tag { tag: "" }
             }, .X86_64, flag)
             assert invalid_tag.failure == .InvalidSource
 

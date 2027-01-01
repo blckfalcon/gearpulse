@@ -4,6 +4,12 @@ const PROMPT_REMOVE: str = "\nDo you really want to delete this AppImage? (y/N) 
 const PROMPT_REMOVE_FORCE: str = "\nDo you really want to delete this AppImage? This action is irreversible (y/N) "
 const PROMPT_REMOVE_ALL: str = "\nDo you really want to delete all AppImages? (y/N) "
 
+@derive(Copy)
+priv enum RemovalMode {
+    Trash
+    Delete
+}
+
 pub fn run_remove_command(args: RemoveArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     run_remove_command_with_tools(args, UninstallTools {})
 }
@@ -26,11 +32,15 @@ pub fn run_remove_command_with_tools(args: RemoveArgs, tools: UninstallTools) ->
             return 1u8
         }
     }
+    let mode = if args.delete { RemovalMode.Delete } else { RemovalMode.Trash }
     if !args.yes && !cli_require_tty("remove") {
         return 1u8
     }
     if !args.yes {
-        let prompt = if args.delete { PROMPT_REMOVE_FORCE } else { PROMPT_REMOVE }
+        let prompt = match mode {
+            .Delete => PROMPT_REMOVE_FORCE,
+            .Trash => PROMPT_REMOVE,
+        }
         if !cli_ask_yes_no(prompt) {
             return 0u8
         }
@@ -43,7 +53,7 @@ pub fn run_remove_command_with_tools(args: RemoveArgs, tools: UninstallTools) ->
     let flag = CancelFlag.new()
     defer CancelFlag.release(move flag)
     let _removed = try {
-        uninstall_app_with_cancel(move found, UninstallOptions { force_delete: args.delete }, paths, tools, flag)?
+        uninstall_app_with_cancel(move found, UninstallOptions { force_delete: mode is .Delete }, paths, tools, flag)?
     } catch {
         UninstallError { message, .. } => {
             cli_error(message)
