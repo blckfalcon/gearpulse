@@ -1,0 +1,300 @@
+namespace gearpulse.core
+
+@derive(Eq, Show)
+pub struct ZsyncHeader {
+    pub sha1: Option<str> = .None
+    pub url: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct StaticSource {
+    pub url: str
+    pub embedded: bool = false
+}
+
+@derive(Eq, Show)
+pub struct StaticUpdate {
+    pub download_url: str
+    pub sha1: Option<str> = .None
+    pub size: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct StaticForm {
+    pub url: str
+    pub embedded: bool
+}
+
+pub fn static_source_from_embedded(embedded: str) -> Option<StaticSource> {
+    let candidate = embedded.trim()
+    if candidate.starts_with(STATIC_EMBEDDED_PREFIX) {
+        let url = candidate[STATIC_EMBEDDED_PREFIX.len()..candidate.len()].trim()
+        if is_http_url(url) {
+            return .Some(StaticSource { url: url.clone(), embedded: true })
+        }
+        return .None
+    }
+    if is_http_url(candidate) {
+        return .Some(StaticSource { url: candidate.clone(), embedded: true })
+    }
+    .None
+}
+
+pub fn is_zsync_url(url: str) -> bool {
+    let path_end = url.len()
+    let i = 0u64
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == 63u8 || b == 35u8 {
+            path_end = i
+            break
+        }
+        i += 1u64
+    }
+    let path = std.text.ascii_lower_str(url[0u64..path_end].clone())
+    path.ends_with(".zsync")
+}
+
+pub fn parse_zsync_header(text: str) -> ZsyncHeader {
+    let sha1: Option<str> = .None
+    let url: Option<str> = .None
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { break }
+        let colon = trimmed.len()
+        let i = 0u64
+        while i < trimmed.len() {
+            if trimmed.byte(i) == 58u8 {
+                colon = i
+                break
+            }
+            i += 1u64
+        }
+        if colon == trimmed.len() { continue }
+        let name = trimmed[0u64..colon].trim().clone()
+        let value = trimmed[colon + 1u64..trimmed.len()].trim().clone()
+        if sha1.is_none() && std.text.eq_ignore_ascii_case(name, "SHA-1") {
+            if value.len() == 40u64 && is_hex40(value) {
+                sha1 = .Some(std.text.ascii_lower_str(value))
+            }
+        } else if url.is_none() && std.text.eq_ignore_ascii_case(name, "URL") {
+            if !value.is_empty() && !has_whitespace_or_control(value) {
+                url = .Some(value.clone())
+            }
+        }
+    }
+    ZsyncHeader { sha1, url }
+}
+
+priv fn is_hex40(value: str) -> bool {
+    if value.len() != 40u64 { return false }
+    let i = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        let digit = b >= 48u8 && b <= 57u8
+        let lower = b >= 97u8 && b <= 102u8
+        let upper = b >= 65u8 && b <= 70u8
+        if !digit && !lower && !upper { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn resolve_zsync_download_url(zsync_url: str, header: ZsyncHeader) -> str fails { HttpError } {
+    match header.url {
+        .Some(raw) => {
+            if is_http_url(raw) {
+                return raw.clone()
+            }
+            let resolved = std.url.resolve(zsync_url, raw) catch {
+                std.Malformed { .. } => fail invalid_static_download_url(raw)
+            }
+            if (resolved.scheme == "http" || resolved.scheme == "https") && !resolved.host.is_empty() {
+                return std.url.Url.href(resolved)
+            }
+            fail invalid_static_download_url(raw)
+        }
+        .None => strip_zsync_suffix(zsync_url)
+    }
+}
+
+priv fn invalid_static_download_url(raw: str) -> HttpError {
+    HttpError {
+        kind: .InvalidUrl
+        message: "Invalid download URL in zsync header: ${raw}"
+    }
+}
+
+priv fn strip_zsync_suffix(url: str) -> str {
+    let path_end = url.len()
+    let i = 0u64
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == 63u8 || b == 35u8 {
+            path_end = i
+            break
+        }
+        i += 1u64
+    }
+    let path = std.text.ascii_lower_str(url[0u64..path_end].clone())
+    if !path.ends_with(".zsync") {
+        return url.clone()
+    }
+    let out = std.text.Builder.with_capacity(url.len())
+    out.push_str(url[0u64..path_end - 6u64].clone())
+    out.push_str(url[path_end..url.len()].clone())
+    out.finish()
+}
+
+pub fn load_static_form(embedded: Option<str>, config: Option<UpdateManagerConfig>) -> StaticForm {
+    if embedded is .Some(raw) {
+        if static_source_from_embedded(raw) is .Some(source) {
+            return StaticForm { url: source.url.clone(), embedded: true }
+        }
+    }
+    let url = match config {
+        .Some(cfg) => (cfg.options.lookup_str("url") ?? "").trim()
+        .None => ""
+    }
+    StaticForm { url, embedded: false }
+}
+
+pub fn static_config_from_form(raw_url: str) -> UpdateManagerConfig fails { UpdateConfigError } {
+    let options: Map<str, str> = Map.new()
+    options.insert("url", raw_url.clone())
+    validate_update_config(STATIC_MANAGER, options)?
+}
+
+pub fn check_static_update(
+    app_path: str,
+    source: StaticSource,
+    options: HttpOptions,
+    cancel: CancelFlag,
+) -> Option<StaticUpdate> needs { http.Client, std.sys.Fs } fails { HttpError } {
+    if cancel.is_cancelled() { fail cancelled_error() }
+    if !is_http_url(source.url) { fail invalid_static_url(source.url) }
+    let st = std.sys.Fs.stat(app_path) catch {
+        std.sys.IoError { path, kind } => fail io_error(path, kind)
+    }
+    if source.embedded || is_zsync_url(source.url) {
+        let header = fetch_zsync_header(source.url, options)?
+        let resolved = resolve_zsync_download_url(source.url, header)?
+        if cancel.is_cancelled() { fail cancelled_error() }
+        if header.sha1 is .Some(expected) {
+            let local = hash_file_cancellable(app_path, .Sha1, cancel) catch {
+                std.sys.IoError { path, kind } => fail io_error(path, kind)
+                CancelError { .. } => fail cancelled_error()
+            }
+            if std.text.eq_ignore_ascii_case(expected, local) {
+                return .None
+            }
+            return .Some(StaticUpdate {
+                download_url: resolved
+                sha1: .Some(expected.clone())
+                size: .None
+            })
+        }
+        return check_static_size(st.len, resolved, options)?
+    }
+    check_static_size(st.len, source.url, options)?
+}
+
+priv fn check_static_size(local_size: u64, download_url: str, options: HttpOptions) -> Option<StaticUpdate> needs { http.Client } fails { HttpError } {
+    let remote_size = probe_remote_content_length(download_url, options)?
+    match remote_size {
+        .Some(size) if size != local_size => Option.Some(StaticUpdate {
+            download_url: download_url.clone()
+            sha1: Option.None
+            size: Option.Some(size)
+        })
+        _ => Option.None
+    }
+}
+
+priv fn invalid_static_url(raw: str) -> HttpError {
+    HttpError {
+        kind: .InvalidUrl
+        message: "Enter a valid HTTP url: ${raw}"
+    }
+}
+
+priv fn fetch_zsync_header(url: str, options: HttpOptions) -> ZsyncHeader needs { http.Client } fails { HttpError } {
+    let response = http_get(url, options)?
+    let ok = response.require_ok()?
+    let text = ok.body_text()?
+    parse_zsync_header(text)
+}
+
+priv fn probe_remote_content_length(url: str, options: HttpOptions) -> Option<u64> needs { http.Client } fails { HttpError } {
+    let head = http_head(url, options) catch {
+        HttpError { .. } => return content_length_via_get(url, options)?
+    }
+    if head.is_ok() {
+        if head.content_length is .Some(size) {
+            return .Some(size)
+        }
+        return .None
+    }
+    content_length_via_get(url, options)?
+}
+
+priv fn content_length_via_get(url: str, options: HttpOptions) -> Option<u64> needs { http.Client } fails { HttpError } {
+    let request = build_request(http.Method.Get, url, options)
+    let opened = http.Client.open(request) catch {
+        err => fail map_client_error(move err)
+    }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    http.Client.close_body_quiet(move body)
+    if status < 200u16 || status >= 300u16 {
+        fail http_status_error(status)
+    }
+    response_content_length(headers)
+}
+
+pub fn download_static_update(
+    source: StaticSource,
+    options: HttpOptions,
+    on_progress: (u64, Option<u64>) -> (),
+    cancel: CancelFlag,
+) -> DownloadedFile needs { http.Client, std.sys.Fs, std.sys.Env } fails { HttpError } {
+    if cancel.is_cancelled() { fail cancelled_error() }
+    if !is_http_url(source.url) { fail invalid_static_url(source.url) }
+    let download_url = source.url.clone()
+    let expected_sha1: Option<str> = .None
+    if source.embedded || is_zsync_url(source.url) {
+        let header = fetch_zsync_header(source.url, options)?
+        download_url = resolve_zsync_download_url(source.url, header)?
+        expected_sha1 = header.sha1.clone()
+    }
+    if cancel.is_cancelled() { fail cancelled_error() }
+    let downloaded = download_to_temp(download_url, options, on_progress, cancel)?
+    if downloaded.content_length is .Some(expected_size) {
+        if downloaded.size != expected_size {
+            remove_partial_file(downloaded.path)
+            fail HttpError {
+                kind: .BodyRead
+                message: "Incomplete download: expected ${expected_size} bytes, got ${downloaded.size}"
+            }
+        }
+    }
+    if expected_sha1 is .Some(expected) {
+        let actual = hash_file_cancellable(downloaded.path, .Sha1, cancel) catch {
+            std.sys.IoError { path, kind } => {
+                remove_partial_file(downloaded.path)
+                fail io_error(path, kind)
+            }
+            CancelError { .. } => {
+                remove_partial_file(downloaded.path)
+                fail cancelled_error()
+            }
+        }
+        if !std.text.eq_ignore_ascii_case(expected, actual) {
+            remove_partial_file(downloaded.path)
+            fail HttpError {
+                kind: .Malformed
+                message: "Downloaded file SHA-1 does not match zsync header"
+            }
+        }
+    }
+    downloaded
+}

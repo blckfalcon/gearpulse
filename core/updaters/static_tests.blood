@@ -1,0 +1,626 @@
+namespace gearpulse.core
+
+priv fn st_test_env(dir: std.r#test.TempDir) -> std.sys.EnvMap {
+    let root = dir.path()
+    let cache = std.path.join(root, "cache")
+    std.sys.EnvMap.from([
+        ("HOME", root),
+        ("XDG_CACHE_HOME", cache),
+    ]) ?? std.sys.EnvMap.empty()
+}
+
+priv fn st_downloads_dir(dir: std.r#test.TempDir) -> str {
+    let cache = std.path.join(dir.path(), "cache")
+    std.path.join(std.path.join(cache, "gearpulse"), "tmp/downloads")
+}
+
+priv fn st_no_downloads(downloads_dir: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(downloads_dir) catch { std.sys.IoError { .. } => return true }
+    if !exists { return true }
+    let entries = std.sys.Fs.list(downloads_dir) catch { std.sys.IoError { .. } => return false }
+    entries.len() == 0u64
+}
+
+priv fn st_sha1_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha1(bytes)
+    let vals: Vec<u8> = []
+    for b in digest {
+        vals.push(b)
+    }
+    std.text.to_hex(vals)
+}
+
+priv fn st_length_headers(length: u64) -> http.ClientHeaders {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("Content-Length", std.text.show(length)) ?? ()
+    headers
+}
+
+priv fn st_check_error(app_path: str, source: StaticSource, cancel: CancelFlag) -> HttpError needs { http.Client, std.sys.Fs } {
+    let result: Option<HttpError> = try {
+        let _ = check_static_update(app_path, source, HttpOptions {}, cancel)?
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+    result ?? HttpError { kind: .Malformed, message: "expected check failure" }
+}
+
+priv fn st_download_error(source: StaticSource, cancel: CancelFlag) -> HttpError needs { http.Client, std.sys.Fs, std.sys.Env } {
+    let result: Option<HttpError> = try {
+        let _ = download_static_update(source, HttpOptions {}, { _, _ => () }, cancel)?
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+    result ?? HttpError { kind: .Malformed, message: "expected download failure" }
+}
+
+priv fn st_update_value(value: Option<StaticUpdate>) -> StaticUpdate {
+    value.clone() ?? StaticUpdate {
+        download_url: ""
+        sha1: .None
+        size: .None
+    }
+}
+
+priv fn st_form_failure(raw: str, expected: UpdateConfigFailure) {
+    let failed = try {
+        let _ = static_config_from_form(raw)?
+        false
+    } catch {
+        UpdateConfigError { failure, field, message } => {
+            assert failure == expected
+            assert field == "url"
+            assert !message.is_empty()
+            true
+        }
+    }
+    assert failed
+}
+
+test "static zsync header parses sha1 url and resolves relative download links" {
+    let hash_upper = "A9993E364706816ABA3E25717850C26C9CD0D89D"
+    let text = "zsync: 0.6.2\nFilename: App.AppImage\nMTime: Fri, 01 Jan 2027 00:00:00 +0000\nBlocksize: 2048\nURL: App.AppImage\nSHA-1: ${hash_upper}\n\nURL: ignored.AppImage\nSHA-1: 0000000000000000000000000000000000000000\n"
+    let header = parse_zsync_header(text)
+    assert header.sha1 == .Some("a9993e364706816aba3e25717850c26c9cd0d89d")
+    assert header.url == .Some("App.AppImage")
+
+    let crlf = parse_zsync_header("sha-1: a9993e364706816aba3e25717850c26c9cd0d89d\r\nurl: https://cdn.example.test/App.AppImage\r\n\r\n")
+    assert crlf.sha1 == .Some("a9993e364706816aba3e25717850c26c9cd0d89d")
+    assert crlf.url == .Some("https://cdn.example.test/App.AppImage")
+
+    let malformed = parse_zsync_header("not-a-header\nSHA-1: short\nURL: has space\n\n")
+    assert malformed.sha1 is .None
+    assert malformed.url is .None
+    let empty = parse_zsync_header("")
+    assert empty.sha1 is .None && empty.url is .None
+
+    let base = "https://example.test/releases/App.AppImage.zsync"
+    let relative = resolve_zsync_download_url(base, ZsyncHeader { url: .Some("App.AppImage") })?
+    assert relative == "https://example.test/releases/App.AppImage"
+    let parent = resolve_zsync_download_url(base, ZsyncHeader { url: .Some("../files/App.AppImage") })?
+    assert parent == "https://example.test/files/App.AppImage"
+    let absolute = resolve_zsync_download_url(base, ZsyncHeader { url: .Some("https://cdn.example.test/App.AppImage") })?
+    assert absolute == "https://cdn.example.test/App.AppImage"
+    let stripped = resolve_zsync_download_url(base, ZsyncHeader {})?
+    assert stripped == "https://example.test/releases/App.AppImage"
+    let with_query = resolve_zsync_download_url("https://example.test/App.AppImage.zsync?token=1", ZsyncHeader {})?
+    assert with_query == "https://example.test/App.AppImage?token=1"
+    let unchanged = resolve_zsync_download_url("https://example.test/App.AppImage", ZsyncHeader {})?
+    assert unchanged == "https://example.test/App.AppImage"
+
+    let bad_url = try {
+        let _ = resolve_zsync_download_url(base, ZsyncHeader { url: .Some("ftp://example.test/App.AppImage") })?
+        false
+    } catch {
+        err => {
+            assert err.kind is .InvalidUrl
+            true
+        }
+    }
+    assert bad_url
+
+    assert is_zsync_url("https://example.test/App.AppImage.zsync")
+    assert is_zsync_url("https://example.test/App.AppImage.ZSYNC?token=1")
+    assert is_zsync_url("https://example.test/App.AppImage.zsync#frag")
+    assert !is_zsync_url("https://example.test/App.AppImage")
+    assert !is_zsync_url("https://example.test/App.zsync.bak")
+
+    let embedded = static_source_from_embedded("zsync|https://example.test/App.AppImage.zsync") ?? StaticSource {
+        url: ""
+        embedded: true
+    }
+    assert embedded.url == "https://example.test/App.AppImage.zsync"
+    assert embedded.embedded
+    let raw_embedded = static_source_from_embedded(" https://example.test/App.AppImage.zsync ") ?? StaticSource {
+        url: ""
+        embedded: true
+    }
+    assert raw_embedded.url == "https://example.test/App.AppImage.zsync"
+    assert raw_embedded.embedded
+    assert static_source_from_embedded("zsync|ftp://example.test/App.zsync") is .None
+    assert static_source_from_embedded("not a url") is .None
+}
+
+test "static form loads embedded or saved url and validates http urls" {
+    let options: Map<str, str> = Map.new()
+    options.insert("url", " https://saved.example.test/App.AppImage ")
+    let config = UpdateManagerConfig { manager: STATIC_MANAGER, options }
+    let embedded_form = load_static_form(
+        .Some("zsync|https://embedded.example.test/App.AppImage.zsync"),
+        .Some(config.clone()),
+    )
+    assert embedded_form.url == "https://embedded.example.test/App.AppImage.zsync"
+    assert embedded_form.embedded
+    let config_form = load_static_form(.None, .Some(config))
+    assert config_form.url == "https://saved.example.test/App.AppImage"
+    assert !config_form.embedded
+    let empty_form = load_static_form(.None, .None)
+    assert empty_form.url.is_empty()
+    assert !empty_form.embedded
+
+    let saved = static_config_from_form(" https://example.test/App.AppImage ")?
+    assert saved.manager == STATIC_MANAGER
+    assert saved.options.get_str("url")? == "https://example.test/App.AppImage"
+
+    st_form_failure("", .MissingField)
+    st_form_failure("ftp://example.test/App.AppImage", .InvalidValue)
+    st_form_failure("not-a-url", .InvalidValue)
+    st_form_failure("https://", .InvalidValue)
+    st_form_failure("https://example.test/App\nAppImage", .InvalidValue)
+}
+
+test "static update check compares zsync sha1 for embedded and configured zsync urls" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-static-check")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app_path = dir.join("App.AppImage")?
+        std.sys.Fs.write(app_path, std.bytes.of_str("abc"))?
+        let local_sha1 = st_sha1_hex(std.bytes.of_str("abc"))
+        assert local_sha1 == "a9993e364706816aba3e25717850c26c9cd0d89d"
+
+        let match_body = "zsync: 0.6.2\nURL: App.AppImage\nSHA-1: ${local_sha1}\n\n"
+        let mismatch_body = "zsync: 0.6.2\nURL: App.AppImage\nSHA-1: 0000000000000000000000000000000000000000\n\n"
+        let embedded_zsync = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/embedded/App.AppImage.zsync" },
+            200u16,
+            match_body,
+        )
+        let configured_zsync = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/configured/App.AppImage.zsync" },
+            200u16,
+            mismatch_body,
+        )
+        let config = http.ClientStubConfig.empty().with_route(embedded_zsync).with_route(configured_zsync)
+        provide { http.Client.Stub(config) } {
+            let flag = CancelFlag.new()
+            defer CancelFlag.release(move flag)
+            let embedded = static_source_from_embedded("zsync|https://example.test/embedded/App.AppImage.zsync") ?? StaticSource {
+                url: ""
+                embedded: true
+            }
+            let current = check_static_update(app_path, embedded, HttpOptions {}, flag)?
+            assert current is .None
+            assert http.ClientStubCtrl.request_count() == 1u64
+            let requests = http.ClientStubCtrl.requests()
+            assert requests[0].method == http.Method.Get
+            assert requests[0].url == "https://example.test/embedded/App.AppImage.zsync"
+
+            let configured = StaticSource {
+                url: "https://example.test/configured/App.AppImage.zsync"
+                embedded: false
+            }
+            let update = st_update_value(check_static_update(app_path, configured, HttpOptions {}, flag)?)
+            assert update.download_url == "https://example.test/configured/App.AppImage"
+            assert update.sha1 == .Some("0000000000000000000000000000000000000000")
+            assert update.size is .None
+            assert http.ClientStubCtrl.request_count() == 2u64
+            let all_requests = http.ClientStubCtrl.requests()
+            assert all_requests[1].url == "https://example.test/configured/App.AppImage.zsync"
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "static update check sizes with head and falls back to get" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-static-size")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app_path = dir.join("App.AppImage")?
+        std.sys.Fs.write(app_path, std.bytes.of_str("abc"))?
+
+        let same_head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/same/App.AppImage" },
+            200u16,
+            st_length_headers(3u64),
+            [],
+        )
+        let larger_head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/larger/App.AppImage" },
+            200u16,
+            st_length_headers(10u64),
+            [],
+        )
+        let fallback_head = http.StubRoute.text(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/fallback/App.AppImage" },
+            405u16,
+            "",
+        )
+        let fallback_get = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/fallback/App.AppImage" },
+            200u16,
+            st_length_headers(8u64),
+            std.bytes.of_str("01234567"),
+        )
+        let error_head = http.StubRoute.err(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/head-error/App.AppImage" },
+            http.RequestError.Transport { detail: "connection reset" },
+        )
+        let error_get = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/head-error/App.AppImage" },
+            200u16,
+            st_length_headers(5u64),
+            std.bytes.of_str("01234"),
+        )
+        let config = http.ClientStubConfig.empty()
+            .with_route(same_head)
+            .with_route(larger_head)
+            .with_route(fallback_head)
+            .with_route(fallback_get)
+            .with_route(error_head)
+            .with_route(error_get)
+        provide { http.Client.Stub(config) } {
+            let flag = CancelFlag.new()
+            defer CancelFlag.release(move flag)
+            let same = StaticSource { url: "https://example.test/same/App.AppImage", embedded: false }
+            let same_update = check_static_update(app_path, same, HttpOptions {}, flag)?
+            assert same_update is .None
+            let larger = StaticSource { url: "https://example.test/larger/App.AppImage", embedded: false }
+            let update = st_update_value(check_static_update(app_path, larger, HttpOptions {}, flag)?)
+            assert update.download_url == "https://example.test/larger/App.AppImage"
+            assert update.size == .Some(10u64)
+            assert update.sha1 is .None
+
+            let fallback = StaticSource { url: "https://example.test/fallback/App.AppImage", embedded: false }
+            let fallback_update = st_update_value(check_static_update(app_path, fallback, HttpOptions {}, flag)?)
+            assert fallback_update.size == .Some(8u64)
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+
+            let head_error = StaticSource { url: "https://example.test/head-error/App.AppImage", embedded: false }
+            let head_error_update = st_update_value(check_static_update(app_path, head_error, HttpOptions {}, flag)?)
+            assert head_error_update.size == .Some(5u64)
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 6u64
+            assert requests[0].method == http.Method.Head
+            assert requests[1].method == http.Method.Head
+            assert requests[2].method == http.Method.Head
+            assert requests[3].method == http.Method.Get
+            assert requests[4].method == http.Method.Head
+            assert requests[5].method == http.Method.Get
+        }
+    }
+}
+
+test "static update check reports typed errors offline invalid urls and cancellation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-static-errors")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app_path = dir.join("App.AppImage")?
+        std.sys.Fs.write(app_path, std.bytes.of_str("abc"))?
+
+        let offline_head = http.StubRoute.err(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/offline/App.AppImage" },
+            http.RequestError.Connect { detail: "example.test: Network is unreachable" },
+        )
+        let offline_get = http.StubRoute.err(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/offline/App.AppImage" },
+            http.RequestError.Connect { detail: "example.test: Network is unreachable" },
+        )
+        let missing_head = http.StubRoute.text(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/missing/App.AppImage" },
+            404u16,
+            "",
+        )
+        let missing_get = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/missing/App.AppImage" },
+            404u16,
+            "",
+        )
+        let config = http.ClientStubConfig.empty()
+            .with_route(offline_head)
+            .with_route(offline_get)
+            .with_route(missing_head)
+            .with_route(missing_get)
+        provide { http.Client.Stub(config) } {
+            let flag = CancelFlag.new()
+            defer CancelFlag.release(move flag)
+            let offline = StaticSource { url: "https://example.test/offline/App.AppImage", embedded: false }
+            let offline_error = st_check_error(app_path, offline, flag)
+            assert offline_error.kind is .Offline
+            assert offline_error.is_offline()
+            assert http.ClientStubCtrl.request_count() == 2u64
+
+            let missing = StaticSource { url: "https://example.test/missing/App.AppImage", embedded: false }
+            let missing_error = st_check_error(app_path, missing, flag)
+            assert missing_error.kind is .Status { status: 404u16 }
+            assert http.ClientStubCtrl.request_count() == 4u64
+
+            let invalid = StaticSource { url: "ftp://example.test/App.AppImage", embedded: false }
+            let invalid_error = st_check_error(app_path, invalid, flag)
+            assert invalid_error.kind is .InvalidUrl
+            assert http.ClientStubCtrl.request_count() == 4u64
+
+            let cancelled = CancelFlag.new()
+            CancelFlag.cancel(cancelled)
+            defer CancelFlag.release(move cancelled)
+            let valid = StaticSource { url: "https://example.test/offline/App.AppImage", embedded: false }
+            let cancelled_error = st_check_error(app_path, valid, cancelled)
+            assert cancelled_error.kind is .Cancelled
+            assert http.ClientStubCtrl.request_count() == 4u64
+
+            let absent_path = std.path.join(dir.path(), "missing.AppImage")
+            let absent_error = st_check_error(absent_path, valid, flag)
+            assert absent_error.kind is .Io
+            assert http.ClientStubCtrl.request_count() == 4u64
+        }
+    }
+}
+
+test "static download resolves zsync link verifies sha1 and streams progress" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-static-download")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let env = st_test_env(dir)
+        let payload: Vec<u8> = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        let expected: Vec<u8> = payload.clone()
+        let total = payload.len()
+        let sha1 = st_sha1_hex(payload.view_of())
+        let zsync_body = "zsync: 0.6.2\nURL: App.AppImage\nSHA-1: ${sha1}\n\n"
+        let zsync_route = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/releases/App.AppImage.zsync" },
+            200u16,
+            zsync_body,
+        )
+        let app_route = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/releases/App.AppImage" },
+            200u16,
+            st_length_headers(total),
+            move payload,
+        )
+        let config = http.ClientStubConfig.empty()
+            .with_route(zsync_route)
+            .with_route(app_route)
+            .with_chunk_size(7u64)
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { http.Client.Stub(config) } {
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let calls = 0u64
+                let last_done = 0u64
+                let last_total: Option<u64> = Option.None
+                let source = StaticSource {
+                    url: "https://example.test/releases/App.AppImage.zsync"
+                    embedded: true
+                }
+                let downloaded = download_static_update(
+                    source,
+                    HttpOptions {},
+                    { done, total_bytes =>
+                        calls += 1u64
+                        last_done = done
+                        last_total = total_bytes
+                    },
+                    flag,
+                )?
+                assert downloaded.size == total
+                assert downloaded.status == 200u16
+                assert downloaded.content_length == Option.Some(total)
+                assert downloaded.path.starts_with(st_downloads_dir(dir))
+                assert std.sys.Fs.exists(downloaded.path)?
+                assert std.sys.Fs.read(downloaded.path)? == expected
+                assert calls > 1u64
+                assert last_done == total
+                assert last_total == Option.Some(total)
+                assert http.ClientStubCtrl.request_count() == 2u64
+                let requests = http.ClientStubCtrl.requests()
+                assert requests[0].method == http.Method.Get
+                assert requests[0].url == "https://example.test/releases/App.AppImage.zsync"
+                assert requests[1].method == http.Method.Get
+                assert requests[1].url == "https://example.test/releases/App.AppImage"
+                assert http.ClientStubCtrl.open_body_count() == 0u64
+            }
+        }
+    }
+}
+
+test "static download handles configured direct and zsync urls" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-static-direct")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let payload: Vec<u8> = std.bytes.of_str("direct payload")
+        let expected: Vec<u8> = payload.clone()
+        let total = payload.len()
+        let sha1 = st_sha1_hex(payload.view_of())
+        let env = st_test_env(dir)
+        let zsync_route = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/configured/App.AppImage.zsync" },
+            200u16,
+            "zsync: 0.6.2\nURL: App.AppImage\nSHA-1: ${sha1}\n\n",
+        )
+        let direct_route = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/direct/App.AppImage" },
+            200u16,
+            st_length_headers(total),
+            payload.clone(),
+        )
+        let configured_route = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/configured/App.AppImage" },
+            200u16,
+            st_length_headers(total),
+            payload,
+        )
+        let config = http.ClientStubConfig.empty()
+            .with_route(zsync_route)
+            .with_route(direct_route)
+            .with_route(configured_route)
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { http.Client.Stub(config) } {
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let direct = StaticSource { url: "https://example.test/direct/App.AppImage", embedded: false }
+                let direct_file = download_static_update(direct, HttpOptions {}, { _, _ => () }, flag)?
+                assert std.sys.Fs.read(direct_file.path)? == expected
+                assert http.ClientStubCtrl.request_count() == 1u64
+
+                let configured = StaticSource {
+                    url: "https://example.test/configured/App.AppImage.zsync"
+                    embedded: false
+                }
+                let configured_file = download_static_update(configured, HttpOptions {}, { _, _ => () }, flag)?
+                assert std.sys.Fs.read(configured_file.path)? == expected
+                assert http.ClientStubCtrl.request_count() == 3u64
+                let requests = http.ClientStubCtrl.requests()
+                assert requests[1].url == "https://example.test/configured/App.AppImage.zsync"
+                assert requests[2].url == "https://example.test/configured/App.AppImage"
+                assert http.ClientStubCtrl.open_body_count() == 0u64
+            }
+        }
+    }
+}
+
+test "static download rejects truncated bodies and sha1 mismatches" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-static-integrity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let downloads_dir = st_downloads_dir(dir)
+        let env = st_test_env(dir)
+        let truncated = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/truncated.AppImage" },
+            200u16,
+            st_length_headers(100u64),
+            std.bytes.of_str("short"),
+        )
+        let bad_zsync = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/bad.AppImage.zsync" },
+            200u16,
+            "zsync: 0.6.2\nURL: /bad.AppImage\nSHA-1: 0000000000000000000000000000000000000000\n\n",
+        )
+        let bad_app = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/bad.AppImage" },
+            200u16,
+            st_length_headers(7u64),
+            std.bytes.of_str("payload"),
+        )
+        let config = http.ClientStubConfig.empty().with_route(truncated).with_route(bad_zsync).with_route(bad_app)
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { http.Client.Stub(config) } {
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let truncated_source = StaticSource { url: "https://example.test/truncated.AppImage", embedded: false }
+                let truncated_error = st_download_error(truncated_source, flag)
+                assert truncated_error.kind is .BodyRead
+                assert st_no_downloads(downloads_dir)
+
+                let bad_source = StaticSource {
+                    url: "https://example.test/bad.AppImage.zsync"
+                    embedded: true
+                }
+                let bad_error = st_download_error(bad_source, flag)
+                assert bad_error.kind is .Malformed
+                assert st_no_downloads(downloads_dir)
+                assert http.ClientStubCtrl.open_body_count() == 0u64
+            }
+        }
+    }
+}
+
+test "static download cancels before network and between chunks without leftovers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-static-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let downloads_dir = st_downloads_dir(dir)
+        let env = st_test_env(dir)
+        let payload: Vec<u8> = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        let total = payload.len()
+        let sha1 = st_sha1_hex(payload.view_of())
+        let zsync_route = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/cancel/App.AppImage.zsync" },
+            200u16,
+            "zsync: 0.6.2\nURL: App.AppImage\nSHA-1: ${sha1}\n\n",
+        )
+        let app_route = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/cancel/App.AppImage" },
+            200u16,
+            st_length_headers(total),
+            move payload,
+        )
+        let config = http.ClientStubConfig.empty()
+            .with_route(zsync_route)
+            .with_route(app_route)
+            .with_chunk_size(4u64)
+        provide { std.sys.SystemFs, std.sys.Env = std.sys.Env.Fixed(env) } {
+            provide { http.Client.Stub(config) } {
+                let pre = CancelFlag.new()
+                CancelFlag.cancel(pre)
+                defer CancelFlag.release(move pre)
+                let source = StaticSource {
+                    url: "https://example.test/cancel/App.AppImage.zsync"
+                    embedded: true
+                }
+                let pre_error = st_download_error(source, pre)
+                assert pre_error.kind is .Cancelled
+                assert http.ClientStubCtrl.request_count() == 0u64
+                assert st_no_downloads(downloads_dir)
+
+                let flag = CancelFlag.new()
+                defer CancelFlag.release(move flag)
+                let flag_from_progress = CancelFlag.share(flag)
+                defer CancelFlag.release(move flag_from_progress)
+                let progress_calls = 0u64
+                let mid_error = try {
+                    let _ = download_static_update(
+                        StaticSource { url: "https://example.test/cancel/App.AppImage.zsync", embedded: true },
+                        HttpOptions {},
+                        { done, _ =>
+                            progress_calls += 1u64
+                            if done >= 8u64 { CancelFlag.cancel(flag_from_progress) }
+                        },
+                        flag,
+                    )?
+                    fail HttpError { kind: .Malformed, message: "expected cancellation" }
+                } catch {
+                    err => err
+                }
+                assert mid_error.kind is .Cancelled
+                assert progress_calls == 3u64
+                assert http.ClientStubCtrl.request_count() == 2u64
+                assert st_no_downloads(downloads_dir)
+                assert http.ClientStubCtrl.open_body_count() == 0u64
+            }
+        }
+    }
+}
