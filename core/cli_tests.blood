@@ -416,16 +416,16 @@ test "cli run returns GUI files without writing output" {
     }
 }
 
-test "cli recognized commands do not open the GUI before implementation" {
+test "cli list-updates stays stubbed until the update pipeline is implemented" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
-            match run_cli(["--list-installed", "--json"]) {
+            match run_cli(["--list-updates", "--json"]) {
                 .Exit(code) => assert code == 1u8
                 _ => assert false
             }
             assert std.sys.Stdio.Capture.stdout_text()? == ""
             let error = std.sys.Stdio.Capture.stderr_text()?
-            assert error.contains("--list-installed")
+            assert error.contains("--list-updates")
             assert error.contains("not implemented yet")
         }
     }
@@ -503,13 +503,14 @@ test "cli binary invocation checks help version unknown flags and exit codes" {
         assert !command_help.stdout.contains("--update-url")
         assert command_help.stderr == ""
 
-        let unimplemented = cli_run_binary(binary, ["--list-installed"])?
+        let unimplemented = cli_run_binary(binary, ["--list-updates"])?
         let unimplemented_rc = match unimplemented.status {
             .Code { code } => code
             _ => 255u8
         }
         assert unimplemented_rc == 1u8
         assert unimplemented.stdout == ""
+        assert unimplemented.stderr.contains("--list-updates")
         assert unimplemented.stderr.contains("not implemented yet")
     }
 }
@@ -1263,6 +1264,169 @@ test "cli update remains stubbed until update pipeline is implemented" {
             let error = std.sys.Stdio.Capture.stderr_text()?
             assert error.contains("--update")
             assert error.contains("not implemented yet")
+        }
+    }
+}
+
+test "list installed JSON golden document covers all fields and running states" {
+    let rows: Vec<ListedApp> = [
+        ListedApp {
+            name: "Alpha"
+            path: "/home/u/AppImages/alpha.AppImage"
+            desktop_id: .Some("alpha.desktop")
+            current_version: .Some("1.2.3")
+            manager: .Some("GithubUpdater")
+            embedded_source: true
+            running: .Some(true)
+        }
+        ListedApp {
+            name: "Beta"
+            path: "/home/u/AppImages/beta.AppImage"
+            desktop_id: .Some("beta.desktop")
+            running: .Some(false)
+        }
+        ListedApp {
+            name: "Gamma"
+            path: "/home/u/AppImages/gamma.AppImage"
+            current_version: .Some("0.9")
+            manager: .Some("StaticFileUpdater")
+            running: .None
+        }
+    ]
+    let expected = r#"{"schema_version":1,"installed":[{"name":"Alpha","path":"/home/u/AppImages/alpha.AppImage","desktop_id":"alpha.desktop","current_version":"1.2.3","available_version":null,"download_size":null,"manager":"GithubUpdater","embedded_source":true,"running":true},{"name":"Beta","path":"/home/u/AppImages/beta.AppImage","desktop_id":"beta.desktop","current_version":null,"available_version":null,"download_size":null,"manager":null,"embedded_source":false,"running":false},{"name":"Gamma","path":"/home/u/AppImages/gamma.AppImage","desktop_id":null,"current_version":"0.9","available_version":null,"download_size":null,"manager":"StaticFileUpdater","embedded_source":false,"running":null}]}
+"#
+    assert render_installed_output(true, rows) == expected
+    assert render_installed_output(true, []) == r#"{"schema_version":1,"installed":[]}
+"#
+    assert render_installed_output(false, []) == ""
+}
+
+test "list updates JSON and table cover available and no-update states" {
+    assert render_updates_output(true, []) == r#"{"schema_version":1,"updates":[]}
+"#
+    assert render_updates_output(false, []) == "No updates available\n"
+    let rows: Vec<ListedApp> = [
+        ListedApp {
+            name: "Demo"
+            path: "/apps/demo.AppImage"
+            current_version: .Some("1.0")
+            available_version: .Some("2.0")
+            download_size: .Some(1048576u64)
+            manager: .Some("GithubUpdater")
+            embedded_source: true
+            running: .Some(false)
+        }
+    ]
+    assert render_updates_output(true, rows) == r#"{"schema_version":1,"updates":[{"name":"Demo","path":"/apps/demo.AppImage","desktop_id":null,"current_version":"1.0","available_version":"2.0","download_size":1048576,"manager":"GithubUpdater","embedded_source":true,"running":false}]}
+"#
+    assert render_updates_output(false, rows) == "Demo   [Update available, GithubUpdater|embedded]   /apps/demo.AppImage\n"
+}
+
+test "list update managers renders human table and JSON document" {
+    let expected_human = "Static URL   StaticFileUpdater\nGithub       GithubUpdater\nGitlab       GitlabUpdater\nCodeberg     CodebergUpdater\nFTP          FTPUpdater\nForgejo      ForgejoUpdater\n"
+    let expected_json = r#"{"schema_version":1,"managers":[{"name":"StaticFileUpdater","label":"Static URL"},{"name":"GithubUpdater","label":"Github"},{"name":"GitlabUpdater","label":"Gitlab"},{"name":"CodebergUpdater","label":"Codeberg"},{"name":"FTPUpdater","label":"FTP"},{"name":"ForgejoUpdater","label":"Forgejo"}]}
+"#
+    assert render_managers_output(false) == expected_human
+    assert render_managers_output(true) == expected_json
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            match run_cli(["--list-update-managers"]) {
+                .Exit(code) => assert code == 0u8
+                _ => assert false
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == expected_human
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            match run_cli(["--list-update-managers", "--json"]) {
+                .Exit(code) => assert code == 0u8
+                _ => assert false
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == expected_json
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "list installed command renders golden JSON and aligned human table" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-list")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                match run_cli(["--list-installed", "--json"]) {
+                    .Exit(code) => assert code == 0u8
+                    _ => assert false
+                }
+                assert std.sys.Stdio.Capture.stdout_text()? == r#"{"schema_version":1,"installed":[]}
+"#
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                match run_cli(["--list-installed"]) {
+                    .Exit(code) => assert code == 0u8
+                    _ => assert false
+                }
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+                let alpha = ci_make_installed(root, "Alpha", 1u8)?
+                let beta = ci_make_installed(root, "Beta", 2u8)?
+                let alpha_path = alpha.file_path.clone()
+                let beta_path = beta.file_path.clone()
+                let alpha_desktop = (alpha.desktop_file_path ?? "").clone()
+                let desktop_text = std.sys.Fs.read_text(alpha_desktop)?
+                std.sys.write_text(alpha_desktop, "${desktop_text}X-AppImage-Version=1.2.3\n")?
+                let tools_dir = std.path.join(root, "tools")
+                let ps_false = std.path.join(tools_dir, "ps-false")
+                let ps_true = std.path.join(tools_dir, "ps-true")
+                let ps_fail = std.path.join(tools_dir, "ps-fail")
+                ci_write_exec(ps_false, "#!/bin/sh\necho /some/other/app\n")?
+                ci_write_exec(ps_true, "#!/bin/sh\necho '${alpha_path}'\n")?
+                ci_write_exec(ps_fail, "#!/bin/sh\nexit 1\n")?
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                match parse_cli(["--list-installed"]) {
+                    .Command(.ListInstalled(args)) => {
+                        assert run_list_installed_command_with_tools(args, LaunchTools { ps: ps_false.clone() }) == 0u8
+                    }
+                    _ => assert false
+                }
+                assert std.sys.Stdio.Capture.stdout_text()? == "Alpha   [1.2.3]           [UpdatesNotAvailable]   ${alpha_path}\nBeta    [Not specified]   [UpdatesNotAvailable]   ${beta_path}\n"
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                match parse_cli(["--list-installed", "--json"]) {
+                    .Command(.ListInstalled(args)) => {
+                        assert run_list_installed_command_with_tools(args, LaunchTools { ps: ps_true.clone() }) == 0u8
+                    }
+                    _ => assert false
+                }
+                let expected_true = r#"{"schema_version":1,"installed":[{"name":"Alpha","path":"__ALPHA__","desktop_id":"alpha.desktop","current_version":"1.2.3","available_version":null,"download_size":null,"manager":null,"embedded_source":false,"running":true},{"name":"Beta","path":"__BETA__","desktop_id":"beta.desktop","current_version":null,"available_version":null,"download_size":null,"manager":null,"embedded_source":false,"running":false}]}
+"#.replace("__ALPHA__", alpha_path).replace("__BETA__", beta_path)
+                assert std.sys.Stdio.Capture.stdout_text()? == expected_true
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                match parse_cli(["--list-installed", "--json"]) {
+                    .Command(.ListInstalled(args)) => {
+                        assert run_list_installed_command_with_tools(args, LaunchTools { ps: ps_fail.clone() }) == 0u8
+                    }
+                    _ => assert false
+                }
+                let expected_null = r#"{"schema_version":1,"installed":[{"name":"Alpha","path":"__ALPHA__","desktop_id":"alpha.desktop","current_version":"1.2.3","available_version":null,"download_size":null,"manager":null,"embedded_source":false,"running":null},{"name":"Beta","path":"__BETA__","desktop_id":"beta.desktop","current_version":null,"available_version":null,"download_size":null,"manager":null,"embedded_source":false,"running":null}]}
+"#.replace("__ALPHA__", alpha_path).replace("__BETA__", beta_path)
+                assert std.sys.Stdio.Capture.stdout_text()? == expected_null
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+            }
         }
     }
 }

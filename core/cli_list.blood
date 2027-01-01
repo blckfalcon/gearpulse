@@ -1,0 +1,231 @@
+namespace gearpulse.core
+
+pub const LIST_SCHEMA_VERSION: u8 = 1u8
+
+@derive(std.Json, Eq, Show)
+pub struct ListedApp {
+    pub name: str
+    pub path: str
+    pub desktop_id: Option<str> = .None
+    pub current_version: Option<str> = .None
+    pub available_version: Option<str> = .None
+    pub download_size: Option<u64> = .None
+    pub manager: Option<str> = .None
+    pub embedded_source: bool = false
+    pub running: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InstalledListDocument {
+    pub schema_version: u8
+    pub installed: Vec<ListedApp>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdatesListDocument {
+    pub schema_version: u8
+    pub updates: Vec<ListedApp>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateManagerInfo {
+    pub name: str
+    pub label: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ManagersListDocument {
+    pub schema_version: u8
+    pub managers: Vec<UpdateManagerInfo>
+}
+
+pub fn update_manager_catalog() -> Vec<UpdateManagerInfo> {
+    [
+        UpdateManagerInfo { name: "StaticFileUpdater", label: "Static URL" }
+        UpdateManagerInfo { name: "GithubUpdater", label: "Github" }
+        UpdateManagerInfo { name: "GitlabUpdater", label: "Gitlab" }
+        UpdateManagerInfo { name: "CodebergUpdater", label: "Codeberg" }
+        UpdateManagerInfo { name: "FTPUpdater", label: "FTP" }
+        UpdateManagerInfo { name: "ForgejoUpdater", label: "Forgejo" }
+    ].to_vec()
+}
+
+priv fn desktop_id_of(path: Option<str>) -> Option<str> {
+    match path {
+        .Some(found) if !found.is_empty() => {
+            let name = std.path.file_name(found) catch { std.NotFound { .. } => return .None }
+            .Some(name)
+        }
+        _ => .None
+    }
+}
+
+priv fn non_empty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(found) if !found.trim().is_empty() => .Some(found.clone())
+        _ => .None
+    }
+}
+
+pub fn listed_app_from_entry(move entry: AppEntry, running: Option<bool>) -> ListedApp {
+    ListedApp {
+        name: entry.name
+        path: entry.file_path
+        desktop_id: desktop_id_of(entry.desktop_file_path)
+        current_version: non_empty(entry.version)
+        running
+    }
+}
+
+priv fn format_table(rows: [Vec<str>]) -> str {
+    if rows.is_empty() { return "" }
+    let cols = 0u64
+    for row in rows {
+        if row.len() > cols { cols = row.len() }
+    }
+    let widths = Vec.filled(cols, 0u64)
+    for row in rows {
+        let i = 0u64
+        while i < row.len() {
+            let width = row[i].len() + 3u64
+            if width > widths[i] { widths[i] = width }
+            i += 1u64
+        }
+    }
+    let out = std.text.Builder.with_capacity(128u64)
+    for row in rows {
+        let line = std.text.Builder.with_capacity(64u64)
+        let i = 0u64
+        while i < cols {
+            let printed = 0u64
+            if i < row.len() {
+                line.push_str(row[i])
+                printed = row[i].len()
+            }
+            if i + 1u64 < cols {
+                let j = printed
+                while j < widths[i] {
+                    line.push_scalar(32u32)
+                    j += 1u64
+                }
+            }
+            i += 1u64
+        }
+        out.push_str(std.text.trim_end(line.finish()))
+        out.push_scalar(10u32)
+    }
+    out.finish()
+}
+
+priv fn installed_manager_badge(manager: Option<str>, embedded: bool) -> str {
+    match manager {
+        .Some(name) if !name.is_empty() => {
+            if embedded {
+                "[${name}|embedded]"
+            } else {
+                "[${name}]"
+            }
+        }
+        _ => "[UpdatesNotAvailable]"
+    }
+}
+
+priv fn update_badge(manager: Option<str>, embedded: bool) -> str {
+    match manager {
+        .Some(name) if !name.is_empty() => {
+            let label = if embedded { "${name}|embedded" } else { name }
+            "[Update available, ${label}]"
+        }
+        _ => "[Update available]"
+    }
+}
+
+pub fn format_installed_table(rows: [ListedApp]) -> str {
+    let table: Vec<Vec<str>> = []
+    for row in rows {
+        let version = match row.current_version {
+            .Some(found) if !found.is_empty() => "[${found}]"
+            _ => "[Not specified]"
+        }
+        let manager = installed_manager_badge(row.manager, row.embedded_source)
+        table.push([row.name.clone(), version, manager, row.path.clone()].to_vec())
+    }
+    format_table(table)
+}
+
+pub fn format_updates_table(rows: [ListedApp]) -> str {
+    if rows.is_empty() { return "No updates available\n" }
+    let table: Vec<Vec<str>> = []
+    for row in rows {
+        let badge = update_badge(row.manager, row.embedded_source)
+        table.push([row.name.clone(), badge, row.path.clone()].to_vec())
+    }
+    format_table(table)
+}
+
+pub fn render_installed_output(json_output: bool, rows: [ListedApp]) -> str {
+    if json_output {
+        let doc = InstalledListDocument {
+            schema_version: LIST_SCHEMA_VERSION
+            installed: rows.to_vec()
+        }
+        "${std.json.encode(doc)}\n"
+    } else {
+        format_installed_table(rows)
+    }
+}
+
+pub fn render_updates_output(json_output: bool, rows: [ListedApp]) -> str {
+    if json_output {
+        let doc = UpdatesListDocument {
+            schema_version: LIST_SCHEMA_VERSION
+            updates: rows.to_vec()
+        }
+        "${std.json.encode(doc)}\n"
+    } else {
+        format_updates_table(rows)
+    }
+}
+
+pub fn render_managers_output(json_output: bool) -> str {
+    let managers = update_manager_catalog()
+    if json_output {
+        let doc = ManagersListDocument {
+            schema_version: LIST_SCHEMA_VERSION
+            managers
+        }
+        "${std.json.encode(doc)}\n"
+    } else {
+        let table: Vec<Vec<str>> = []
+        for manager in managers {
+            table.push([manager.label.clone(), manager.name.clone()].to_vec())
+        }
+        format_table(table)
+    }
+}
+
+pub fn run_list_installed_command(args: ListInstalledArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    run_list_installed_command_with_tools(args, LaunchTools {})
+}
+
+pub fn run_list_installed_command_with_tools(args: ListInstalledArgs, tools: LaunchTools) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let settings = load_settings(settings_path())
+    let rows: Vec<ListedApp> = []
+    for entry in list_installed_for_settings(settings) {
+        let running = is_app_running_with(entry, tools)
+        rows.push(listed_app_from_entry(entry.clone(), running))
+    }
+    cli_stdout(render_installed_output(args.json, rows))
+    0u8
+}
+
+pub fn run_list_updates_command(args: ListUpdatesArgs) -> u8 needs { std.sys.Stdio } {
+    let _json = args.json
+    cli_error("--list-updates is not implemented yet")
+    1u8
+}
+
+pub fn run_list_update_managers_command(args: ListManagersArgs) -> u8 needs { std.sys.Stdio } {
+    cli_stdout(render_managers_output(args.json))
+    0u8
+}

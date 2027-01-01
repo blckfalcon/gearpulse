@@ -206,7 +206,7 @@ pub fn update_env_variables(move entry: AppEntry, env_variables: Vec<str>) -> Ap
 pub fn update_version(move entry: AppEntry, raw_version: str) -> AppEntry needs { std.sys.Fs } fails { EditError } {
     let version = normalize_version(raw_version)?
     let (desktop_path, text) = desktop_entry_for_edit(entry)?
-    let patched = patch_desktop_version(text, version.clone())
+    let patched = patch_desktop_version(text, version)
     write_desktop_entry_atomic(desktop_path, patched)?
     let updated = entry
     updated.version = if version.is_empty() { .None } else { .Some(version) }
