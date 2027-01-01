@@ -20,6 +20,8 @@ pub struct IntegrateArgs {
     pub replace: bool,
     @cli.Command(short: "y", long: "yes", help: "Skip all interactive questions and integrates the file")
     pub yes: bool,
+    @cli.Command(long: "update-url", help: "Set a custom update URL for updates (deprecated: use --set-update-source)", value_name: "URL")
+    pub update_url: Option<str>,
     @cli.Command(positional: true, help: "AppImage file to integrate")
     pub file: str,
 }
@@ -223,7 +225,7 @@ pub fn command_flag(command: CliCommand) -> str {
     }
 }
 
-pub fn run_cli(args: [str]) -> CliResult needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_cli(args: [str]) -> CliResult needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Threads, http.Client } {
     match parse_cli(args) {
         .Gui { files } => CliResult.Gui { files },
         .Response { code, text } => {
@@ -248,6 +250,7 @@ pub fn run_cli(args: [str]) -> CliResult needs { std.sys.Stdio, std.sys.Fs, std.
         .Command(command) => {
             match command {
                 .Integrate(integrate_args) => .Exit(run_integrate_command(integrate_args)),
+                .Update(update_args) => .Exit(run_update_command(update_args)),
                 .Remove(remove_args) => .Exit(run_remove_command(remove_args)),
                 .RemoveAll(remove_all_args) => .Exit(run_remove_all_command(remove_all_args)),
                 .ListInstalled(list_args) => .Exit(run_list_installed_command(list_args)),

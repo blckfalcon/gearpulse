@@ -1,0 +1,369 @@
+namespace gearpulse.core
+
+const PROMPT_UPDATE: str = "\nDo you really want to update this AppImage? (y/N) "
+const PROMPT_UPDATE_ALL: str = "\nDo you really want to update all AppImages? (y/N) "
+
+priv struct UpdateWatchArg {
+    fd: i32
+    cancel: CancelFlag
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv struct UpdateCancelWatch {
+    watcher: std.sys.SignalWatcher
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+    thread: std.sys.Thread<()>
+}
+
+priv enum CliUpdateOutcome {
+    Updated { path: str }
+    UpToDate
+    Failed { error: UpdateError }
+}
+
+pub fn run_update_command(args: UpdateArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Threads, http.Client } {
+    let tools = default_update_tools()
+    run_update_command_with_tools(args, tools)
+}
+
+pub fn run_update_command_with_tools(args: UpdateArgs, tools: UpdateTools) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Threads, http.Client } {
+    let settings = load_settings(settings_path())
+    let installed = list_installed_for_settings(settings)
+    let paths = InstallPaths {
+        appimages_dir: expand_tilde(settings.appimages_default_folder)
+        applications_dir: applications_dir()
+        apps_config_path: apps_config_path()
+    }
+    let all = args.all
+    let force = args.force
+    let yes = args.yes
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    if all {
+        return run_update_all(installed, settings, paths, tools, force, yes, flag)
+    }
+    let raw = match args.file {
+        .Some(value) => value
+        .None => {
+            cli_error("--update requires <FILE> or --all")
+            return 1u8
+        }
+    }
+    let target = normalize_cli_path(raw)
+    let found: Option<AppEntry> = .None
+    for app in installed {
+        if normalize_cli_path(app.file_path) == target {
+            found = .Some(app.clone())
+            break
+        }
+    }
+    let entry = match found {
+        .Some(app) => app
+        .None => {
+            cli_error("AppImage is not integrated: ${raw}")
+            return 1u8
+        }
+    }
+    let entry_path = entry.file_path.clone()
+    if !force && is_app_running_with(entry, tools.launch_tools) is .Some(true) {
+        cli_stdout("${entry_path} was skipped because the application is running; use --force to skip this check.\n")
+        return 0u8
+    }
+    let watch = start_update_cancel_watch(flag) catch {
+        std.sys.IoError { kind, .. } => {
+            cli_error("Cannot watch for cancellation signals: ${std.sys.IoKind.message(kind)}")
+            return 1u8
+        }
+    }
+    defer finish_update_cancel_watch(move watch)
+    let check = check_app_update(entry, paths.apps_config_path, tools.http_options, tools.host_arch, flag) catch {
+        UpdateError { failure, message, .. } => {
+            if failure is .Cancelled {
+                cli_error("Cancelled")
+                return 130u8
+            }
+            cli_error(message)
+            return 1u8
+        }
+    }
+    match check {
+        .Available(_) => {}
+        .UpToDate => {
+            cli_stdout("${entry_path} is already up to date\n")
+            return 0u8
+        }
+        .Unavailable { message } => {
+            cli_error(message)
+            return 1u8
+        }
+    }
+    if !yes && !cli_require_tty("update") {
+        return 1u8
+    }
+    if !yes && !cli_ask_yes_no(PROMPT_UPDATE) {
+        return 0u8
+    }
+    let outcome = cli_update_one(entry, settings, UpdateOptions { allow_running: force }, paths, tools, flag)
+    match outcome {
+        .Updated { path } => {
+            cli_stdout("${path} updated successfully\n")
+            0u8
+        }
+        .UpToDate => {
+            cli_stdout("${entry_path} is already up to date\n")
+            0u8
+        }
+        .Failed { error } => finish_single_update_error(error, entry_path, force),
+    }
+}
+
+priv fn finish_single_update_error(error: UpdateError, path: str, force: bool) -> u8 needs { std.sys.Stdio } {
+    if error.failure is .Cancelled {
+        cli_error("Cancelled")
+        return 130u8
+    }
+    if error.failure is .Running && !force {
+        cli_stdout("${path} was skipped because the application is running; use --force to skip this check.\n")
+        return 0u8
+    }
+    cli_error(error.message)
+    1u8
+}
+
+priv fn run_update_all(
+    installed: Vec<AppEntry>,
+    settings: Settings,
+    paths: InstallPaths,
+    tools: UpdateTools,
+    force: bool,
+    yes: bool,
+    flag: CancelFlag,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Threads, http.Client } {
+    let watch = start_update_cancel_watch(flag) catch {
+        std.sys.IoError { kind, .. } => {
+            cli_error("Cannot watch for cancellation signals: ${std.sys.IoKind.message(kind)}")
+            return 1u8
+        }
+    }
+    defer finish_update_cancel_watch(move watch)
+    let config_path = paths.apps_config_path.clone()
+    let targets: Vec<AppEntry> = []
+    let rows: Vec<ListedApp> = []
+    for app in installed {
+        if flag.is_cancelled() {
+            cli_error("Cancelled")
+            return 130u8
+        }
+        let app_path = app.file_path.clone()
+        let check = check_app_update(app, config_path, tools.http_options, tools.host_arch, flag) catch {
+            UpdateError { failure, message, offline } => {
+                if failure is .Cancelled {
+                    cli_error("Cancelled")
+                    return 130u8
+                }
+                if offline {
+                    std.sys.Stdio.eprintln("Internet connection not available")
+                    return 1u8
+                }
+                if failure is .NoSource { continue }
+                let label = if app.name.is_empty() { app_path.clone() } else { app.name.clone() }
+                cli_error("${label}: ${message}")
+                continue
+            }
+        }
+        match check {
+            .Available(plan) => {
+                let source = resolve_app_update_source(app_path, config_path)
+                rows.push(listed_app_with_update(app.clone(), move plan, .None, move source))
+                targets.push(app.clone())
+            }
+            .UpToDate => {}
+            .Unavailable { .. } => {}
+        }
+    }
+    if targets.is_empty() {
+        cli_stdout("No updates available\n")
+        return 0u8
+    }
+    cli_stdout(format_updates_table(rows))
+    if !yes && !cli_require_tty("update all AppImages") {
+        return 1u8
+    }
+    if !yes && !cli_ask_yes_no(PROMPT_UPDATE_ALL) {
+        return 0u8
+    }
+    let failed = false
+    for app in targets {
+        if flag.is_cancelled() {
+            cli_error("Cancelled")
+            return 130u8
+        }
+        let app_path = app.file_path.clone()
+        if !force && is_app_running_with(app, tools.launch_tools) is .Some(true) {
+            cli_stdout("${app_path} was skipped because the application is running; use --force to skip this check.\n")
+            continue
+        }
+        let outcome = cli_update_one(app.clone(), settings, UpdateOptions { allow_running: force }, paths, tools, flag)
+        match outcome {
+            .Updated { path } => cli_stdout("${path} updated successfully\n")
+            .UpToDate => cli_stdout("${app_path} is already up to date\n")
+            .Failed { error } => {
+                if error.failure is .Cancelled {
+                    cli_error("Cancelled")
+                    return 130u8
+                }
+                if error.failure is .Running && !force {
+                    cli_stdout("${app_path} was skipped because the application is running; use --force to skip this check.\n")
+                    continue
+                }
+                cli_error(error.message)
+                failed = true
+            }
+        }
+    }
+    if failed { 1u8 } else { 0u8 }
+}
+
+priv fn cli_update_one(
+    move entry: AppEntry,
+    settings: Settings,
+    options: UpdateOptions,
+    paths: InstallPaths,
+    tools: UpdateTools,
+    cancel: CancelFlag,
+) -> CliUpdateOutcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } {
+    let manager = update_manager_label(entry.file_path, paths.apps_config_path)
+    cli_stdout("Downloading update from: ${manager}\n")
+    let tty = std.sys.Stdio.is_tty(1)
+    let last_percent = 0u8
+    let printed_tty = false
+    let outcome = update_app_with_cancel(
+        move entry,
+        settings,
+        options,
+        paths,
+        tools,
+        { received, total =>
+            let percent = update_percent(received, total)
+            if percent > 0u8 && percent != last_percent {
+                last_percent = percent
+                if tty {
+                    printed_tty = true
+                    cli_stdout("\rStatus: ${percent}%")
+                } else {
+                    cli_stdout("Status: ${percent}%\n")
+                }
+            }
+        },
+        cancel,
+    ) catch {
+        err => {
+            if tty && printed_tty { cli_stdout("\n") }
+            return CliUpdateOutcome.Failed { error: err }
+        }
+    }
+    if tty && printed_tty { cli_stdout("\n") }
+    match move outcome {
+        .Updated(updated) => CliUpdateOutcome.Updated { path: updated.file_path }
+        .UpToDate => CliUpdateOutcome.UpToDate
+    }
+}
+
+priv fn update_manager_label(app_path: str, config_path: str) -> str needs { std.sys.Fs } {
+    let source = resolve_app_update_source(app_path, config_path)
+    match source.manager {
+        .Some(name) if !name.is_empty() => name
+        _ => "Unknown"
+    }
+}
+
+priv fn update_percent(received: u64, total: Option<u64>) -> u8 {
+    match total {
+        .Some(size) if size > 0u64 => {
+            let value = if received >= size { 100u64 } else { received * 100u64 / size }
+            if value > 100u64 { 100u8 } else { value.to_u8() }
+        }
+        _ => 0u8
+    }
+}
+
+priv fn start_update_cancel_watch(cancel: CancelFlag) -> UpdateCancelWatch needs { std.sys.Signals, std.sys.Poll, std.sys.Threads } fails { std.sys.IoError } {
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term].to_vec())?
+    let fd = match std.sys.Signals.poll_fd(watcher) {
+        .Some(handle) => std.os.BorrowedFd.raw_fd(handle)
+        .None => -1i32
+    }
+    let stop = std.sync.Shared.new_atomic<u64>(0u64)
+    let thread_stop = std.sync.Shared.share(stop)
+    let thread_cancel = CancelFlag.share(cancel)
+    let arg = UpdateWatchArg {
+        fd
+        cancel: thread_cancel
+        stop: thread_stop
+    }
+    let spawned = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, { move a => update_watch_loop(a) })
+    match spawned {
+        .Ok(thread) => UpdateCancelWatch { watcher, stop, thread }
+        .Err(err) => {
+            let failed = err.arg
+            let error = err.error
+            cleanup_watch_arg(move failed)
+            std.sys.SignalWatcher.close(move watcher) ?? ()
+            std.sync.Shared.release_atomic(move stop)
+            fail error
+        }
+    }
+}
+
+priv fn update_watch_loop(move arg: UpdateWatchArg) -> () needs { std.sys.Poll } {
+    let UpdateWatchArg { fd, cancel, stop } = arg
+    if fd < 0i32 {
+        CancelFlag.release(move cancel)
+        std.sync.Shared.release_atomic(move stop)
+        return
+    }
+    let poll = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            CancelFlag.release(move cancel)
+            std.sync.Shared.release_atomic(move stop)
+            return
+        }
+    }
+    let registered = try {
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if registered {
+        let events: Vec<std.sys.PollEvent> = []
+        while true {
+            let stopped = stop.with { a => a.load(std.sync.Ordering.Acquire) != 0u64 }
+            if stopped { break }
+            let ready = std.sys.Poll.wait(mut poll, mut events, .Some(10_000_000u64)) catch {
+                std.sys.IoError { .. } => break
+            }
+            if ready > 0u64 {
+                CancelFlag.cancel(cancel)
+                break
+            }
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    CancelFlag.release(move cancel)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn cleanup_watch_arg(move arg: UpdateWatchArg) {
+    let UpdateWatchArg { cancel, stop, .. } = arg
+    CancelFlag.release(move cancel)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn finish_update_cancel_watch(move watch: UpdateCancelWatch) needs { std.sys.Signals } {
+    let UpdateCancelWatch { watcher, stop, thread } = watch
+    stop.with { a => a.store(1u64, std.sync.Ordering.Release) }
+    std.sys.Thread.join(move thread)
+    std.sys.SignalWatcher.close(move watcher) ?? ()
+    std.sync.Shared.release_atomic(move stop)
+}

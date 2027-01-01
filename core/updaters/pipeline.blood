@@ -103,19 +103,8 @@ pub fn check_app_update(
     }
 }
 
-pub fn update_app_cancel(
-    move entry: AppEntry,
-    settings: Settings,
-    options: UpdateOptions,
-    on_progress: (u64, Option<u64>) -> (),
-    cancel: CancelFlag,
-) -> UpdateOutcome needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UpdateError } {
-    let paths = InstallPaths {
-        appimages_dir: expand_tilde(settings.appimages_default_folder)
-        applications_dir: applications_dir()
-        apps_config_path: apps_config_path()
-    }
-    let tools = UpdateTools {
+pub fn default_update_tools() -> UpdateTools needs { std.sys.Fs, std.sys.Env } {
+    UpdateTools {
         extract_tools: ExtractTools {
             dwarfsck: resolve_tool_or("dwarfsck")
             dwarfsextract: resolve_tool_or("dwarfsextract")
@@ -131,6 +120,21 @@ pub fn update_app_cancel(
         extraction_root: default_extraction_root()
         host_arch: host_arch()
     }
+}
+
+pub fn update_app_cancel(
+    move entry: AppEntry,
+    settings: Settings,
+    options: UpdateOptions,
+    on_progress: (u64, Option<u64>) -> (),
+    cancel: CancelFlag,
+) -> UpdateOutcome needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { UpdateError } {
+    let paths = InstallPaths {
+        appimages_dir: expand_tilde(settings.appimages_default_folder)
+        applications_dir: applications_dir()
+        apps_config_path: apps_config_path()
+    }
+    let tools = default_update_tools()
     update_app_with_cancel(move entry, settings, options, paths, tools, on_progress, cancel)?
 }
 

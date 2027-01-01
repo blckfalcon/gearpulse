@@ -122,9 +122,9 @@ test "cli validates integrate grammar" {
         _ => assert false
     }
     match parse_cli(["--integrate", "app.AppImage", "--update-url", "https://example.com/update"]) {
-        .Response { code, text } => {
-            assert code == 1u8
-            assert text.contains("--update-url")
+        .Command(.Integrate(args)) => {
+            assert args.file == "app.AppImage"
+            assert args.update_url == .Some("https://example.com/update")
         }
         _ => assert false
     }
@@ -287,7 +287,8 @@ test "cli per-command help documents every option" {
             assert text.contains("--keep-both")
             assert text.contains("--replace")
             assert text.contains("--yes")
-            assert !text.contains("--update-url")
+            assert text.contains("--update-url")
+            assert text.contains("deprecated")
         }
         _ => assert false
     }
@@ -363,10 +364,16 @@ test "cli per-command help documents every option" {
     }
 }
 
+priv fn cli_run_local(args: [str]) -> CliResult needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Threads } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_cli(args)
+    }
+}
+
 test "cli run writes help and version to stdout" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         provide { std.sys.Stdio.Capture } {
-            match run_cli(["--help"]) {
+            match cli_run_local(["--help"]) {
                 .Exit(code) => assert code == 0u8
                 _ => assert false
             }
@@ -375,7 +382,7 @@ test "cli run writes help and version to stdout" {
             assert std.sys.Stdio.Capture.stderr_text()? == ""
 
             std.sys.Stdio.Capture.clear_stdout()
-            match run_cli(["--version"]) {
+            match cli_run_local(["--version"]) {
                 .Exit(code) => assert code == 0u8
                 _ => assert false
             }
@@ -386,9 +393,9 @@ test "cli run writes help and version to stdout" {
 }
 
 test "cli run writes errors to stderr with exit code 1" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         provide { std.sys.Stdio.Capture } {
-            match run_cli(["--other"]) {
+            match cli_run_local(["--other"]) {
                 .Exit(code) => assert code == 1u8
                 _ => assert false
             }
@@ -401,9 +408,9 @@ test "cli run writes errors to stderr with exit code 1" {
 }
 
 test "cli run returns GUI files without writing output" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         provide { std.sys.Stdio.Capture } {
-            match run_cli(["preview.AppImage"]) {
+            match cli_run_local(["preview.AppImage"]) {
                 .Gui { files } => {
                     assert files.len() == 1u64
                     assert files[0u64] == "preview.AppImage"
@@ -416,21 +423,6 @@ test "cli run returns GUI files without writing output" {
     }
 }
 
-test "cli list-updates stays stubbed until the update pipeline is implemented" {
-    provide { std.sys.Host } {
-        provide { std.sys.Stdio.Capture } {
-            match run_cli(["--list-updates", "--json"]) {
-                .Exit(code) => assert code == 1u8
-                _ => assert false
-            }
-            assert std.sys.Stdio.Capture.stdout_text()? == ""
-            let error = std.sys.Stdio.Capture.stderr_text()?
-            assert error.contains("--list-updates")
-            assert error.contains("not implemented yet")
-        }
-    }
-}
-
 priv fn cli_run_binary(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.args = args.to_vec()
@@ -439,7 +431,7 @@ priv fn cli_run_binary(program: str, args: [str]) -> std.sys.Output needs { std.
 }
 
 test "cli binary invocation checks help version unknown flags and exit codes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let root = std.sys.Env.var_non_empty("PWD") ?? "."
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-bin")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -500,18 +492,17 @@ test "cli binary invocation checks help version unknown flags and exit codes" {
         }
         assert command_help_ok
         assert command_help.stdout.contains("Usage: gearpulse --integrate")
-        assert !command_help.stdout.contains("--update-url")
+        assert command_help.stdout.contains("--update-url")
         assert command_help.stderr == ""
 
-        let unimplemented = cli_run_binary(binary, ["--list-updates"])?
-        let unimplemented_rc = match unimplemented.status {
+        let missing_update = cli_run_binary(binary, ["--update"])?
+        let missing_update_rc = match missing_update.status {
             .Code { code } => code
             _ => 255u8
         }
-        assert unimplemented_rc == 1u8
-        assert unimplemented.stdout == ""
-        assert unimplemented.stderr.contains("--list-updates")
-        assert unimplemented.stderr.contains("not implemented yet")
+        assert missing_update_rc == 1u8
+        assert missing_update.stdout == ""
+        assert missing_update.stderr.contains("--update requires")
     }
 }
 
@@ -548,6 +539,150 @@ priv fn ci_marker(path: str) -> u8 needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 0u8 }
     if bytes.len() <= 32u64 { return 0u8 }
     bytes[32]
+}
+
+priv fn ci_appimage_bytes(marker: u8, extra: u64) -> Vec<u8> {
+    let raw: [u8; 64] = [0u8; 64]
+    raw[0] = 0x7fu8
+    raw[1] = 0x45u8
+    raw[2] = 0x4cu8
+    raw[3] = 0x46u8
+    raw[4] = 2u8
+    raw[8] = 0x41u8
+    raw[9] = 0x49u8
+    raw[10] = 2u8
+    raw[18] = 0x3eu8
+    raw[32] = marker
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 64u64 {
+        out.push(raw[i])
+        i += 1u64
+    }
+    let k = 0u64
+    while k < extra {
+        out.push(0u8)
+        k += 1u64
+    }
+    out
+}
+
+priv fn ci_elf_with_section(info: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_byte(0x7fu8)
+    b.push_byte(0x45u8)
+    b.push_byte(0x4cu8)
+    b.push_byte(0x46u8)
+    b.push_byte(binfmt.ELF_CLASS64)
+    b.push_byte(binfmt.ELF_DATA_2LSB)
+    b.push_byte(binfmt.ELF_VERSION_CURRENT)
+    b.push_byte(0u8)
+    b.push_byte(0x41u8)
+    b.push_byte(0x49u8)
+    b.push_byte(2u8)
+    while b.len() < 64u64 {
+        b.push_byte(0u8)
+    }
+    let names_off = b.len()
+    b.push_byte(0u8)
+    let info_name = b.len() - names_off
+    b.push_str(".upd_info")
+    b.push_byte(0u8)
+    let shstr_name = b.len() - names_off
+    b.push_str(".shstrtab")
+    b.push_byte(0u8)
+    let names_len = b.len() - names_off
+    let info_off = b.len()
+    b.push_str(info)
+    while b.len() - info_off < 64u64 {
+        b.push_byte(0u8)
+    }
+    let info_size = b.len() - info_off
+    let table_off = b.len()
+    let section_count = 3u64
+    let t = 0u64
+    while t < section_count * 64u64 {
+        b.push_byte(0u8)
+        t += 1u64
+    }
+    let shstr_index = section_count - 1u64
+    b.put_u64_le(40u64, table_off)
+    b.put_u16_le(58u64, 64u16)
+    b.put_u16_le(60u64, section_count.to_u16())
+    b.put_u16_le(62u64, shstr_index.to_u16())
+    let shstr_hdr = table_off + shstr_index * 64u64
+    b.put_u32_le(shstr_hdr, shstr_name.to_u32())
+    b.put_u32_le(shstr_hdr + 4u64, 3u32)
+    b.put_u64_le(shstr_hdr + 24u64, names_off)
+    b.put_u64_le(shstr_hdr + 32u64, names_len)
+    b.put_u64_le(shstr_hdr + 48u64, 1u64)
+    let info_hdr = table_off + 64u64
+    b.put_u32_le(info_hdr, info_name.to_u32())
+    b.put_u32_le(info_hdr + 4u64, 1u32)
+    b.put_u64_le(info_hdr + 24u64, info_off)
+    b.put_u64_le(info_hdr + 32u64, info_size)
+    b.put_u64_le(info_hdr + 48u64, 1u64)
+    b.into_vec()
+}
+
+priv fn ci_length_headers(length: u64) -> http.ClientHeaders {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("Content-Length", std.text.show(length)) ?? ()
+    headers
+}
+
+priv fn ci_replace_exec(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path) ?? ()
+    ci_write_exec(path, content)?
+}
+
+priv fn ci_write_ps_stub(root: str, output: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    ci_replace_exec(std.path.join(std.path.join(root, "tools"), "ps"), "#!/bin/sh\necho '${output}'\n")?
+}
+
+priv fn ci_write_ps_fail(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    ci_replace_exec(std.path.join(std.path.join(root, "tools"), "ps"), "#!/bin/sh\nexit 1\n")?
+}
+
+priv fn ci_static_manager(url: str) -> UpdateManagerConfig {
+    let options: Map<str, str> = Map.new()
+    options.insert("url", url.clone())
+    UpdateManagerConfig {
+        manager: STATIC_MANAGER
+        options
+    }
+}
+
+priv fn ci_github_manager(repo: str, filename: str) -> UpdateManagerConfig {
+    let options: Map<str, str> = Map.new()
+    options.insert("repo", repo.clone())
+    options.insert("repo_filename", filename.clone())
+    options.insert("allow_prereleases", "false")
+    UpdateManagerConfig {
+        manager: GITHUB_MANAGER
+        options
+    }
+}
+
+priv fn ci_set_update_manager(root: str, entry: AppEntry, manager: UpdateManagerConfig) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let config_path = std.path.join(root, "config/gearpulse/apps.json")
+    let config = get_app_config(config_path, entry.file_path)
+    config.update_manager = .Some(manager.clone())
+    set_app_config(config_path, entry.file_path, config)?
+}
+
+priv fn ci_github_release_json(tag: str, asset_name: str, asset_url: str, size: u64) -> str {
+    let out = std.text.Builder.with_capacity(256u64)
+    out.push_str("{\"tag_name\":\"")
+    out.push_str(tag)
+    out.push_str("\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"")
+    out.push_str(asset_name)
+    out.push_str("\",\"browser_download_url\":\"")
+    out.push_str(asset_url)
+    out.push_str("\",\"size\":")
+    out.push_u64(size)
+    out.push_str("}]}")
+    out.finish()
 }
 
 priv fn ci_write_fixture(dir: str, version: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -629,7 +764,7 @@ priv fn ci_cache_is_empty(root: str) -> bool needs { std.sys.Fs } {
 }
 
 test "cli integrate installs fixture AppImage with metadata and desktop entry" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-integrate")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -663,7 +798,7 @@ test "cli integrate installs fixture AppImage with metadata and desktop entry" {
 }
 
 test "cli integrate reports already integrated AppImage without changes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-integrated")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -690,7 +825,7 @@ test "cli integrate reports already integrated AppImage without changes" {
 }
 
 test "cli integrate declined prompt shows info table and leaves disk untouched" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-decline")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -727,7 +862,7 @@ test "cli integrate declined prompt shows info table and leaves disk untouched" 
 }
 
 test "cli integrate requires a tty when prompting" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-tty")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -755,7 +890,7 @@ test "cli integrate requires a tty when prompting" {
 }
 
 test "cli integrate conflict keeps both by default and replaces with flag" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-conflict")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -811,7 +946,7 @@ test "cli integrate conflict keeps both by default and replaces with flag" {
 }
 
 test "cli integrate conflict prompt can replace existing app" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-conflict-prompt")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -859,7 +994,7 @@ test "cli integrate conflict prompt can replace existing app" {
 }
 
 test "cli run integrate validates files without touching the GUI" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-integrate-validate")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -870,7 +1005,7 @@ test "cli run integrate validates files without touching the GUI" {
         provide { std.sys.Env = std.sys.Env.Fixed(env) } {
             provide { std.sys.Stdio.Capture } {
                 std.sys.Stdio.Capture.set_tty(false)
-                match run_cli(["--integrate", missing.clone(), "--yes"]) {
+                match cli_run_local(["--integrate", missing.clone(), "--yes"]) {
                     .Exit(code) => assert code == 1u8
                     _ => assert false
                 }
@@ -881,7 +1016,7 @@ test "cli run integrate validates files without touching the GUI" {
 
                 std.sys.Stdio.Capture.clear_stdout()
                 std.sys.Stdio.Capture.clear_stderr()
-                match run_cli(["--integrate", not_app.clone()]) {
+                match cli_run_local(["--integrate", not_app.clone()]) {
                     .Exit(code) => assert code == 1u8
                     _ => assert false
                 }
@@ -889,6 +1024,139 @@ test "cli run integrate validates files without touching the GUI" {
                 let unsupported_error = std.sys.Stdio.Capture.stderr_text()?
                 assert unsupported_error.contains("Not a supported AppImage")
                 assert unsupported_error.contains(not_app)
+            }
+        }
+    }
+}
+
+test "cli integrate detects embedded update source in info table" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-embedded-source")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let source = std.path.join(root, "Embedded.AppImage")
+        std.sys.Fs.write(source, ci_elf_with_section("zsync|https://updates.example.test/Embedded.AppImage.zsync"))?
+        let dest = std.path.join(root, "AppImages/demo.AppImage")
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(true)
+                std.sys.Stdio.Capture.feed_text("n\n")
+                assert ci_integrate(root, ["--integrate", source.clone()]) == 0u8
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("Update Source")
+                assert out.contains("StaticFileUpdater")
+                assert !out.contains("Update Source   None")
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
+                assert !std.sys.Fs.exists(dest)?
+                assert std.sys.Fs.exists(source)?
+                assert ci_cache_is_empty(root)
+            }
+        }
+    }
+}
+
+test "cli integrate persists deprecated update-url config" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-update-url")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let source = std.path.join(root, "Demo.AppImage")
+        ci_write_appimage(source, 1u8)?
+        let dest = std.path.join(root, "AppImages/demo.AppImage")
+        let config_path = std.path.join(root, "config/gearpulse/apps.json")
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                assert ci_integrate(root, [
+                    "--integrate",
+                    source.clone(),
+                    "--update-url",
+                    "https://updates.example.test/Demo.AppImage",
+                    "--yes",
+                ]) == 0u8
+                assert std.sys.Stdio.Capture.stdout_text()? == "${dest} was integrated successfully\n"
+                assert std.sys.Stdio.Capture.stderr_text()? == "gearpulse: --update-url is deprecated; use --set-update-source instead\n"
+                let saved = get_app_config(config_path, dest)
+                let manager = match saved.update_manager {
+                    .Some(found) => found
+                    .None => {
+                        assert false
+                        return
+                    }
+                }
+                assert manager.manager == STATIC_MANAGER
+                assert manager.options.get_str("url")? == "https://updates.example.test/Demo.AppImage"
+                let source_info = resolve_app_update_source(dest, config_path)
+                assert source_info.manager == .Some(STATIC_MANAGER)
+                assert !source_info.embedded_source
+            }
+        }
+    }
+}
+
+test "cli integrate declined prompt with update-url leaves config untouched" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-update-url-decline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let source = std.path.join(root, "Demo.AppImage")
+        ci_write_appimage(source, 1u8)?
+        let dest = std.path.join(root, "AppImages/demo.AppImage")
+        let config_path = std.path.join(root, "config/gearpulse/apps.json")
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(true)
+                std.sys.Stdio.Capture.feed_text("n\n")
+                assert ci_integrate(root, [
+                    "--integrate",
+                    source.clone(),
+                    "--update-url",
+                    "https://updates.example.test/Demo.AppImage",
+                ]) == 0u8
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("Update Source")
+                assert out.contains("StaticFileUpdater")
+                assert out.contains("Do you really want to integrate this AppImage? (y/N)")
+                assert std.sys.Stdio.Capture.stderr_text()? == "gearpulse: --update-url is deprecated; use --set-update-source instead\n"
+                assert !std.sys.Fs.exists(dest)?
+                assert !std.sys.Fs.exists(config_path)?
+                assert std.sys.Fs.exists(source)?
+                assert ci_cache_is_empty(root)
+            }
+        }
+    }
+}
+
+test "cli integrate rejects invalid update-url before installing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-update-url-invalid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let source = std.path.join(root, "Demo.AppImage")
+        ci_write_appimage(source, 1u8)?
+        let dest = std.path.join(root, "AppImages/demo.AppImage")
+        let config_path = std.path.join(root, "config/gearpulse/apps.json")
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(false)
+                assert ci_integrate(root, [
+                    "--integrate",
+                    source.clone(),
+                    "--update-url",
+                    "ftp://invalid.example.test/Demo.AppImage",
+                    "--yes",
+                ]) == 1u8
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                let error = std.sys.Stdio.Capture.stderr_text()?
+                assert error.contains("Enter a valid HTTP url")
+                assert !std.sys.Fs.exists(dest)?
+                assert !std.sys.Fs.exists(config_path)?
+                assert std.sys.Fs.exists(source)?
+                assert ci_cache_is_empty(root)
             }
         }
     }
@@ -950,7 +1218,7 @@ priv fn ci_make_installed(root: str, name: str, marker: u8) -> AppEntry needs { 
 }
 
 test "cli remove trashes integrated app after confirmation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -990,7 +1258,7 @@ test "cli remove trashes integrated app after confirmation" {
 }
 
 test "cli remove --delete force deletes without gio" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-delete")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1018,7 +1286,7 @@ test "cli remove --delete force deletes without gio" {
 }
 
 test "cli remove declined prompt leaves disk untouched" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-decline")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1051,7 +1319,7 @@ test "cli remove declined prompt leaves disk untouched" {
 }
 
 test "cli remove force prompt warns that deletion is irreversible" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-force-prompt")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1072,7 +1340,7 @@ test "cli remove force prompt warns that deletion is irreversible" {
 }
 
 test "cli remove requires a tty when prompting" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-tty")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1094,7 +1362,7 @@ test "cli remove requires a tty when prompting" {
 }
 
 test "cli remove rejects paths that are not integrated" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-missing")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1103,7 +1371,7 @@ test "cli remove rejects paths that are not integrated" {
         provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
             provide { std.sys.Stdio.Capture } {
                 std.sys.Stdio.Capture.set_tty(false)
-                match run_cli(["--remove", missing.clone(), "--yes"]) {
+                match cli_run_local(["--remove", missing.clone(), "--yes"]) {
                     .Exit(code) => assert code == 1u8
                     _ => assert false
                 }
@@ -1117,7 +1385,7 @@ test "cli remove rejects paths that are not integrated" {
 }
 
 test "cli remove matches tilde and unnormalized paths" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-normalize")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1138,7 +1406,7 @@ test "cli remove matches tilde and unnormalized paths" {
 }
 
 test "cli remove-all trashes every integrated app after confirmation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-all")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1179,7 +1447,7 @@ test "cli remove-all trashes every integrated app after confirmation" {
 }
 
 test "cli remove-all --yes skips prompt and declined prompt leaves apps intact" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-all-prompt")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1215,7 +1483,7 @@ test "cli remove-all --yes skips prompt and declined prompt leaves apps intact" 
 }
 
 test "cli remove-all requires a tty and handles empty list" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-remove-all-tty")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1241,29 +1509,13 @@ test "cli remove-all requires a tty and handles empty list" {
         provide { std.sys.Env = std.sys.Env.Fixed(empty_prepared.env) } {
             provide { std.sys.Stdio.Capture } {
                 std.sys.Stdio.Capture.set_tty(false)
-                match run_cli(["--remove-all", "--yes"]) {
+                match cli_run_local(["--remove-all", "--yes"]) {
                     .Exit(code) => assert code == 0u8
                     _ => assert false
                 }
                 assert std.sys.Stdio.Capture.stdout_text()? == ""
                 assert std.sys.Stdio.Capture.stderr_text()? == ""
             }
-        }
-    }
-}
-
-test "cli update remains stubbed until update pipeline is implemented" {
-    provide { std.sys.Host } {
-        provide { std.sys.Stdio.Capture } {
-            std.sys.Stdio.Capture.set_tty(false)
-            match run_cli(["--update", "--all", "--yes"]) {
-                .Exit(code) => assert code == 1u8
-                _ => assert false
-            }
-            assert std.sys.Stdio.Capture.stdout_text()? == ""
-            let error = std.sys.Stdio.Capture.stderr_text()?
-            assert error.contains("--update")
-            assert error.contains("not implemented yet")
         }
     }
 }
@@ -1328,9 +1580,9 @@ test "list update managers renders human table and JSON document" {
 "#
     assert render_managers_output(false) == expected_human
     assert render_managers_output(true) == expected_json
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         provide { std.sys.Stdio.Capture } {
-            match run_cli(["--list-update-managers"]) {
+            match cli_run_local(["--list-update-managers"]) {
                 .Exit(code) => assert code == 0u8
                 _ => assert false
             }
@@ -1339,7 +1591,7 @@ test "list update managers renders human table and JSON document" {
 
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Stdio.Capture.clear_stderr()
-            match run_cli(["--list-update-managers", "--json"]) {
+            match cli_run_local(["--list-update-managers", "--json"]) {
                 .Exit(code) => assert code == 0u8
                 _ => assert false
             }
@@ -1349,8 +1601,560 @@ test "list update managers renders human table and JSON document" {
     }
 }
 
+test "cli update single app installs update with progress and preserves config" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-update")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        ci_write_fixture(prepared.fixture, "2.0.0")?
+        ci_write_ps_stub(root, "/some/other/app")?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        let desktop_path = (entry.desktop_file_path ?? "").clone()
+        ci_set_update_manager(
+            root,
+            entry,
+            ci_static_manager("https://updates.example.test/Demo.AppImage"),
+        )?
+        let desktop_text = std.sys.Fs.read_text(desktop_path)?
+        std.sys.write_text(desktop_path, desktop_text.replace("\nExec=${app_path}", "\nExec=${app_path} --flag"))?
+        let new_bytes = ci_appimage_bytes(2u8, 32u64)
+        let new_len = new_bytes.len()
+        let head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Demo.AppImage" },
+            200u16,
+            ci_length_headers(new_len),
+            [],
+        )
+        let get = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Demo.AppImage" },
+            200u16,
+            ci_length_headers(new_len),
+            new_bytes,
+        )
+        let stub = http.ClientStubConfig.empty().with_route(head).with_route(get)
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                provide { http.Client.Stub(stub) } {
+                    std.sys.Stdio.Capture.set_tty(false)
+                    match run_cli(["--update", app_path.clone(), "--yes"]) {
+                        .Exit(code) => assert code == 0u8
+                        _ => assert false
+                    }
+                    assert std.sys.Stdio.Capture.stdout_text()? == "Downloading update from: StaticFileUpdater\nStatus: 100%\n${app_path} updated successfully\n"
+                    assert std.sys.Stdio.Capture.stderr_text()? == ""
+                    assert ci_marker(app_path) == 2u8
+                    assert std.sys.Fs.stat(app_path)?.len == new_len
+                    let desktop = parse_desktop_entry(std.sys.Fs.read_text(desktop_path)?)
+                    assert desktop.x_keys.lookup_str("X-AppImage-Version") == .Some("2.0.0")
+                    let parts = extract_exec_parts(desktop.exec)
+                    assert parts.arguments.len() == 1u64
+                    assert parts.arguments[0u64] == "--flag"
+                    assert http.ClientStubCtrl.request_count() == 3u64
+                }
+            }
+        }
+    }
+}
+
+test "cli update skips running apps unless forced" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-update-running")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        ci_write_fixture(prepared.fixture, "2.0.0")?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        ci_set_update_manager(
+            root,
+            entry,
+            ci_static_manager("https://updates.example.test/Demo.AppImage"),
+        )?
+        ci_write_ps_stub(root, app_path)?
+        let new_bytes = ci_appimage_bytes(2u8, 32u64)
+        let new_len = new_bytes.len()
+        let head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Demo.AppImage" },
+            200u16,
+            ci_length_headers(new_len),
+            [],
+        )
+        let get = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Demo.AppImage" },
+            200u16,
+            ci_length_headers(new_len),
+            new_bytes,
+        )
+        let stub = http.ClientStubConfig.empty().with_route(head).with_route(get)
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                provide { std.sys.Signals.Test } {
+                    provide { http.Client.Stub(stub) } {
+                        std.sys.Stdio.Capture.set_tty(false)
+                        match run_cli(["--update", app_path.clone(), "--yes"]) {
+                            .Exit(code) => assert code == 0u8
+                            _ => assert false
+                        }
+                        assert std.sys.Stdio.Capture.stdout_text()? == "${app_path} was skipped because the application is running; use --force to skip this check.\n"
+                        assert std.sys.Stdio.Capture.stderr_text()? == ""
+                        assert ci_marker(app_path) == 1u8
+                        assert http.ClientStubCtrl.request_count() == 0u64
+
+                        std.sys.Stdio.Capture.clear_stdout()
+                        std.sys.Stdio.Capture.clear_stderr()
+                        match run_cli(["--update", app_path.clone(), "--force", "--yes"]) {
+                            .Exit(code) => assert code == 0u8
+                            _ => assert false
+                        }
+                        assert std.sys.Stdio.Capture.stdout_text()? == "Downloading update from: StaticFileUpdater\nStatus: 100%\n${app_path} updated successfully\n"
+                        assert std.sys.Stdio.Capture.stderr_text()? == ""
+                        assert ci_marker(app_path) == 2u8
+                        assert http.ClientStubCtrl.request_count() == 3u64
+                        assert std.sys.Signals.Test.open_count() == 0u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "cli update reports up-to-date and handles prompt and tty checks" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-update-prompt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        ci_write_fixture(prepared.fixture, "2.0.0")?
+        ci_write_ps_stub(root, "/some/other/app")?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        ci_set_update_manager(
+            root,
+            entry,
+            ci_static_manager("https://updates.example.test/Demo.AppImage"),
+        )?
+        let head_current = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Current.AppImage" },
+            200u16,
+            ci_length_headers(64u64),
+            [],
+        )
+        let head_update = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Demo.AppImage" },
+            200u16,
+            ci_length_headers(96u64),
+            [],
+        )
+        let stub = http.ClientStubConfig.empty().with_route(head_current).with_route(head_update)
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                provide { std.sys.Signals.Test } {
+                    provide { http.Client.Stub(stub) } {
+                        ci_set_update_manager(
+                            root,
+                            entry,
+                            ci_static_manager("https://updates.example.test/Current.AppImage"),
+                        )?
+                        std.sys.Stdio.Capture.set_tty(false)
+                        match run_cli(["--update", app_path.clone(), "--yes"]) {
+                            .Exit(code) => assert code == 0u8
+                            _ => assert false
+                        }
+                        assert std.sys.Stdio.Capture.stdout_text()? == "${app_path} is already up to date\n"
+                        assert std.sys.Stdio.Capture.stderr_text()? == ""
+                        assert http.ClientStubCtrl.request_count() == 1u64
+
+                        ci_set_update_manager(
+                            root,
+                            entry,
+                            ci_static_manager("https://updates.example.test/Demo.AppImage"),
+                        )?
+                        std.sys.Stdio.Capture.clear_stdout()
+                        std.sys.Stdio.Capture.clear_stderr()
+                        std.sys.Stdio.Capture.set_tty(true)
+                        std.sys.Stdio.Capture.feed_text("n\n")
+                        match run_cli(["--update", app_path.clone()]) {
+                            .Exit(code) => assert code == 0u8
+                            _ => assert false
+                        }
+                        let declined = std.sys.Stdio.Capture.stdout_text()?
+                        assert declined.contains("Do you really want to update this AppImage? (y/N)")
+                        assert !declined.contains("Downloading update from:")
+                        assert std.sys.Stdio.Capture.stderr_text()? == ""
+                        assert ci_marker(app_path) == 1u8
+                        assert http.ClientStubCtrl.request_count() == 2u64
+
+                        std.sys.Stdio.Capture.clear_stdout()
+                        std.sys.Stdio.Capture.clear_stderr()
+                        std.sys.Stdio.Capture.set_tty(false)
+                        match run_cli(["--update", app_path.clone()]) {
+                            .Exit(code) => assert code == 1u8
+                            _ => assert false
+                        }
+                        assert std.sys.Stdio.Capture.stdout_text()? == ""
+                        let tty_error = std.sys.Stdio.Capture.stderr_text()?
+                        assert tty_error.contains("stdin is not a terminal")
+                        assert tty_error.contains("--yes")
+                        assert ci_marker(app_path) == 1u8
+                        assert std.sys.Signals.Test.open_count() == 0u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "cli update-all lists updates asks confirmation and updates apps" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-update-all")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        ci_write_fixture(prepared.fixture, "2.0.0")?
+        ci_write_ps_stub(root, "/some/other/app")?
+        let alpha = ci_make_installed(root, "Alpha", 1u8)?
+        let beta = ci_make_installed(root, "Beta", 1u8)?
+        let alpha_path = alpha.file_path.clone()
+        let beta_path = beta.file_path.clone()
+        ci_set_update_manager(
+            root,
+            alpha,
+            ci_static_manager("https://updates.example.test/Alpha.AppImage"),
+        )?
+        ci_set_update_manager(root, beta, ci_github_manager("owner/beta", "Beta*.AppImage"))?
+        let alpha_bytes = ci_appimage_bytes(2u8, 32u64)
+        let alpha_len = alpha_bytes.len()
+        let beta_bytes = ci_appimage_bytes(3u8, 32u64)
+        let beta_len = beta_bytes.len()
+        let alpha_head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Alpha.AppImage" },
+            200u16,
+            ci_length_headers(alpha_len),
+            [],
+        )
+        let alpha_get = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Alpha.AppImage" },
+            200u16,
+            ci_length_headers(alpha_len),
+            alpha_bytes,
+        )
+        let asset_url = "https://github.com/owner/beta/releases/download/v2.5.0/Beta.AppImage"
+        let release = ci_github_release_json("v2.5.0", "Beta.AppImage", asset_url, beta_len)
+        let release_route = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/repos/owner/beta/releases/latest" },
+            200u16,
+            release,
+        )
+        let beta_get = http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/owner/beta/releases/download/v2.5.0/Beta.AppImage" },
+            200u16,
+            ci_length_headers(beta_len),
+            beta_bytes,
+        )
+        let stub = http.ClientStubConfig.empty()
+            .with_route(alpha_head)
+            .with_route(alpha_get)
+            .with_route(release_route)
+            .with_route(beta_get)
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                provide { std.sys.Signals.Test } {
+                    provide { http.Client.Stub(stub) } {
+                        std.sys.Stdio.Capture.set_tty(true)
+                        std.sys.Stdio.Capture.feed_text("y\n")
+                        match run_cli(["--update", "--all"]) {
+                            .Exit(code) => assert code == 0u8
+                            _ => assert false
+                        }
+                        let out = std.sys.Stdio.Capture.stdout_text()?
+                        assert out.contains("[Update available, StaticFileUpdater]")
+                        assert out.contains("[Update available, GithubUpdater]")
+                        assert out.contains("Do you really want to update all AppImages? (y/N)")
+                        assert out.contains("Downloading update from: StaticFileUpdater")
+                        assert out.contains("Downloading update from: GithubUpdater")
+                        assert out.contains("${alpha_path} updated successfully")
+                        assert out.contains("${beta_path} updated successfully")
+                        assert out.find("${alpha_path} updated successfully")? < out.find("${beta_path} updated successfully")?
+                        assert std.sys.Stdio.Capture.stderr_text()? == ""
+                        assert ci_marker(alpha_path) == 2u8
+                        assert ci_marker(beta_path) == 3u8
+                        assert std.sys.Fs.stat(alpha_path)?.len == alpha_len
+                        assert http.ClientStubCtrl.request_count() == 6u64
+                        assert std.sys.Signals.Test.open_count() == 0u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "cli update-all no updates exits without prompting" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-update-all-dry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        let stub = http.ClientStubConfig.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                provide { std.sys.Signals.Test } {
+                    provide { http.Client.Stub(stub) } {
+                        std.sys.Stdio.Capture.set_tty(false)
+                        match run_cli(["--update", "--all"]) {
+                            .Exit(code) => assert code == 0u8
+                            _ => assert false
+                        }
+                        assert std.sys.Stdio.Capture.stdout_text()? == "No updates available\n"
+                        assert std.sys.Stdio.Capture.stderr_text()? == ""
+                        assert ci_marker(app_path) == 1u8
+                        assert http.ClientStubCtrl.request_count() == 0u64
+                        assert std.sys.Signals.Test.open_count() == 0u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "cli update-all skips running apps" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-update-all-running")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let entry = ci_make_installed(root, "Demo", 1u8)?
+        let app_path = entry.file_path.clone()
+        ci_set_update_manager(
+            root,
+            entry,
+            ci_static_manager("https://updates.example.test/Demo.AppImage"),
+        )?
+        ci_write_ps_stub(root, app_path)?
+        let head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Demo.AppImage" },
+            200u16,
+            ci_length_headers(96u64),
+            [],
+        )
+        let stub = http.ClientStubConfig.empty().with_route(head)
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                provide { std.sys.Signals.Test } {
+                    provide { http.Client.Stub(stub) } {
+                        std.sys.Stdio.Capture.set_tty(false)
+                        match run_cli(["--update", "--all", "--yes"]) {
+                            .Exit(code) => assert code == 0u8
+                            _ => assert false
+                        }
+                        let out = std.sys.Stdio.Capture.stdout_text()?
+                        assert out.contains("[Update available, StaticFileUpdater]")
+                        assert out.contains("${app_path} was skipped because the application is running; use --force to skip this check.")
+                        assert std.sys.Stdio.Capture.stderr_text()? == ""
+                        assert ci_marker(app_path) == 1u8
+                        assert http.ClientStubCtrl.request_count() == 1u64
+                        assert std.sys.Signals.Test.open_count() == 0u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "cli list-updates renders golden JSON and human tables with warnings" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-list-updates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let alpha = ci_make_installed(root, "Alpha", 1u8)?
+        let beta = ci_make_installed(root, "Beta", 1u8)?
+        let gamma = ci_make_installed(root, "Gamma", 1u8)?
+        let delta = ci_make_installed(root, "Delta", 1u8)?
+        let alpha_path = alpha.file_path.clone()
+        let beta_path = beta.file_path.clone()
+        ci_set_update_manager(
+            root,
+            alpha,
+            ci_static_manager("https://updates.example.test/Alpha.AppImage"),
+        )?
+        ci_set_update_manager(
+            root,
+            gamma,
+            ci_static_manager("https://updates.example.test/Gamma.AppImage"),
+        )?
+        ci_set_update_manager(root, beta, ci_github_manager("owner/beta", "Beta*.AppImage"))?
+        let gitlab_options: Map<str, str> = Map.new()
+        gitlab_options.insert("repo_url", "https://gitlab.example.test/owner/repo")
+        gitlab_options.insert("repo_filename", "Delta*.AppImage")
+        ci_set_update_manager(root, delta, UpdateManagerConfig {
+            manager: GITLAB_MANAGER
+            options: gitlab_options
+        })?
+        ci_write_ps_stub(root, alpha_path)?
+        let alpha_head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Alpha.AppImage" },
+            200u16,
+            ci_length_headers(96u64),
+            [],
+        )
+        let gamma_head = http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/Gamma.AppImage" },
+            200u16,
+            ci_length_headers(64u64),
+            [],
+        )
+        let asset_url = "https://github.com/owner/beta/releases/download/v2.5.0/Beta.AppImage"
+        let release = ci_github_release_json("v2.5.0", "Beta.AppImage", asset_url, 1_048_576u64)
+        let release_route = http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/repos/owner/beta/releases/latest" },
+            200u16,
+            release,
+        )
+        let stub = http.ClientStubConfig.empty()
+            .with_route(alpha_head)
+            .with_route(gamma_head)
+            .with_route(release_route)
+        let expected = r#"{"schema_version":1,"updates":[{"name":"Alpha","path":"__ALPHA__","desktop_id":"alpha.desktop","current_version":null,"available_version":null,"download_size":96,"manager":"StaticFileUpdater","embedded_source":false,"running":true},{"name":"Beta","path":"__BETA__","desktop_id":"beta.desktop","current_version":null,"available_version":"v2.5.0","download_size":1048576,"manager":"GithubUpdater","embedded_source":false,"running":false}]}
+"#.replace("__ALPHA__", alpha_path).replace("__BETA__", beta_path)
+        let expected_rows: Vec<ListedApp> = [
+            ListedApp {
+                name: "Alpha"
+                path: alpha_path.clone()
+                desktop_id: .Some("alpha.desktop")
+                download_size: .Some(96u64)
+                manager: .Some("StaticFileUpdater")
+                embedded_source: false
+                running: .Some(true)
+            }
+            ListedApp {
+                name: "Beta"
+                path: beta_path.clone()
+                desktop_id: .Some("beta.desktop")
+                available_version: .Some("v2.5.0")
+                download_size: .Some(1_048_576u64)
+                manager: .Some("GithubUpdater")
+                embedded_source: false
+                running: .Some(false)
+            }
+        ].to_vec()
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                provide { http.Client.Stub(stub) } {
+                    std.sys.Stdio.Capture.set_tty(false)
+                    match run_cli(["--list-updates", "--json"]) {
+                        .Exit(code) => assert code == 0u8
+                        _ => assert false
+                    }
+                    assert std.sys.Stdio.Capture.stdout_text()? == expected
+                    assert std.sys.Stdio.Capture.stderr_text()? == "gearpulse: Delta: Update manager GitlabUpdater is not implemented yet\n"
+
+                    std.sys.Stdio.Capture.clear_stdout()
+                    std.sys.Stdio.Capture.clear_stderr()
+                    match run_cli(["--list-updates"]) {
+                        .Exit(code) => assert code == 0u8
+                        _ => assert false
+                    }
+                    assert std.sys.Stdio.Capture.stdout_text()? == format_updates_table(expected_rows)
+                    assert std.sys.Stdio.Capture.stderr_text()? == "gearpulse: Delta: Update manager GitlabUpdater is not implemented yet\n"
+
+                    ci_write_ps_fail(root)?
+                    std.sys.Stdio.Capture.clear_stdout()
+                    std.sys.Stdio.Capture.clear_stderr()
+                    match run_cli(["--list-updates", "--json"]) {
+                        .Exit(code) => assert code == 0u8
+                        _ => assert false
+                    }
+                    let expected_null = expected.replace("\"running\":true", "\"running\":null").replace("\"running\":false", "\"running\":null")
+                    assert std.sys.Stdio.Capture.stdout_text()? == expected_null
+                    assert std.sys.Stdio.Capture.stderr_text()? == "gearpulse: Delta: Update manager GitlabUpdater is not implemented yet\n"
+                }
+            }
+        }
+    }
+}
+
+test "cli list-updates renders empty documents without network" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-list-updates-empty")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let stub = http.ClientStubConfig.empty()
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                provide { http.Client.Stub(stub) } {
+                    match run_cli(["--list-updates", "--json"]) {
+                        .Exit(code) => assert code == 0u8
+                        _ => assert false
+                    }
+                    assert std.sys.Stdio.Capture.stdout_text()? == "{\"schema_version\":1,\"updates\":[]}\n"
+                    assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+                    std.sys.Stdio.Capture.clear_stdout()
+                    std.sys.Stdio.Capture.clear_stderr()
+                    match run_cli(["--list-updates"]) {
+                        .Exit(code) => assert code == 0u8
+                        _ => assert false
+                    }
+                    assert std.sys.Stdio.Capture.stdout_text()? == "No updates available\n"
+                    assert std.sys.Stdio.Capture.stderr_text()? == ""
+                    assert http.ClientStubCtrl.request_count() == 0u64
+                }
+            }
+        }
+    }
+}
+
+test "cli list-updates reports offline without JSON stdout" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-list-updates-offline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prepared = ci_prepare(root)?
+        let entry = ci_make_installed(root, "Offline", 1u8)?
+        ci_set_update_manager(root, entry, ci_github_manager("owner/offline", "Offline*.AppImage"))?
+        let route = http.StubRoute.err(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/repos/owner/offline/releases/latest" },
+            http.RequestError.Connect { detail: "api.github.com: Network is unreachable" },
+        )
+        let stub = http.ClientStubConfig.empty().with_route(route)
+        provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
+            provide { std.sys.Stdio.Capture } {
+                provide { http.Client.Stub(stub) } {
+                    std.sys.Stdio.Capture.set_tty(false)
+                    match run_cli(["--list-updates", "--json"]) {
+                        .Exit(code) => assert code == 1u8
+                        _ => assert false
+                    }
+                    assert std.sys.Stdio.Capture.stdout_text()? == ""
+                    assert std.sys.Stdio.Capture.stderr_text()? == "Internet connection not available\n"
+                }
+            }
+        }
+    }
+}
+
 test "list installed command renders golden JSON and aligned human table" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("gearpulse-cli-list")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1358,7 +2162,7 @@ test "list installed command renders golden JSON and aligned human table" {
         provide { std.sys.Env = std.sys.Env.Fixed(prepared.env) } {
             provide { std.sys.Stdio.Capture } {
                 std.sys.Stdio.Capture.set_tty(false)
-                match run_cli(["--list-installed", "--json"]) {
+                match cli_run_local(["--list-installed", "--json"]) {
                     .Exit(code) => assert code == 0u8
                     _ => assert false
                 }
@@ -1368,7 +2172,7 @@ test "list installed command renders golden JSON and aligned human table" {
 
                 std.sys.Stdio.Capture.clear_stdout()
                 std.sys.Stdio.Capture.clear_stderr()
-                match run_cli(["--list-installed"]) {
+                match cli_run_local(["--list-installed"]) {
                     .Exit(code) => assert code == 0u8
                     _ => assert false
                 }

@@ -77,6 +77,30 @@ pub fn listed_app_from_entry(move entry: AppEntry, running: Option<bool>) -> Lis
     }
 }
 
+pub fn listed_app_with_update(
+    move entry: AppEntry,
+    move plan: UpdatePlan,
+    running: Option<bool>,
+    move source: UpdateSourceInfo,
+) -> ListedApp {
+    let listed = listed_app_from_entry(move entry, running)
+    listed.manager = source.manager
+    listed.embedded_source = source.embedded_source
+    match move plan {
+        .Static { update, .. } => {
+            listed.download_size = update.size
+        }
+        .Github { update } => {
+            let tag = update.release_tag.trim()
+            if !tag.is_empty() {
+                listed.available_version = .Some(tag.clone())
+            }
+            listed.download_size = update.size
+        }
+    }
+    listed
+}
+
 priv fn format_table(rows: [Vec<str>]) -> str {
     if rows.is_empty() { return "" }
     let cols = 0u64
@@ -224,10 +248,45 @@ pub fn run_list_installed_command_with_tools(args: ListInstalledArgs, tools: Lau
     0u8
 }
 
-pub fn run_list_updates_command(args: ListUpdatesArgs) -> u8 needs { std.sys.Stdio } {
-    let _json = args.json
-    cli_error("--list-updates is not implemented yet")
-    1u8
+pub fn run_list_updates_command(args: ListUpdatesArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, http.Client } {
+    let ps = resolve_path_tool("ps") ?? "ps"
+    run_list_updates_command_with_tools(args, LaunchTools { ps: ps })
+}
+
+pub fn run_list_updates_command_with_tools(args: ListUpdatesArgs, tools: LaunchTools) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, http.Client } {
+    let settings = load_settings(settings_path())
+    let config_path = apps_config_path()
+    let arch = host_arch()
+    let rows: Vec<ListedApp> = []
+    let flag = CancelFlag.new()
+    defer CancelFlag.release(move flag)
+    for entry in list_installed_for_settings(settings) {
+        let path = entry.file_path.clone()
+        let check = check_app_update(entry, config_path, HttpOptions {}, arch, flag) catch {
+            UpdateError { failure, message, offline } => {
+                if failure is .Cancelled { return 1u8 }
+                if offline {
+                    std.sys.Stdio.eprintln("Internet connection not available")
+                    return 1u8
+                }
+                if failure is .NoSource { continue }
+                let label = if entry.name.is_empty() { path.clone() } else { entry.name.clone() }
+                cli_error("${label}: ${message}")
+                continue
+            }
+        }
+        match check {
+            .Available(plan) => {
+                let source = resolve_app_update_source(path, config_path)
+                let running = is_app_running_with(entry, tools)
+                rows.push(listed_app_with_update(entry.clone(), move plan, running, move source))
+            }
+            .UpToDate => {}
+            .Unavailable { .. } => {}
+        }
+    }
+    cli_stdout(render_updates_output(args.json, rows))
+    0u8
 }
 
 pub fn run_list_update_managers_command(args: ListManagersArgs) -> u8 needs { std.sys.Stdio } {

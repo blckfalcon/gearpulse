@@ -38,6 +38,20 @@ pub fn run_integrate_command_with_tools(args: IntegrateArgs, extract_tools: Extr
         cli_stdout("This AppImage is already integrated\n")
         return 0u8
     }
+    let update_manager: Option<UpdateManagerConfig> = .None
+    match args.update_url {
+        .Some(raw_url) => {
+            let config = static_config_from_form(raw_url) catch {
+                UpdateConfigError { message, .. } => {
+                    cli_error(message)
+                    return 1u8
+                }
+            }
+            cli_error("--update-url is deprecated; use --set-update-source instead")
+            update_manager = .Some(config)
+        }
+        .None => {}
+    }
     if !args.yes && !cli_require_tty("integrate") {
         return 1u8
     }
@@ -66,7 +80,12 @@ pub fn run_integrate_command_with_tools(args: IntegrateArgs, extract_tools: Extr
     }
 
     if !args.yes {
-        cli_stdout(format_integration_info(entry))
+        let update_source = if update_manager.is_some() {
+            STATIC_MANAGER.clone()
+        } else {
+            current_update_source(entry.file_path)
+        }
+        cli_stdout(format_integration_info(entry, update_source))
         if !cli_ask_yes_no(PROMPT_CONFIRM) {
             return 0u8
         }
@@ -106,6 +125,17 @@ pub fn run_integrate_command_with_tools(args: IntegrateArgs, extract_tools: Extr
             return 1u8
         }
     }
+    if update_manager is .Some(manager) {
+        let config_path = apps_config_path()
+        let config = get_app_config(config_path, installed.file_path)
+        config.update_manager = .Some(manager)
+        set_app_config(config_path, installed.file_path, config) catch {
+            std.sys.IoError { kind, .. } => {
+                cli_error("Cannot save update source: ${std.sys.IoKind.message(kind)}")
+                return 1u8
+            }
+        }
+    }
     cli_stdout("${installed.file_path} was integrated successfully\n")
     0u8
 }
@@ -115,14 +145,14 @@ priv fn one_line(value: str) -> str {
 }
 
 priv fn current_update_source(app_path: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let config = get_app_config(apps_config_path(), app_path)
-    match config.update_manager {
-        .Some(manager) if !manager.manager.is_empty() => manager.manager.clone()
+    let source = resolve_app_update_source(app_path, apps_config_path())
+    match source.manager {
+        .Some(name) if !name.is_empty() => name
         _ => "None"
     }
 }
 
-priv fn format_integration_info(entry: AppEntry) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn format_integration_info(entry: AppEntry, update_source: str) -> str {
     let version = match entry.version {
         .Some(found) if !found.trim().is_empty() => found.clone()
         _ => "Not specified"
@@ -132,7 +162,7 @@ priv fn format_integration_info(entry: AppEntry) -> str needs { std.sys.Fs, std.
         InfoRow { label: "Name", value: one_line(entry.name) }
         InfoRow { label: "Version", value: version }
         InfoRow { label: "Description", value: description }
-        InfoRow { label: "Update Source", value: current_update_source(entry.file_path) }
+        InfoRow { label: "Update Source", value: update_source.clone() }
     ]
     let width = 0u64
     for row in rows {
